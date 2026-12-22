@@ -1,0 +1,770 @@
+import PdfIngestion
+import RsvpEngine
+import SwiftData
+import SwiftUI
+import UIKit
+
+// Reader (SPEC §3 segmented RSVP ⇄ Full Page ⇄ Teleprompter, one shared
+// (chapter, token) position §4.2; §4.4 controls; §4.5 Peek; §4.6 session
+// behavior; §5 Full Page; §6 Teleprompter). SwiftUI shell, UIKit strip core.
+
+enum ReaderMode: String, CaseIterable, Identifiable {
+    case rsvp, fullPage, teleprompter
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .rsvp: return "RSVP"
+        case .fullPage: return "Full Page"
+        case .teleprompter: return "Teleprompter"
+        }
+    }
+    init(storageValue: String) {
+        switch storageValue {
+        case "fullPage": self = .fullPage
+        case "teleprompter": self = .teleprompter
+        default: self = .rsvp
+        }
+    }
+}
+
+struct ReaderView: View {
+    let book: Book
+
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    // Settings (§11) via @AppStorage, same keys as SettingsView.
+    @AppStorage("defaultWPM") private var defaultWPM = 450
+    @AppStorage("chunkSize") private var chunkSizeSetting = 1
+    @AppStorage("previewTrailLength") private var previewTrailLength = 4
+    @AppStorage("orpColorHex") private var orpColorHex = "#FF3B30"
+    @AppStorage("orpBold") private var orpBold = false
+    @AppStorage("orpUnderline") private var orpUnderline = false
+    @AppStorage("smartPacing") private var smartPacing = true
+    @AppStorage("rampIn") private var rampIn = true
+    @AppStorage("pauseAtChapterEnd") private var pauseAtChapterEnd = false
+    @AppStorage("titleCardDuration") private var titleCardDuration = 1.2
+    @AppStorage("stripFontSize") private var stripFontSize = 34.0
+    @AppStorage("pageFontSize") private var pageFontSize = 17.0
+    @AppStorage("keepScreenAwake") private var keepScreenAwake = true
+    @AppStorage("paginationMode") private var paginationMode = "paginated"
+    @AppStorage("lastReaderMode") private var lastReaderMode = "rsvp"
+    @AppStorage("lastBookID") private var lastBookID = ""
+    @AppStorage("returnedToLibrary") private var returnedToLibrary = true
+
+    @State private var chapters: [[Token]] = []
+    @State private var chapterTitles: [String] = []
+    @State private var footnotes: [FootnoteRef] = []
+    @State private var tableRefs: [TokenCacheFile.TableMarker] = []
+    @State private var loaded = false
+    @State private var loadError: String?
+
+    @State private var position: BookPosition
+    @State private var mode: ReaderMode
+    @State private var isPlaying = false
+    @State private var pacer = SessionPacer(wpm: 450)
+    @State private var frameDuration: Double = 60.0 / 450
+    @State private var showsTitleCard = false
+    @State private var showsPeek = false
+    @State private var showsControls = true
+    @State private var speedFlash: String?
+    @State private var highlightToken: Int?
+    @State private var teleStartToken: Int = 0
+    @State private var firstVisibleToken: Int = 0
+    @State private var searchResults: [BookPosition] = []
+    @State private var playingSeconds: Double = 0
+    @State private var wordsThisSession = 0
+    @State private var isMakingReadable = false
+    @State private var wasPlayingBeforeResize = false
+    @State private var resizeSettleCounter = 0
+    @State private var lastPinchScale: CGFloat = 1
+    @State private var isFinished = false
+
+    init(book: Book) {
+        self.book = book
+        _position = State(initialValue: book.bookPosition)
+        let storedMode = UserDefaults.standard.string(forKey: "lastReaderMode") ?? "rsvp"
+        _mode = State(initialValue: ReaderMode(storageValue: storedMode))
+    }
+
+    // MARK: Derived
+
+    private var chunkSize: Int { Chunker.normalizedChunkSize(chunkSizeSetting) }
+    private var pacingConfig: PacingConfig {
+        PacingConfig(smartPacing: smartPacing, rampInEnabled: rampIn)
+    }
+    private var currentChapterTokens: [Token] {
+        chapters.indices.contains(position.chapterIndex) ? chapters[position.chapterIndex] : []
+    }
+    private var currentChunkTokens: [Token] {
+        let ch = currentChapterTokens
+        guard ch.indices.contains(position.tokenIndex) else { return [] }
+        let end = min(ch.count, position.tokenIndex + chunkSize)
+        return Array(ch[position.tokenIndex..<end])
+    }
+    private var currentText: String {
+        currentChunkTokens.map(\.text).joined(separator: " ")
+    }
+    private var peekModel: SentencePeekModel? {
+        SentencePeekModel.peek(in: currentChapterTokens, around: position.tokenIndex)
+    }
+    private var stripStyle: RsvpStripStyle {
+        RsvpStripStyle(fontSize: CGFloat(stripFontSize), orpColorHex: orpColorHex,
+                       orpBold: orpBold, orpUnderline: orpUnderline,
+                       trailLength: previewTrailLength, textColorHex: "#FFFFFF")
+    }
+
+    private func cursorAt(_ pos: BookPosition) -> RsvpCursor {
+        RsvpCursor(chapters: chapters, position: pos, chunkSize: chunkSize)
+    }
+
+    private func tokensAroundCurrent() -> (prev: [String], next: [String]) {
+        var cursor = cursorAt(position)
+        var prev: [String] = []
+        var back = cursor
+        for _ in 0..<2 {
+            if back.retreat(), let t = back.currentToken { prev.append(t.text) }
+        }
+        var next: [String] = []
+        var fwd = cursor
+        for _ in 0..<6 {
+            if fwd.advance(), let t = fwd.currentToken { next.append(t.text) }
+        }
+        return (prev, next)
+    }
+
+    // MARK: Body
+
+    var body: some View {
+        GeometryReader { resizeProxy in
+        VStack(spacing: 0) {
+            topBar
+            if let loadError, chapters.isEmpty, !book.isPdfPageMode {
+                ContentUnavailableView {
+                    Label("Couldn't open this book", systemImage: "book.closed")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button("Back to Library") { dismiss() }
+                }
+                .frame(maxHeight: .infinity)
+            } else if book.isPdfPageMode {
+                PdfPagePane(book: book, isMakingReadable: $isMakingReadable) {
+                    Task { await makeReadable() }
+                }
+                .frame(maxHeight: .infinity)
+            } else if !loaded {
+                ProgressView("Opening book…").frame(maxHeight: .infinity)
+            } else {
+                modePane
+                    .frame(maxHeight: .infinity)
+                    .overlay(alignment: .bottom) {
+                        if showsControls || !isPlaying { controlsBar }
+                    }
+                    .overlay(alignment: .top) {
+                        if let speedFlash {
+                            Text(speedFlash)
+                                .font(.headline.weight(.semibold))
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .padding(.top, 10)
+                                .transition(.opacity)
+                        }
+                    }
+            }
+        }
+        .background(Color(uiColor: .systemBackground))
+        // §2/§4.6: resize pauses playback; resume once the size settles.
+        .onChange(of: resizeProxy.size) { old, new in
+            guard old != .zero, old != new else { return }
+            if isPlaying { wasPlayingBeforeResize = true; isPlaying = false }
+            resizeSettleCounter += 1
+        }
+        .task(id: resizeSettleCounter) {
+            guard resizeSettleCounter > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(400))
+            if wasPlayingBeforeResize {
+                wasPlayingBeforeResize = false
+                if !showsPeek { isPlaying = true }
+            }
+        }
+        .task { await loadBook() }
+        .onDisappear {
+            savePosition()
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                if isPlaying { isPlaying = false }
+                savePosition()
+            }
+        }
+        .onChange(of: isPlaying) { _, playing in
+            UIApplication.shared.isIdleTimerDisabled = playing && keepScreenAwake
+            if playing { scheduleControlsAutoHide() }
+            else { showsControls = true; savePosition() }
+        }
+        .onChange(of: mode) { old, new in
+            lastReaderMode = new.rawValue
+            if new == .fullPage && old == .rsvp {
+                highlightToken = position.tokenIndex
+            }
+            if new == .rsvp && old == .fullPage {
+                // §5 sync: RSVP resumes at the Full Page visible word approx.
+                if firstVisibleToken != position.tokenIndex {
+                    setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: firstVisibleToken))
+                }
+            }
+            if new == .teleprompter { teleStartToken = position.tokenIndex }
+        }
+        .onChange(of: showsPeek) { _, peek in
+            if peek { isPlaying = false }
+        }
+        .focusable()
+        .onKeyPress { press in handleKey(press) }
+        // §4.6 batched saves every 5s while playing.
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                if isPlaying { savePosition() }
+            }
+        }
+        .sheet(isPresented: compactPeekBinding) {
+            if let peekModel {
+                NavigationStack {
+                    SentencePeekView(model: peekModel, chapterIndex: position.chapterIndex) { pos in
+                        setPosition(pos); showsPeek = false
+                    } onResume: { showsPeek = false }
+                    .navigationTitle("Sentence Peek")
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Resume") { showsPeek = false } } }
+                }
+                .presentationDetents([.medium, .large])
+            }
+        }
+        }
+    }
+
+    private var compactPeekBinding: Binding<Bool> {
+        Binding(
+            get: { showsPeek && horizontalSizeClass != .regular },
+            set: { if horizontalSizeClass != .regular { showsPeek = $0 } }
+        )
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            Button { returnedToLibrary = true; savePosition(); dismiss() } label: {
+                Label("Library", systemImage: "chevron.left")
+            }
+            Picker("Mode", selection: $mode) {
+                ForEach(ReaderMode.allCases) { m in Text(m.label).tag(m) }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 340)
+            Spacer()
+            Text("\(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "")")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Button { showsControls.toggle() } label: {
+                Image(systemName: showsControls ? "eye.slash" : "eye")
+            }
+            .accessibilityLabel("Toggle controls")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .background(Color(uiColor: .secondarySystemBackground))
+    }
+
+    @ViewBuilder
+    private var modePane: some View {
+        if chapters.isEmpty {
+            ContentUnavailableView("No readable text yet", systemImage: "doc.text.magnifyingglass",
+                                   description: Text("This book has no token stream. Re-import it, or use “Make readable” for scanned PDFs (SPEC §7.2)."))
+        } else {
+            switch mode {
+            case .rsvp:
+                ZStack(alignment: .bottom) {
+                    rsvpStrip
+                    if showsPeek, horizontalSizeClass == .regular, let peekModel {
+                        SentencePeekView(model: peekModel, chapterIndex: position.chapterIndex) { pos in
+                            setPosition(pos); showsPeek = false
+                        } onResume: { showsPeek = false }
+                        .frame(maxHeight: 320)
+                        .background(Color(uiColor: .secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .padding()
+                        .shadow(radius: 12)
+                    }
+                }
+            case .fullPage:
+                FullPageReaderView(
+                    content: FullPageContent.build(chapterTokens: currentChapterTokens, footnotes: footnotes,
+                                                   tableMarkers: tableRefs, chapterIndex: position.chapterIndex),
+                    chapterTitles: chapterTitles.isEmpty ? chapters.indices.map { "Chapter \($0 + 1)" } : chapterTitles,
+                    chapterIndex: position.chapterIndex,
+                    fontSize: CGFloat(pageFontSize),
+                    isPaginated: paginationMode == "paginated",
+                    highlightToken: highlightToken,
+                    onPositionChange: { token in firstVisibleToken = token },
+                    onJumpToRSVP: { token in
+                        setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: token))
+                        pacer.restart(); isPlaying = false; mode = .rsvp
+                    },
+                    onSelectChapter: { idx in
+                        setPosition(BookPosition(chapterIndex: idx, tokenIndex: 0))
+                        highlightToken = 0
+                    },
+                    searchResults: searchResults,
+                    onSearch: { query in
+                        searchResults = LinearSearch.search(query: query, chapters: chapters)
+                    },
+                    onJumpToPosition: { pos in
+                        setPosition(pos); highlightToken = pos.tokenIndex
+                    }
+                )
+                .onAppear { firstVisibleToken = position.tokenIndex }
+            case .teleprompter:
+                TeleprompterView(
+                    tokens: currentChapterTokens,
+                    chapterIndex: position.chapterIndex,
+                    startTokenIndex: teleStartToken,
+                    wpm: pacer.wpm,
+                    fontSize: CGFloat(pageFontSize) + 4,
+                    onPositionApprox: { pos in setPosition(pos) }
+                )
+                .id("tele-\(position.chapterIndex)-\(teleStartToken)")
+            }
+        }
+    }
+
+    private var rsvpStrip: some View {
+        let around = tokensAroundCurrent()
+        return RsvpStripView(
+            style: stripStyle,
+            currentText: currentText,
+            // §4.3 chunk mode: ORP anchors on the middle word of the chunk.
+            currentORPIndex: chunkSize > 1 ? Chunk(tokens: currentChunkTokens).orpIndexInChunkText : -1,
+            previousTexts: around.prev,
+            nextTexts: around.next,
+            chapterTitle: chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "Chapter \(position.chapterIndex + 1)",
+            isPlaying: isPlaying && !showsPeek,
+            frameDurationSeconds: frameDuration,
+            showsTitleCard: showsTitleCard,
+            onAdvance: { advanceFrame() },
+            onTapPlayPause: { togglePlay() },
+            onDoubleTap: {
+                highlightToken = position.tokenIndex
+                mode = .fullPage
+            },
+            onLongPressPeek: { showsPeek = true },
+            onSpeedSwipe: { up in changeSpeed(by: up ? 10 : -10) },
+            onEdgeTap: { left in
+                move(byWords: left ? -10 : 10)
+                showsControls = true
+            },
+            onPinchFont: { delta in
+                let base = CGFloat(stripFontSize)
+                let next = min(72, max(16, base * delta))
+                stripFontSize = Double(next.rounded())
+            },
+            onShowControls: {
+                showsControls = true
+                if isPlaying { scheduleControlsAutoHide() }
+            },
+            onPrepareAhead: {
+                var fwd = cursorAt(position)
+                var texts: [String] = []
+                for _ in 0..<4 {
+                    if fwd.advance(), let t = fwd.currentToken { texts.append(t.text) }
+                }
+                return texts
+            }
+        )
+        .background(Color.black)
+    }
+
+    private var controlsBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 18) {
+                Button { move(byWords: -10) } label: { Image(systemName: "gobackward.10") }
+                    .accessibilityLabel("Back 10 words")
+                Button { togglePlay() } label: {
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill").font(.title3)
+                }
+                .accessibilityLabel(isPlaying ? "Pause" : "Play")
+                Button { move(byWords: 10) } label: { Image(systemName: "goforward.10") }
+                    .accessibilityLabel("Forward 10 words")
+                Button { jumpChapter(by: -1) } label: { Image(systemName: "backward.end.fill") }
+                    .accessibilityLabel("Previous chapter")
+                Button { peekButtonTapped() } label: { Label("Peek", systemImage: "text.magnifyingglass") }
+                Button { jumpChapter(by: 1) } label: { Image(systemName: "forward.end.fill") }
+                    .accessibilityLabel("Next chapter")
+            }
+            HStack(spacing: 10) {
+                Image(systemName: "tortoise")
+                Slider(value: Binding(
+                    get: { Double(pacer.wpm) },
+                    set: { setWpm(Int($0), flash: false) }
+                ), in: 100...1000, step: 10)
+                Image(systemName: "hare")
+                Text("\(pacer.wpm) wpm").font(.caption.weight(.semibold)).monospacedDigit()
+                    .frame(width: 72, alignment: .leading)
+                Stepper("", value: Binding(get: { pacer.wpm }, set: { setWpm($0) }),
+                        in: 100...1000, step: 10)
+                .labelsHidden()
+            }
+            .padding(.horizontal)
+            Text(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 8)
+        .background(.ultraThinMaterial)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    // MARK: - Loading
+
+    private func loadBook() async {
+        if loaded { return }
+        pacer = SessionPacer(wpm: defaultWPM, config: pacingConfig)
+        if book.isPdfPageMode {
+            loaded = true
+            return
+        }
+        if let cache = TokenCacheStore.load(fileName: book.tokenCacheFileName), !cache.chapters.isEmpty {
+            apply(cache: cache)
+            loaded = true
+            return
+        }
+        // Regenerate from stored source (§9 caches are regenerable).
+        if let source = book.sourceFileName {
+            do {
+                let prepared = try await BookImporter().rebuild(sourceFileName: source)
+                apply(cache: prepared.tokenCache())
+                book.tokenCacheFileName = prepared.tokenCacheFileName
+                book.fileHash = prepared.fileHash
+                try? modelContext.save()
+                loaded = true
+                return
+            } catch {
+                loadError = "This book's text cache is missing and couldn't be rebuilt from its file. \(error.localizedDescription)"
+            }
+        }
+        if book.sourceFileName == nil {
+            // Demo/preview books (no files on disk): synthesize a readable
+            // stream so the reader is exercisable in the simulator.
+            apply(cache: Self.demoCache(chapterCount: max(1, book.chapterCount)))
+            loaded = true
+            return
+        }
+        loaded = true
+    }
+
+    private func apply(cache: TokenCacheFile) {
+        chapters = cache.chapters
+        chapterTitles = cache.chapterTitles
+        footnotes = cache.footnotes
+        tableRefs = cache.tableRefs
+        let normalized = cursorAt(position).position
+        position = normalized
+        firstVisibleToken = normalized.tokenIndex
+        teleStartToken = normalized.tokenIndex
+        pacer = SessionPacer(wpm: pacer.wpm == 0 ? defaultWPM : pacer.wpm, config: pacingConfig)
+        frameDuration = computeDuration(at: normalized)
+    }
+
+    private static func demoCache(chapterCount: Int) -> TokenCacheFile {
+        let paragraph = "The quick reader shows one word at a time at a fixed focal point. Preview words trail to the right while the red letter holds still. Long press opens Sentence Peek and double tap opens the full page. Position is shared exactly between every mode."
+        var allChapters: [[Token]] = []
+        var titles: [String] = []
+        for chapter in 0..<chapterCount {
+            titles.append("Chapter \(chapter + 1)")
+            var tokens: [Token] = []
+            let words = paragraph.split(separator: " ")
+            for repeatIndex in 0..<3 {
+                for (i, word) in words.enumerated() {
+                    let isEnd = word.hasSuffix(".") || word.hasSuffix("!")
+                    tokens.append(Token(
+                        text: String(word),
+                        chapterIndex: chapter,
+                        tokenIndex: tokens.count,
+                        characterOffset: tokens.count * 6,
+                        isParagraphStart: i == 0 && repeatIndex == 0,
+                        punctuationClass: isEnd ? .sentenceEnd : .none
+                    ))
+                }
+            }
+            allChapters.append(tokens)
+        }
+        return TokenCacheFile(chapters: allChapters, chapterTitles: titles)
+    }
+
+    private func makeReadable() async {
+        guard let source = book.sourceFileName else { return }
+        isMakingReadable = true
+        defer { isMakingReadable = false }
+        do {
+            let prepared = try await BookImporter().makeReadable(sourceFileName: source)
+            book.isPdfPageMode = false
+            book.isOCR = true
+            book.ingestionDescription = prepared.ingestionDescription
+            book.tokenCacheFileName = prepared.tokenCacheFileName
+            book.wordCount = prepared.wordCount
+            book.chapterCount = prepared.chapters.count
+            book.chapters = prepared.chapters.enumerated().map {
+                ChapterInfoRecord(chapterIndex: $0.offset, title: $0.element.title, tokenCount: $0.element.tokens.count)
+            }
+            book.position = PositionRecord(chapterIndex: 0, tokenIndex: 0)
+            try? modelContext.save()
+            apply(cache: prepared.tokenCache())
+        } catch {
+            loadError = "OCR couldn't finish. \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Playback / position
+
+    private func computeDuration(at pos: BookPosition) -> Double {
+        guard chapters.indices.contains(pos.chapterIndex), !chapters[pos.chapterIndex].isEmpty else {
+            return 60.0 / Double(max(1, pacer.wpm))
+        }
+        var p = pacer
+        p.config = pacingConfig
+        p.wpm = pacer.wpm
+        let durationMs: Double
+        if chunkSize > 1 {
+            let chunkTokens = Array(chapters[pos.chapterIndex].dropFirst(pos.tokenIndex).prefix(chunkSize))
+            durationMs = p.chunkDuration(for: Chunk(tokens: chunkTokens))
+        } else if chapters[pos.chapterIndex].indices.contains(pos.tokenIndex) {
+            durationMs = p.duration(for: chapters[pos.chapterIndex][pos.tokenIndex])
+        } else {
+            durationMs = 60_000.0 / Double(max(1, pacer.wpm))
+        }
+        pacer = p
+        return max(0.02, durationMs / 1000.0)
+    }
+
+    private func setPosition(_ newPosition: BookPosition) {
+        guard !chapters.isEmpty else { position = newPosition; return }
+        let normalized = cursorAt(newPosition).position
+        let old = position
+        position = normalized
+        firstVisibleToken = normalized.tokenIndex
+        if normalized != old {
+            let chapterChanged = normalized.chapterIndex != old.chapterIndex
+            showsTitleCard = chapterChanged && normalized.tokenIndex == 0
+            frameDuration = computeDuration(at: normalized)
+        }
+    }
+
+    private func advanceFrame() {
+        let usedDuration = frameDuration
+        var cursor = cursorAt(position)
+        let oldChapter = position.chapterIndex
+        guard cursor.advanceByChunk() != 0 else {
+            isPlaying = false
+            finishBook()
+            return
+        }
+        wordsThisSession += chunkSize
+        playingSeconds += usedDuration
+        setPosition(cursor.position)
+        if cursor.position.chapterIndex != oldChapter, pauseAtChapterEnd {
+            isPlaying = false
+        }
+    }
+
+    private func finishBook() {
+        book.progressFraction = 1
+        book.shelf = .finished
+        isFinished = true
+        savePosition()
+    }
+
+    private func move(byWords words: Int) {
+        var cursor = cursorAt(position)
+        _ = cursor.advance(byWords: words)
+        setPosition(cursor.position)
+    }
+
+    private func jumpChapter(by delta: Int) {
+        var cursor = cursorAt(position)
+        let moved = delta > 0 ? cursor.goToNextChapter() : cursor.goToPreviousChapter()
+        if moved { setPosition(cursor.position) }
+    }
+
+    private func togglePlay() {
+        if isPlaying {
+            isPlaying = false
+        } else {
+            guard !chapters.isEmpty else { return }
+            pacer.resume()
+            // Recompute current frame under the resume ramp (§4.3).
+            frameDuration = computeDuration(at: position)
+            showsTitleCard = position.tokenIndex == 0 && wordsThisSession == 0
+            isPlaying = true
+        }
+    }
+
+    private func peekButtonTapped() {
+        isPlaying = false
+        showsPeek = true
+    }
+
+    private func setWpm(_ value: Int, flash: Bool = true) {
+        let snapped = Pacing.snappedWpm(value)
+        pacer.wpm = snapped
+        if flash { flashSpeed(snapped) }
+    }
+
+    private func changeSpeed(by delta: Int) {
+        setWpm(pacer.wpm + delta)
+    }
+
+    private func flashSpeed(_ wpmValue: Int) {
+        speedFlash = "\(wpmValue) wpm"
+        Task {
+            try? await Task.sleep(for: .milliseconds(800))
+            if speedFlash == "\(wpmValue) wpm" { speedFlash = nil }
+        }
+    }
+
+    private func scheduleControlsAutoHide() {
+        showsControls = true
+        Task {
+            try? await Task.sleep(for: .milliseconds(2500))
+            if isPlaying { showsControls = false }
+        }
+    }
+
+    // MARK: - Persistence (§4.6, §9)
+
+    private func savePosition() {
+        guard loaded || !chapters.isEmpty else { return }
+        let record = book.position ?? PositionRecord(chapterIndex: 0, tokenIndex: 0)
+        if book.position == nil { book.position = record }
+        record.chapterIndex = position.chapterIndex
+        record.tokenIndex = position.tokenIndex
+        record.updatedAt = Date()
+        record.lastSessionSeconds = playingSeconds
+        book.lastReadAt = Date()
+        if book.progressFraction < 1 {
+            book.shelf = .currentlyReading
+            let total = chapters.reduce(0) { $0 + $1.count }
+            if total > 0 {
+                var read = position.tokenIndex
+                for i in 0..<position.chapterIndex where chapters.indices.contains(i) { read += chapters[i].count }
+                book.progressFraction = min(1, Double(read) / Double(total))
+            }
+        }
+        try? modelContext.save()
+        lastBookID = book.id.uuidString
+        lastReaderMode = mode.rawValue
+        returnedToLibrary = false
+    }
+
+    // MARK: - Keyboard (§4.4)
+
+    private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+        if press.key == .escape {
+            if showsPeek { showsPeek = false } else { showsControls = false }
+            return .handled
+        }
+        if press.key == .space {
+            togglePlay(); return .handled
+        }
+        if press.key == .return {
+            highlightToken = position.tokenIndex
+            mode = .fullPage
+            return .handled
+        }
+        if press.key == KeyEquivalent("p"), !press.modifiers.contains(.command) {
+            peekButtonTapped(); return .handled
+        }
+        if press.key == KeyEquivalent("+"), press.modifiers.contains(.command) {
+            stripFontSize = min(72, stripFontSize + 2); return .handled
+        }
+        if press.key == KeyEquivalent("-"), press.modifiers.contains(.command) {
+            stripFontSize = max(16, stripFontSize - 2); return .handled
+        }
+        switch press.key {
+        case .upArrow:
+            changeSpeed(by: press.modifiers.contains(.shift) ? 50 : 10); return .handled
+        case .downArrow:
+            changeSpeed(by: press.modifiers.contains(.shift) ? -50 : -10); return .handled
+        case .leftArrow:
+            if press.modifiers.contains(.option) { jumpChapter(by: -1) } else { move(byWords: -10) }
+            return .handled
+        case .rightArrow:
+            if press.modifiers.contains(.option) { jumpChapter(by: 1) } else { move(byWords: 10) }
+            return .handled
+        default:
+            return .ignored
+        }
+    }
+}
+
+// MARK: - PDF Path B pane (§7.2: page view + manual OCR)
+
+struct PdfPagePane: View {
+    let book: Book
+    @Binding var isMakingReadable: Bool
+    var onMakeReadable: () -> Void
+
+    @State private var pageIndex = 0
+    @State private var pageImage: UIImage?
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if let pageImage {
+                Image(uiImage: pageImage)
+                    .resizable().scaledToFit()
+                    .frame(maxHeight: .infinity)
+                    .padding()
+            } else {
+                ProgressView("Rendering page…").frame(maxHeight: .infinity)
+            }
+            HStack {
+                Button("Previous page") { pageIndex = max(0, pageIndex - 1) }
+                    .disabled(pageIndex == 0)
+                Text("Page \(pageIndex + 1) of \(max(1, book.pdfPageCount))")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Next page") { pageIndex = min(max(0, book.pdfPageCount - 1), pageIndex + 1) }
+                    .disabled(book.pdfPageCount == 0 || pageIndex >= book.pdfPageCount - 1)
+            }
+            if let description = book.ingestionDescription {
+                Text(description).font(.caption).foregroundStyle(.secondary)
+            }
+            Button {
+                onMakeReadable()
+            } label: {
+                if isMakingReadable {
+                    ProgressView().padding(.trailing, 6)
+                    Text("Reading pages as text…")
+                } else {
+                    Label("Make readable", systemImage: "text.viewfinder")
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            Text("OCR runs on-device only when you tap — never automatically (SPEC §7.2).")
+                .font(.caption2).foregroundStyle(.tertiary)
+        }
+        .task(id: pageIndex) { await loadPage() }
+    }
+
+    private func loadPage() async {
+        guard let url = TokenCacheStore.sourceURL(for: book) else { return }
+        // PdfIngestion renders synchronously; hop off by doing it in a detached task.
+        let idx = pageIndex
+        pageImage = await Task.detached(priority: .userInitiated) {
+            guard let data = try? PdfIngestion_PdfData(url) else { return nil }
+            guard let cg = try? PdfIngestor.renderPage(pdf: data, pageIndex: idx, scale: 2) else { return nil }
+            return UIImage(cgImage: cg)
+        }.value
+    }
+}
+
+// Tiny indirection so the detached task captures Data, not a URL (Sendable).
+private func PdfIngestion_PdfData(_ url: URL) throws -> Data { try Data(contentsOf: url) }

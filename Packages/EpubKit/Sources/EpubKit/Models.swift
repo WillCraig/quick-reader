@@ -1,4 +1,5 @@
 import Foundation
+import RsvpEngine
 
 /// OPF metadata (SPEC §7.1 step 1). Absent fields are nil/empty rather
 /// than failing the import — real-world OPFs are routinely incomplete.

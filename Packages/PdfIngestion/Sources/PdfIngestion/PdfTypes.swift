@@ -1,85 +1,9 @@
 import Foundation
+@_exported import RsvpEngine
 
-// MARK: - Shared token contract (SPEC §4.2; coordinator unifies at merge)
-
-/// Pacing-relevant trailing punctuation of a token (SPEC §4.3).
-public enum PunctuationClass: String, Codable, Sendable, CaseIterable {
-    case none
-    case comma
-    case semicolonColon
-    case sentenceEnd
-    case paragraphEnd
-    case other
-}
-
-/// One word in a chapter's token stream. `text` keeps its attached punctuation
-/// (SPEC §4.2: punctuation is never an orphan token); `punctuationClass`
-/// carries the pacing signal separately.
-public struct Token: Codable, Equatable, Sendable {
-    public var text: String
-    public var chapterIndex: Int
-    public var tokenIndex: Int
-    /// Character offset of this token in its chapter's joined source text
-    /// (paragraphs joined with "\n\n"). Monotonic within a chapter.
-    public var characterOffset: Int
-    public var isParagraphStart: Bool
-    public var isHeading: Bool
-    public var isItalic: Bool
-    public var isBold: Bool
-    public var punctuationClass: PunctuationClass
-
-    public init(
-        text: String,
-        chapterIndex: Int,
-        tokenIndex: Int,
-        characterOffset: Int,
-        isParagraphStart: Bool,
-        isHeading: Bool = false,
-        isItalic: Bool = false,
-        isBold: Bool = false,
-        punctuationClass: PunctuationClass
-    ) {
-        self.text = text
-        self.chapterIndex = chapterIndex
-        self.tokenIndex = tokenIndex
-        self.characterOffset = characterOffset
-        self.isParagraphStart = isParagraphStart
-        self.isHeading = isHeading
-        self.isItalic = isItalic
-        self.isBold = isBold
-        self.punctuationClass = punctuationClass
-    }
-}
-
-public struct FootnoteRef: Codable, Equatable, Sendable {
-    public var id: String
-    public var chapterIndex: Int
-    public var text: String
-
-    public init(id: String, chapterIndex: Int, text: String) {
-        self.id = id
-        self.chapterIndex = chapterIndex
-        self.text = text
-    }
-}
-
-/// The stored reading position (SPEC §4.2): chapter, then token within it.
-public struct BookPosition: Codable, Equatable, Sendable, Comparable {
-    public var chapterIndex: Int
-    public var tokenIndex: Int
-
-    public init(chapterIndex: Int, tokenIndex: Int) {
-        self.chapterIndex = chapterIndex
-        self.tokenIndex = tokenIndex
-    }
-
-    public static func < (lhs: BookPosition, rhs: BookPosition) -> Bool {
-        if lhs.chapterIndex != rhs.chapterIndex {
-            return lhs.chapterIndex < rhs.chapterIndex
-        }
-        return lhs.tokenIndex < rhs.tokenIndex
-    }
-}
+// Canonical token contract (Token/PunctuationClass/FootnoteRef/BookPosition)
+// lives in RsvpEngine (SPEC §4.2, unified in workstream E); this file
+// keeps only PDF-specific types (SPEC §7.2).
 
 // MARK: - PDF paths (SPEC §7.2)
 

@@ -65,16 +65,30 @@ public struct Token: Codable, Equatable, Sendable {
 public struct FootnoteRef: Codable, Equatable, Sendable {
     public var id: String
     public var chapterIndex: Int
+    /// Anchor token within the chapter (EpubKit contribution, SPEC §7.1 step 4).
+    /// Additive field with default 0 so pre-unification caches still decode.
+    public var tokenIndex: Int
     public var text: String
 
-    public init(id: String, chapterIndex: Int, text: String) {
+    public init(id: String, chapterIndex: Int, tokenIndex: Int = 0, text: String) {
         self.id = id
         self.chapterIndex = chapterIndex
+        self.tokenIndex = tokenIndex
         self.text = text
+    }
+
+    // Backward-compatible decoding: old caches have no `tokenIndex` key.
+    private enum CodingKeys: String, CodingKey { case id, chapterIndex, tokenIndex, text }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        chapterIndex = try c.decode(Int.self, forKey: .chapterIndex)
+        tokenIndex = try c.decodeIfPresent(Int.self, forKey: .tokenIndex) ?? 0
+        text = try c.decode(String.self, forKey: .text)
     }
 }
 
-public struct BookPosition: Codable, Equatable, Sendable, Comparable {
+public struct BookPosition: Codable, Equatable, Sendable, Comparable, Hashable {
     public var chapterIndex: Int
     public var tokenIndex: Int
 

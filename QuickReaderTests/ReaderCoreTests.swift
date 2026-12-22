@@ -1,0 +1,269 @@
+import CoreGraphics
+import Foundation
+import RsvpEngine
+import Testing
+import UIKit
+@testable import QuickReader
+
+// Workstream E tests (SPEC §4.1 ORP anchor, §4.5 Peek, §5 sync, §7.4 duplicates).
+// UI gestures/rendering are not XCTest-driven here — see PR notes.
+
+private func token(_ text: String, _ index: Int, _ cls: PunctuationClass = .none, paragraphStart: Bool = false) -> Token {
+    Token(text: text, chapterIndex: 0, tokenIndex: index, characterOffset: index * 7,
+          isParagraphStart: paragraphStart, punctuationClass: cls)
+}
+
+@Suite("ORP anchor invariance (§4.1)")
+struct ORPAnchorTests {
+    @Test("ORP center is invariant across words at stub-measured widths")
+    func anchorInvariance() {
+        let words = ["a", "I", "the", "reading", "phenomenology", "Recommendations", "1,000", "x9!", "antidisestablishmentarianism", "Don't"]
+        let width: CGFloat = 500
+        let anchor = ORPGeometry.anchorX(width: width)
+        #expect(anchor == 200)
+        // Stub measurer: 10pt per Character, ORP width 10pt.
+        for word in words {
+            let orpIndex = ORP.orpIndex(for: word)
+            let preWidth = CGFloat(orpIndex) * 10
+            let orpWidth: CGFloat = 10
+            let origin = ORPGeometry.wordOriginX(anchorX: anchor, preORPWidth: preWidth, orpWidth: orpWidth)
+            let center = ORPGeometry.orpCenterX(originX: origin, preORPWidth: preWidth, orpWidth: orpWidth)
+            #expect(center == anchor, "word \(word) ORP drifted to \(center)")
+        }
+    }
+
+    @Test("Long words scale down around the anchor, short words never shrink")
+    func fitScale() {
+        #expect(ORPGeometry.fitScale(wordWidth: 100, availableWidth: 200) == 1)
+        #expect(ORPGeometry.fitScale(wordWidth: 400, availableWidth: 200) == 0.5)
+        #expect(ORPGeometry.fitScale(wordWidth: 0, availableWidth: 200) == 1)
+    }
+
+    @Test("Trail compresses to 2 in narrow windows and clamps to 0...6")
+    func trailCompression() {
+        #expect(ORPGeometry.effectiveTrailCount(setting: 4, width: 390) == 2)
+        #expect(ORPGeometry.effectiveTrailCount(setting: 4, width: 800) == 4)
+        #expect(ORPGeometry.effectiveTrailCount(setting: 0, width: 800) == 0)
+        #expect(ORPGeometry.effectiveTrailCount(setting: 99, width: 800) == 6)
+        #expect(ORPGeometry.effectiveTrailCount(setting: -3, width: 800) == 0)
+    }
+
+    @Test("Trail opacities follow §4.1")
+    func trailOpacities() {
+        #expect(ORPGeometry.nextTrailOpacity(index: 0) == 1.0)
+        #expect(ORPGeometry.nextTrailOpacity(index: 1) == 0.6)
+        #expect(ORPGeometry.nextTrailOpacity(index: 2) == 0.35)
+        #expect(ORPGeometry.nextTrailOpacity(index: 3) == 0.2)
+    }
+}
+
+@Suite("Real-font ORP shaping (§4.1/§14)")
+struct RealFontShapingTests {
+    @Test("Shaped words have sane ORP metrics at real SF sizes")
+    func shapedMetrics() {
+        let font = UIFont.systemFont(ofSize: 34, weight: .semibold)
+        for word in ["a", "reading", "phenomenology", "antidisestablishmentarianism"] {
+            let shaped = WordShaper.shape(
+                text: word, font: font, orpCharIndex: orpIndex(word),
+                orpColor: .systemRed, textColor: .white, orpBold: false, orpUnderline: false
+            )
+            #expect(shaped.totalWidth > 0)
+            #expect(shaped.height > 0)
+            #expect(shaped.preWidth >= 0)
+            #expect(shaped.orpWidth > 0)
+            #expect(shaped.preWidth + shaped.orpWidth <= shaped.totalWidth + 1.0)
+            // Anchor invariance with real metrics (exact by construction).
+            let anchor: CGFloat = 200
+            let origin = ORPGeometry.wordOriginX(anchorX: anchor, preORPWidth: shaped.preWidth, orpWidth: shaped.orpWidth)
+            #expect(ORPGeometry.orpCenterX(originX: origin, preORPWidth: shaped.preWidth, orpWidth: shaped.orpWidth) == anchor)
+        }
+    }
+    private func orpIndex(_ word: String) -> Int { ORP.orpIndex(for: word) }
+}
+
+@Suite("Sentence splitting for Peek (§4.5)")
+struct SentencePeekTests {
+    private var chapter: [Token] {
+        [
+            token("Hello", 0, paragraphStart: true),
+            token("world.", 1, .sentenceEnd),
+            token("Second", 2),
+            token("sentence!", 3, .sentenceEnd),
+            token("A", 4, paragraphStart: true),
+            token("fragment", 5, .paragraphEnd),
+            token("Trailing", 6),
+        ]
+    }
+
+    @Test("Sentences split on sentenceEnd and paragraphEnd")
+    func splitting() {
+        let sentences = SentencePeekModel.sentences(in: chapter)
+        #expect(sentences.count == 4)
+        #expect(sentences[0].tokenRange == 0..<2)
+        #expect(sentences[1].tokenRange == 2..<4)
+        #expect(sentences[2].tokenRange == 4..<6)
+        #expect(sentences[3].tokenRange == 6..<7)
+        #expect(sentences[1].text == "Second sentence!")
+    }
+
+    @Test("Peek around a middle word gives prev/current/next")
+    func peekMiddle() {
+        let peek = SentencePeekModel.peek(in: chapter, around: 3)!
+        #expect(peek.current.tokenRange == 2..<4)
+        #expect(peek.previous?.tokenRange == 0..<2)
+        #expect(peek.next?.tokenRange == 4..<6)
+        #expect(peek.currentTokenIndex == 3)
+    }
+
+    @Test("Peek at book edges has nil neighbours, never crashes")
+    func peekEdges() {
+        let first = SentencePeekModel.peek(in: chapter, around: 0)!
+        #expect(first.previous == nil)
+        #expect(first.current.tokenRange == 0..<2)
+        let last = SentencePeekModel.peek(in: chapter, around: 6)!
+        #expect(last.next == nil)
+        #expect(last.current.tokenRange == 6..<7)
+        #expect(SentencePeekModel.peek(in: [], around: 0) == nil)
+    }
+}
+
+@Suite("Position sync: character offset <-> token (§5)")
+struct PositionSyncTests {
+    private var tokens: [Token] {
+        [
+            token("The", 0, paragraphStart: true),
+            token("quick", 1),
+            token("brown.", 2, .sentenceEnd),
+            token("New", 3, paragraphStart: true),
+            token("paragraph", 4),
+        ]
+    }
+
+    @Test("Every token round-trips offset -> token -> offset")
+    func roundTrip() {
+        let built = ChapterTextBuilder.build(tokens: tokens)
+        for index in tokens.indices {
+            let offset = ChapterTextBuilder.characterOffset(ofToken: index, in: built)!
+            #expect(ChapterTextBuilder.tokenIndex(forCharacterOffset: offset, in: built) == index)
+            // Middle of the token maps back to the same token.
+            let mid = offset + max(0, (tokens[index].text.count - 1) / 2)
+            #expect(ChapterTextBuilder.tokenIndex(forCharacterOffset: mid, in: built) == index)
+        }
+    }
+
+    @Test("Offsets clamp to first/last token")
+    func clamping() {
+        let built = ChapterTextBuilder.build(tokens: tokens)
+        #expect(ChapterTextBuilder.tokenIndex(forCharacterOffset: -10, in: built) == 0)
+        #expect(ChapterTextBuilder.tokenIndex(forCharacterOffset: 10_000, in: built) == 4)
+        #expect(ChapterTextBuilder.tokenIndex(forCharacterOffset: 0, in: ChapterTextBuilder.build(tokens: [])) == nil)
+    }
+
+    @Test("Paragraph break is \\n\\n in built text")
+    func paragraphBreak() {
+        let built = ChapterTextBuilder.build(tokens: tokens)
+        #expect(built.text.contains("brown.\n\nNew"))
+    }
+
+    @Test("Footnote dagger shifts following ranges but token lookup still syncs")
+    func footnoteShift() {
+        let notes = [FootnoteRef(id: "n1", chapterIndex: 0, tokenIndex: 1, text: "A note.")]
+        let content = FullPageContent.build(chapterTokens: tokens, footnotes: notes, tableMarkers: [], chapterIndex: 0)
+        #expect(content.footnoteMarkers.count == 1)
+        #expect(content.footnoteMarkers.first?.text == "A note.")
+        // Token 2 ("brown.") still resolves by its (shifted) start offset.
+        let range = content.characterRange(ofToken: 2)!
+        #expect(content.tokenIndex(forCharacterOffset: range.lowerBound) == 2)
+        #expect(content.built.text.contains("†"))
+    }
+
+    @Test("RSVP<->FullPage exact sync: same BookPosition resolves in both")
+    func exactSync() {
+        let position = BookPosition(chapterIndex: 0, tokenIndex: 3)
+        let built = ChapterTextBuilder.build(tokens: tokens)
+        let offset = ChapterTextBuilder.characterOffset(ofToken: position.tokenIndex, in: built)!
+        let back = ChapterTextBuilder.tokenIndex(forCharacterOffset: offset, in: built)!
+        #expect(BookPosition(chapterIndex: 0, tokenIndex: back) == position)
+    }
+}
+
+@Suite("Importer duplicates and hashing (§7.4)")
+struct DuplicateTests {
+    @Test("File hash is deterministic and content-sensitive")
+    func hash() {
+        let a = BookImporter.fileHash(data: Data("same".utf8))
+        let b = BookImporter.fileHash(data: Data("same".utf8))
+        let c = BookImporter.fileHash(data: Data("different".utf8))
+        #expect(a == b)
+        #expect(a != c)
+        #expect(a.count == 64)
+    }
+
+    @Test("Same hash is a duplicate")
+    func sameHash() {
+        let existing = [ExistingBookIdentity(hash: "abc", title: "Other", author: "Someone")]
+        let decision = DuplicateDetector.decide(existing: existing, candidateHash: "abc", candidateTitle: "New", candidateAuthor: "New")
+        #expect(decision == .duplicate(existingIndex: 0, sameHash: true))
+    }
+
+    @Test("Same normalized title+author with different hash is a duplicate")
+    func sameTitleAuthor() {
+        let existing = [ExistingBookIdentity(hash: "xyz", title: "Utilitarianism", author: "John Stuart Mill")]
+        let decision = DuplicateDetector.decide(
+            existing: existing, candidateHash: "other",
+            candidateTitle: "utilitarianism!", candidateAuthor: "john stuart mill"
+        )
+        #expect(decision == .duplicate(existingIndex: 0, sameHash: false))
+    }
+
+    @Test("Unrelated book is not a duplicate")
+    func noDuplicate() {
+        let existing = [ExistingBookIdentity(hash: "xyz", title: "Utilitarianism", author: "Mill")]
+        let decision = DuplicateDetector.decide(existing: existing, candidateHash: "other", candidateTitle: "Middlemarch", candidateAuthor: "Eliot")
+        #expect(decision == .none)
+        #expect(DuplicateDetector.decide(existing: [], candidateHash: "x", candidateTitle: "T", candidateAuthor: "A") == .none)
+    }
+}
+
+@Suite("Linear search (§5 fallback)")
+struct LinearSearchTests {
+    @Test("Phrase search returns token positions")
+    func phrase() {
+        let chapters: [[Token]] = [[
+            token("The", 0), token("quick", 1), token("brown", 2), token("fox.", 3, .sentenceEnd),
+        ], [
+            token("Another", 0), token("quick", 1), token("one.", 2, .sentenceEnd),
+        ]]
+        // tokenIndexes in chapter 1 here reuse helper (chapterIndex 0 in tokens);
+        // search uses enumeration index for chapter, which is what we assert.
+        let results = LinearSearch.search(query: "quick brown", chapters: chapters)
+        #expect(results == [BookPosition(chapterIndex: 0, tokenIndex: 1)])
+        let single = LinearSearch.search(query: "QUICK", chapters: chapters)
+        #expect(single.count == 2)
+        #expect(LinearSearch.search(query: "", chapters: chapters).isEmpty)
+    }
+}
+
+@Suite("Canonical contract (unified §4.2)")
+struct CanonicalContractTests {
+    @Test("FootnoteRef decodes pre-unification JSON without tokenIndex")
+    func footnoteBackwardDecode() throws {
+        let json = #"{"id":"n1","chapterIndex":2,"text":"A note."}"#
+        let decoded = try JSONDecoder().decode(FootnoteRef.self, from: Data(json.utf8))
+        #expect(decoded.tokenIndex == 0)
+        #expect(decoded.text == "A note.")
+    }
+
+    @Test("FootnoteRef with tokenIndex round-trips (EpubKit anchor)")
+    func footnoteRoundTrip() throws {
+        let note = FootnoteRef(id: "n1", chapterIndex: 1, tokenIndex: 42, text: "Anchor.")
+        let data = try JSONEncoder().encode(note)
+        #expect(try JSONDecoder().decode(FootnoteRef.self, from: data) == note)
+    }
+
+    @Test("BookPosition is Hashable (EpubKit index sets)")
+    func positionHashable() {
+        let set: Set<BookPosition> = [BookPosition(chapterIndex: 0, tokenIndex: 1), BookPosition(chapterIndex: 0, tokenIndex: 1)]
+        #expect(set.count == 1)
+    }
+}

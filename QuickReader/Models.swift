@@ -1,85 +1,11 @@
 import Foundation
 import SwiftData
+import RsvpEngine
 
-// MARK: - Shared token contract (SPEC §4.2)
-//
-// These types are the cross-workstream contract. The canonical token stream
-// for a book is a cached, regenerable file per book (SPEC §9) — tokens are
-// deliberately NOT modeled in SwiftData.
-
-public enum PunctuationClass: String, Codable, Sendable {
-    case none
-    case comma
-    case semicolonColon
-    case sentenceEnd
-    case paragraphEnd
-    case other
-}
-
-public struct Token: Codable, Equatable, Sendable {
-    public var text: String
-    public var chapterIndex: Int
-    public var tokenIndex: Int
-    public var characterOffset: Int
-    public var isParagraphStart: Bool
-    public var isHeading: Bool
-    public var isItalic: Bool
-    public var isBold: Bool
-    public var punctuationClass: PunctuationClass
-
-    public init(
-        text: String,
-        chapterIndex: Int,
-        tokenIndex: Int,
-        characterOffset: Int,
-        isParagraphStart: Bool,
-        isHeading: Bool,
-        isItalic: Bool,
-        isBold: Bool,
-        punctuationClass: PunctuationClass
-    ) {
-        self.text = text
-        self.chapterIndex = chapterIndex
-        self.tokenIndex = tokenIndex
-        self.characterOffset = characterOffset
-        self.isParagraphStart = isParagraphStart
-        self.isHeading = isHeading
-        self.isItalic = isItalic
-        self.isBold = isBold
-        self.punctuationClass = punctuationClass
-    }
-}
-
-public struct FootnoteRef: Codable, Equatable, Sendable {
-    public var id: String
-    public var chapterIndex: Int
-    public var text: String
-
-    public init(id: String, chapterIndex: Int, text: String) {
-        self.id = id
-        self.chapterIndex = chapterIndex
-        self.text = text
-    }
-}
-
-/// Single source of truth for position (SPEC §4.2): page numbers are derived,
-/// never stored.
-public struct BookPosition: Codable, Equatable, Sendable, Comparable {
-    public var chapterIndex: Int
-    public var tokenIndex: Int
-
-    public init(chapterIndex: Int, tokenIndex: Int) {
-        self.chapterIndex = chapterIndex
-        self.tokenIndex = tokenIndex
-    }
-
-    public static func < (lhs: BookPosition, rhs: BookPosition) -> Bool {
-        if lhs.chapterIndex != rhs.chapterIndex {
-            return lhs.chapterIndex < rhs.chapterIndex
-        }
-        return lhs.tokenIndex < rhs.tokenIndex
-    }
-}
+// Shared token contract (Token / PunctuationClass / FootnoteRef / BookPosition,
+// SPEC §4.2) is canonical in RsvpEngine and imported here — one definition
+// everywhere (workstream E unification). Token streams are cached files,
+// deliberately NOT modeled in SwiftData (SPEC §9).
 
 // MARK: - Enums stored as raw strings
 
@@ -137,6 +63,13 @@ public final class Book {
     /// Regenerable token-cache file name, rebuilt per device if missing (SPEC §9).
     public var tokenCacheFileName: String?
     @Attribute(.externalStorage) public var coverData: Data?
+    /// SHA-256 hex of the source file, for duplicate detection (SPEC §7.4).
+    public var fileHash: String?
+    /// True for scanned PDFs in Path B page view until OCR is run (SPEC §7.2).
+    public var isPdfPageMode: Bool = false
+    public var pdfPageCount: Int = 0
+    /// Plain-language ingestion line shown on the Book Sheet (SPEC §7.2).
+    public var ingestionDescription: String?
     public var createdAt: Date = Date()
     public var lastReadAt: Date?
 

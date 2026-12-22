@@ -3,6 +3,7 @@ import Foundation
 import XCTest
 
 @testable import EpubKit
+import RsvpEngine
 
 /// Tests build a minimal EPUB entirely in code at test time (SPEC §13
 /// fixture 6 shape, scaled down): a zip written entry-by-entry — STORE

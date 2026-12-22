@@ -10,9 +10,12 @@ let package = Package(
     products: [
         .library(name: "EpubKit", targets: ["EpubKit"])
     ],
+    dependencies: [
+        .package(path: "../RsvpEngine"),
+    ],
     targets: [
-        .target(name: "EpubKit"),
-        .testTarget(name: "EpubKitTests", dependencies: ["EpubKit"]),
+        .target(name: "EpubKit", dependencies: ["RsvpEngine"]),
+        .testTarget(name: "EpubKitTests", dependencies: ["EpubKit", "RsvpEngine"]),
     ],
     swiftLanguageModes: [.v6]
 )

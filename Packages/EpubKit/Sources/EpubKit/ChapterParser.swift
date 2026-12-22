@@ -1,4 +1,5 @@
 import Foundation
+import RsvpEngine
 
 /// A footnote definition found during a chapter walk, before anchoring.
 struct FootnoteDefinitionCollected: Sendable {

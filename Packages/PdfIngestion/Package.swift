@@ -10,11 +10,14 @@ let package = Package(
     products: [
         .library(name: "PdfIngestion", targets: ["PdfIngestion"]),
     ],
+    dependencies: [
+        .package(path: "../RsvpEngine"),
+    ],
     targets: [
-        .target(name: "PdfIngestion"),
+        .target(name: "PdfIngestion", dependencies: ["RsvpEngine"]),
         .testTarget(
             name: "PdfIngestionTests",
-            dependencies: ["PdfIngestion"]
+            dependencies: ["PdfIngestion", "RsvpEngine"]
         ),
     ],
     swiftLanguageModes: [.v6]

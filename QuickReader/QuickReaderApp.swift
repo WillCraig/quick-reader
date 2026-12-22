@@ -1,4 +1,5 @@
 import SwiftUI
+import RsvpEngine
 import SwiftData
 
 /// App entry (SPEC §2, §3, §15): SwiftUI shell, window-size adaptive.
@@ -39,16 +40,39 @@ struct QuickReaderApp: App {
 private struct RootView: View {
     @Query(sort: \PositionRecord.updatedAt, order: .reverse) private var positions: [PositionRecord]
     @Query(sort: \Book.lastReadAt, order: .reverse) private var books: [Book]
+    @AppStorage("lastBookID") private var lastBookID = ""
+    @AppStorage("returnedToLibrary") private var returnedToLibrary = true
+
+    private var lastBook: Book? {
+        if !lastBookID.isEmpty, let uuid = UUID(uuidString: lastBookID),
+           let match = books.first(where: { $0.id == uuid }) {
+            return match
+        }
+        // Fall back to the book owning the most recently updated position.
+        if let position = positions.first {
+            return books.first(where: { $0.id == position.book?.id })
+        }
+        return books.first
+    }
 
     var body: some View {
         GeometryReader { proxy in
             if proxy.size.height < 260 {
-                // Strip shape (§2): RSVP only, minimal chrome. Stub until E.
-                let latest = positions.first
-                ReaderPlaceholderView(
-                    bookTitle: books.first?.title ?? "No book open",
-                    position: latest?.bookPosition ?? BookPosition(chapterIndex: 0, tokenIndex: 0)
-                )
+                // Strip shape (§2): RSVP only, minimal chrome.
+                if let book = lastBook, !book.isPdfPageMode {
+                    ReaderView(book: book)
+                } else {
+                    ReaderPlaceholderView(
+                        bookTitle: lastBook?.title ?? "No book open",
+                        position: lastBook?.bookPosition ?? BookPosition(chapterIndex: 0, tokenIndex: 0)
+                    )
+                }
+            } else if !returnedToLibrary, let book = lastBook {
+                // Resume rule (§3): relaunch returns to last book/mode unless
+                // the user explicitly went to Library last session.
+                NavigationStack {
+                    ReaderView(book: book)
+                }
             } else {
                 NavigationStack {
                     LibraryView()

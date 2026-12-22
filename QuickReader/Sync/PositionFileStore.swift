@@ -1,4 +1,5 @@
 import Foundation
+import RsvpEngine
 
 // MARK: - Crash-safe local position file (SPEC §9, §4.6)
 //

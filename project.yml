@@ -13,12 +13,23 @@ settings:
     MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_STRICT_CONCURRENCY: complete
+packages:
+  RsvpEngine:
+    path: Packages/RsvpEngine
+  EpubKit:
+    path: Packages/EpubKit
+  PdfIngestion:
+    path: Packages/PdfIngestion
 targets:
   QuickReader:
     type: application
     platform: iOS
     sources:
       - path: QuickReader
+    dependencies:
+      - package: RsvpEngine
+      - package: EpubKit
+      - package: PdfIngestion
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.QuickReader
@@ -44,6 +55,9 @@ targets:
       - path: QuickReaderTests
     dependencies:
       - target: QuickReader
+      - package: RsvpEngine
+      - package: EpubKit
+      - package: PdfIngestion
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.QuickReaderTests
