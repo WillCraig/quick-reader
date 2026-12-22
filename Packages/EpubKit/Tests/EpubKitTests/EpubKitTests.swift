@@ -1,0 +1,487 @@
+import Compression
+import Foundation
+import XCTest
+
+@testable import EpubKit
+
+/// Tests build a minimal EPUB entirely in code at test time (SPEC §13
+/// fixture 6 shape, scaled down): a zip written entry-by-entry — STORE
+/// by default, DEFLATE on request — containing mimetype, container.xml,
+/// OPF, an EPUB 3 nav, two XHTML chapters with heading/paragraph/italic/
+/// bold/footnote/table, and cover bytes. No real .epub files anywhere.
+final class EpubKitTests: XCTestCase {
+
+    // MARK: - EPUB 3 fixture (nav, footnotes, table, cover, series)
+
+    func testEPUB3MetadataChaptersTokensFootnoteCoverAndIndex() throws {
+        let book = try EpubParser.parse(data: makeEPUB3Fixture(), fileName: "fixture.epub")
+
+        // Metadata (SPEC §7.1 step 1)
+        XCTAssertEqual(book.metadata.title, "The Quiet Comet")
+        XCTAssertEqual(book.metadata.authors, ["Ada Example"]) // editor role excluded
+        XCTAssertEqual(book.metadata.author, "Ada Example")
+        XCTAssertEqual(book.metadata.language, "en")
+        XCTAssertEqual(book.metadata.series, "Comet Cycle")
+        XCTAssertEqual(book.metadata.seriesIndex, "2")
+        XCTAssertEqual(book.metadata.identifier, "urn:uuid:fixture-1")
+        XCTAssertTrue(book.warnings.isEmpty, "clean import should not warn: \(book.warnings)")
+
+        // Cover + manifest images (SPEC §7.1 step 5)
+        XCTAssertEqual(book.coverData, coverBytes)
+        XCTAssertEqual(book.images.map(\.id), ["cover-img", "diagram-img"])
+        XCTAssertEqual(book.images.first?.href, "OEBPS/images/cover.png")
+
+        // Chapters: nav titles beat the in-document headings (§7.1 step 2)
+        XCTAssertEqual(book.chapters.count, 2)
+        XCTAssertEqual(book.chapters[0].title, "Departure at Dawn")
+        XCTAssertEqual(book.chapters[1].title, "The Harbor Light")
+        XCTAssertEqual(book.chapters[0].href, "OEBPS/chapter1.xhtml")
+        XCTAssertEqual(book.chapters[0].imageHrefs, ["OEBPS/images/diagram.png"])
+
+        // TOC keeps nav order, nesting depth, fragments (§7.1 step 2)
+        XCTAssertEqual(book.toc.count, 3)
+        XCTAssertEqual(book.toc[0].title, "Departure at Dawn")
+        XCTAssertEqual(book.toc[0].chapterIndex, 0)
+        XCTAssertEqual(book.toc[1].title, "The Harbor Light")
+        XCTAssertEqual(book.toc[1].fragment, "top")
+        XCTAssertEqual(book.toc[1].depth, 0)
+        XCTAssertEqual(book.toc[2].title, "Second Sailing")
+        XCTAssertEqual(book.toc[2].depth, 1)
+        XCTAssertEqual(book.toc[2].chapterIndex, 1)
+
+        // Token stream (SPEC §4.2) — hand-counted from the fixture text.
+        let chapter1 = book.chapters[0]
+        XCTAssertEqual(chapter1.tokens.count, 31)
+        XCTAssertEqual(book.chapters[1].tokens.count, 20)
+
+        XCTAssertTrue(chapter1.tokens[0].isHeading)
+        XCTAssertTrue(chapter1.tokens[0].isParagraphStart)
+        XCTAssertEqual(chapter1.tokens[0].text, "Chapter")
+        XCTAssertTrue(chapter1.tokens[2].isParagraphStart)
+        XCTAssertFalse(chapter1.tokens[2].isHeading)
+        XCTAssertTrue(chapter1.tokens[17].isParagraphStart)
+        XCTAssertTrue(chapter1.tokens[26].isParagraphStart)
+
+        // Style runs (§4.2): italics and bold preserved.
+        XCTAssertTrue(chapter1.tokens[9].isItalic)
+        XCTAssertTrue(chapter1.tokens[10].isItalic)
+        XCTAssertFalse(chapter1.tokens[9].isBold)
+        XCTAssertTrue(book.chapters[1].tokens[7].isBold)
+        XCTAssertEqual(book.chapters[1].tokens[7].text, "dark")
+
+        // Punctuation classes incl. abbreviation exceptions (§4.2/§4.3).
+        XCTAssertEqual(chapter1.tokens[2].text, "Dr.")
+        XCTAssertEqual(chapter1.tokens[2].punctuationClass, .none)
+        XCTAssertEqual(chapter1.tokens[5].text, "1,000.50") // number stays one token
+        XCTAssertEqual(chapter1.tokens[6].punctuationClass, .comma)
+        XCTAssertEqual(chapter1.tokens[21].punctuationClass, .sentenceEnd) // "said."
+        XCTAssertEqual(chapter1.tokens[16].punctuationClass, .paragraphEnd) // "harbor."
+        XCTAssertEqual(book.chapters[1].tokens[8].punctuationClass, .semicolonColon) // "water;"
+        XCTAssertEqual(book.chapters[1].tokens[17].text, "e.g.")
+        XCTAssertEqual(book.chapters[1].tokens[17].punctuationClass, .none)
+        XCTAssertEqual(book.chapters[1].tokens[18].punctuationClass, .sentenceEnd) // "calm..."
+
+        // Hyphenated line break rejoined (§4.2).
+        XCTAssertEqual(book.chapters[1].tokens[15].text, "example")
+
+        // Positions + character offsets into chapter plain text (§4.2).
+        let harbor = chapter1.tokens[16]
+        XCTAssertEqual(harbor.text, "harbor.")
+        XCTAssertEqual(chapter1.tokens[0].characterOffset, 0)
+        let harborRange = try XCTUnwrap(chapter1.text.range(of: "harbor."))
+        XCTAssertEqual(harbor.characterOffset, chapter1.text.distance(from: chapter1.text.startIndex, to: harborRange.lowerBound))
+        XCTAssertEqual(harbor.chapterIndex, 0)
+        XCTAssertEqual(harbor.tokenIndex, 16)
+
+        // Footnote (§7.1 step 4): excluded from stream, kept as popover
+        // data anchored at the reference marker (next token index 26).
+        XCTAssertEqual(book.footnotes.count, 1)
+        XCTAssertEqual(book.footnotes[0].id, "fn1")
+        XCTAssertEqual(book.footnotes[0].chapterIndex, 0)
+        XCTAssertEqual(book.footnotes[0].tokenIndex, 26)
+        XCTAssertEqual(book.footnotes[0].text, "The ferry once carried oranges to the island.")
+        let allTokenText = book.chapters.flatMap(\.tokens).map(\.text).joined(separator: " ")
+        XCTAssertFalse(allTokenText.contains("oranges"), "footnote text must not be in the token stream")
+        XCTAssertFalse(allTokenText.contains("[1]"), "reference marker must not be a token")
+
+        // Table (§5): skipped from tokens, recorded as a marker.
+        XCTAssertFalse(allTokenText.contains("tidal"))
+        XCTAssertEqual(book.tableRefs, [TableRef(chapterIndex: 0, tokenIndex: 26)])
+
+        // Full-text index (§7.1 step 6).
+        XCTAssertEqual(book.search("harbor"), [BookPosition(chapterIndex: 0, tokenIndex: 16)])
+        XCTAssertEqual(book.search("HARBOR"), [BookPosition(chapterIndex: 0, tokenIndex: 16)])
+        XCTAssertEqual(book.search("soon now"), [BookPosition(chapterIndex: 0, tokenIndex: 9)])
+        XCTAssertEqual(book.search("oranges"), [])
+        XCTAssertEqual(book.search("tidal"), [])
+        XCTAssertEqual(book.search(""), [])
+    }
+
+    func testDeflatedEPUBParsesTheSame() throws {
+        // Real-world EPUBs DEFLATE their XHTML; Compression raw-deflate
+        // entries must round-trip through the ZIP reader.
+        let book = try EpubParser.parse(data: makeEPUB3Fixture(deflate: true), fileName: "deflated.epub")
+        XCTAssertEqual(book.metadata.title, "The Quiet Comet")
+        XCTAssertEqual(book.chapters.count, 2)
+        XCTAssertEqual(book.chapters[0].tokens.count, 31)
+        XCTAssertEqual(book.footnotes.count, 1)
+        XCTAssertEqual(book.coverData, coverBytes)
+    }
+
+    // MARK: - EPUB 2 fixture (NCX, meta cover, calibre series)
+
+    func testEPUB2NCXChaptersAndMetaCover() throws {
+        let book = try EpubParser.parse(data: makeEPUB2Fixture(), fileName: "epub2.epub")
+
+        XCTAssertEqual(book.metadata.title, "NCX Book")
+        XCTAssertEqual(book.metadata.authors, ["Grace Hopper"])
+        XCTAssertEqual(book.metadata.series, "Old Series")
+        XCTAssertEqual(book.metadata.seriesIndex, "7")
+        XCTAssertEqual(book.coverData, coverBytes) // via <meta name="cover">
+
+        XCTAssertEqual(book.chapters.count, 1)
+        XCTAssertEqual(book.chapters[0].title, "NCX Opening Title") // NCX beats heading
+        XCTAssertEqual(book.chapters[0].tokens.count, 10)
+
+        XCTAssertEqual(book.toc.count, 2)
+        XCTAssertEqual(book.toc[0].chapterIndex, 0)
+        XCTAssertEqual(book.toc[0].fragment, "start")
+        XCTAssertEqual(book.toc[1].depth, 1)
+        XCTAssertEqual(book.toc[1].title, "Nested Part")
+    }
+
+    // MARK: - Failure + partial import (SPEC §12)
+
+    func testCorruptZipThrowsNamedError() {
+        let corrupt = Data("this is not a zip archive at all, not even close......".utf8)
+        XCTAssertThrowsError(try EpubParser.parse(data: corrupt, fileName: "broken.epub")) { error in
+            guard let epubError = error as? EpubError, case .corruptZip(let file, _) = epubError else {
+                return XCTFail("expected EpubError.corruptZip, got \(error)")
+            }
+            XCTAssertEqual(file, "broken.epub")
+            XCTAssertTrue(epubError.message.contains("broken.epub"), epubError.message)
+        }
+
+        // A truncated real zip must also fail as corrupt, not crash.
+        var truncated = makeEPUB3Fixture()
+        truncated.removeLast(10)
+        XCTAssertThrowsError(try EpubParser.parse(data: truncated, fileName: "truncated.epub")) { error in
+            guard let epubError = error as? EpubError, case .corruptZip = epubError else {
+                return XCTFail("expected corruptZip for truncated zip, got \(error)")
+            }
+        }
+    }
+
+    func testMissingContainerAndMissingOPFThrowNamedErrors() {
+        let noContainer = makeZip(files: [("mimetype", Data("application/epub+zip".utf8), false)])
+        XCTAssertThrowsError(try EpubParser.parse(data: noContainer, fileName: "nocontainer.epub")) { error in
+            guard let epubError = error as? EpubError, case .missingContainerXML(let file) = epubError else {
+                return XCTFail("expected missingContainerXML, got \(error)")
+            }
+            XCTAssertEqual(file, "nocontainer.epub")
+        }
+
+        let container = """
+        <?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/absent.opf" media-type="application/oebps-package+xml"/></rootfiles></container>
+        """
+        let noOPF = makeZip(files: [("META-INF/container.xml", Data(container.utf8), false)])
+        XCTAssertThrowsError(try EpubParser.parse(data: noOPF, fileName: "noopf.epub")) { error in
+            guard let epubError = error as? EpubError, case .missingOPF = epubError else {
+                return XCTFail("expected missingOPF, got \(error)")
+            }
+        }
+    }
+
+    func testPartialImportReturnsChaptersAroundMissingSpineFile() throws {
+        let book = try EpubParser.parse(
+            data: makeEPUB3Fixture(spineIncludesMissingChapter: true),
+            fileName: "partial.epub")
+        XCTAssertEqual(book.chapters.count, 2)
+        XCTAssertEqual(book.chapters.map(\.title), ["Departure at Dawn", "The Harbor Light"])
+        XCTAssertTrue(
+            book.warnings.contains(where: { $0.contains("missing.xhtml") }),
+            "expected a warning naming the missing file, got \(book.warnings)")
+        XCTAssertEqual(book.footnotes.count, 1)
+    }
+
+    // MARK: - ZIP reader units (@testable)
+
+    func testZipArchiveStoreDeflateAndCRC() throws {
+        XCTAssertEqual(ZipArchive.crc32(Data("123456789".utf8)), 0xCBF4_3926)
+
+        let plainData = Data("hello hello hello, deflate me".utf8)
+        let zip = makeZip(files: [
+            ("plain.txt", plainData, false),
+            ("packed.txt", plainData, true),
+        ])
+        let archive = try ZipArchive(data: zip, fileName: "units.zip")
+        XCTAssertEqual(try archive.data(forEntryNamed: "plain.txt"), plainData)
+        XCTAssertEqual(try archive.data(forEntryNamed: "packed.txt"), plainData)
+        XCTAssertThrowsError(try archive.data(forEntryNamed: "absent.txt")) { error in
+            guard let epubError = error as? EpubError, case .missingFile = epubError else {
+                return XCTFail("expected missingFile, got \(error)")
+            }
+        }
+    }
+
+    func testBookPositionOrdering() {
+        XCTAssertTrue(BookPosition(chapterIndex: 0, tokenIndex: 5) < BookPosition(chapterIndex: 1, tokenIndex: 0))
+        XCTAssertTrue(BookPosition(chapterIndex: 1, tokenIndex: 2) < BookPosition(chapterIndex: 1, tokenIndex: 3))
+        XCTAssertFalse(BookPosition(chapterIndex: 1, tokenIndex: 3) < BookPosition(chapterIndex: 1, tokenIndex: 3))
+        XCTAssertEqual(
+            [BookPosition(chapterIndex: 1, tokenIndex: 0), BookPosition(chapterIndex: 0, tokenIndex: 9)].sorted(),
+            [BookPosition(chapterIndex: 0, tokenIndex: 9), BookPosition(chapterIndex: 1, tokenIndex: 0)])
+    }
+
+    // MARK: - Fixture construction
+
+    private var coverBytes: Data {
+        Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4])
+    }
+
+    private func makeEPUB3Fixture(deflate: Bool = false, spineIncludesMissingChapter: Bool = false) -> Data {
+        let missingItem = spineIncludesMissingChapter
+            ? "<item id=\"chX\" href=\"missing.xhtml\" media-type=\"application/xhtml+xml\"/>"
+            : ""
+        let missingRef = spineIncludesMissingChapter ? "<itemref idref=\"chX\"/>" : ""
+
+        let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:fixture-1</dc:identifier>
+        <dc:title>The Quiet Comet</dc:title>
+        <dc:creator opf:role="aut">Ada Example</dc:creator>
+        <dc:creator opf:role="edt">Ed Torial</dc:creator>
+        <dc:language>en</dc:language>
+        <meta property="belongs-to-collection" id="series-col">Comet Cycle</meta>
+        <meta refines="#series-col" property="group-position">2</meta>
+        <meta name="cover" content="cover-img"/>
+        </metadata>
+        <manifest>
+        <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+        <item id="diagram-img" href="images/diagram.png" media-type="image/png"/>
+        <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="ch2" href="chapter2.xhtml" media-type="application/xhtml+xml"/>
+        \(missingItem)
+        </manifest>
+        <spine>\(missingRef)<itemref idref="ch1"/><itemref idref="ch2"/></spine>
+        </package>
+        """
+
+        let nav = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body>
+        <nav epub:type="toc"><ol>
+        <li><a href="chapter1.xhtml">Departure at Dawn</a></li>
+        <li><a href="chapter2.xhtml#top">The Harbor Light</a><ol><li><a href="chapter2.xhtml#part2">Second Sailing</a></li></ol></li>
+        </ol></nav>
+        </body></html>
+        """
+
+        let chapter1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chapter One</title></head><body>
+        <h1>Chapter One</h1>
+        <p>Dr. Alvarez paid 1,000.50 credits, then whispered <em>soon now</em> as the ferry left the harbor.</p>
+        <p>“We will return,” she said. A gull cried twice.<a epub:type="noteref" href="#fn1">[1]</a></p>
+        <aside epub:type="footnote" id="fn1"><p>The ferry once carried oranges to the island.<a epub:type="backlink" href="#ref1">↩</a></p></aside>
+        <table><tr><td>tidal figures cannot be read aloud</td></tr></table>
+        <p><a id="ref1"></a>The next paragraph begins here.</p>
+        <img src="images/diagram.png"/>
+        </body></html>
+        """
+
+        let chapter2 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            + "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>Chapter Two</title></head><body>\n"
+            + "<h1>Chapter Two</h1>\n"
+            + "<p>Comet Hale brightened over the <strong>dark</strong> water; nobody slept that night.</p>\n"
+            + "<p>The well-known exam-\nple changed; e.g. calm... 42</p>\n"
+            + "</body></html>\n"
+
+        let diagramBytes = Data([0x89, 0x50, 0x4E, 0x47, 5, 6, 7, 8])
+        return makeZip(files: [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), deflate),
+            ("OEBPS/content.opf", Data(opf.utf8), deflate),
+            ("OEBPS/nav.xhtml", Data(nav.utf8), deflate),
+            ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), deflate),
+            ("OEBPS/chapter2.xhtml", Data(chapter2.utf8), deflate),
+            ("OEBPS/images/cover.png", coverBytes, deflate),
+            ("OEBPS/images/diagram.png", diagramBytes, deflate),
+        ])
+    }
+
+    private func makeEPUB2Fixture() -> Data {
+        let container = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="2.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:fixture-2</dc:identifier>
+        <dc:title>NCX Book</dc:title>
+        <dc:creator opf:role="aut">Grace Hopper</dc:creator>
+        <dc:language>en</dc:language>
+        <meta name="calibre:series" content="Old Series"/>
+        <meta name="calibre:series_index" content="7"/>
+        <meta name="cover" content="cov2"/>
+        </metadata>
+        <manifest>
+        <item id="cov2" href="images/cover.png" media-type="image/png"/>
+        <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine toc="ncx"><itemref idref="ch1"/></spine>
+        </package>
+        """
+
+        let ncx = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head></head><docTitle><text>NCX Book</text></docTitle>
+        <navMap>
+        <navPoint id="n1" playOrder="1"><navLabel><text>NCX Opening Title</text></navLabel><content src="chapter1.xhtml#start"/>
+        <navPoint id="n2" playOrder="2"><navLabel><text>Nested Part</text></navLabel><content src="chapter1.xhtml#part"/></navPoint>
+        </navPoint>
+        </navMap></ncx>
+        """
+
+        let chapter1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Heading Title</title></head><body>
+        <h1>Heading Title That Loses</h1>
+        <p>Only NCX matters here now today.</p>
+        </body></html>
+        """
+
+        return makeZip(files: [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("OEBPS/content.opf", Data(opf.utf8), false),
+            ("OEBPS/toc.ncx", Data(ncx.utf8), false),
+            ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), false),
+            ("OEBPS/images/cover.png", coverBytes, false),
+        ])
+    }
+
+    // MARK: - Zip writer (STORE, or DEFLATE via Compression raw stream)
+
+    private func makeZip(files: [(name: String, data: Data, deflate: Bool)]) -> Data {
+        var out: [UInt8] = []
+        struct Central {
+            var name: [UInt8]
+            var method: UInt16
+            var crc: UInt32
+            var compressedSize: UInt32
+            var uncompressedSize: UInt32
+            var localOffset: UInt32
+        }
+        var centrals: [Central] = []
+
+        func put16(_ value: UInt16) {
+            out.append(UInt8(value & 0xFF))
+            out.append(UInt8((value >> 8) & 0xFF))
+        }
+        func put32(_ value: UInt32) {
+            for shift in [0, 8, 16, 24] { out.append(UInt8((value >> UInt32(shift)) & 0xFF)) }
+        }
+
+        for file in files {
+            let nameBytes = [UInt8](file.name.utf8)
+            let payloadBytes: [UInt8] = file.deflate ? deflateRaw(file.data) : [UInt8](file.data)
+            let crc = crc32(file.data)
+            let localOffset = UInt32(out.count)
+
+            put32(0x0403_4B50) // local file header
+            put16(20) // version needed
+            put16(0x0800) // UTF-8 flag
+            put16(file.deflate ? 8 : 0)
+            put16(0) // mod time
+            put16(0) // mod date
+            put32(crc)
+            put32(UInt32(payloadBytes.count))
+            put32(UInt32(file.data.count))
+            put16(UInt16(nameBytes.count))
+            put16(0) // extra length
+            out.append(contentsOf: nameBytes)
+            out.append(contentsOf: payloadBytes)
+
+            centrals.append(Central(
+                name: nameBytes,
+                method: file.deflate ? 8 : 0,
+                crc: crc,
+                compressedSize: UInt32(payloadBytes.count),
+                uncompressedSize: UInt32(file.data.count),
+                localOffset: localOffset))
+        }
+
+        let centralStart = UInt32(out.count)
+        for central in centrals {
+            put32(0x0201_4B50) // central directory signature
+            put16(20) // made by
+            put16(20) // needed
+            put16(0x0800)
+            put16(central.method)
+            put16(0)
+            put16(0)
+            put32(central.crc)
+            put32(central.compressedSize)
+            put32(central.uncompressedSize)
+            put16(UInt16(central.name.count))
+            put16(0) // extra
+            put16(0) // comment
+            put16(0) // disk
+            put16(0) // internal attrs
+            put32(0) // external attrs
+            put32(central.localOffset)
+            out.append(contentsOf: central.name)
+        }
+        let centralSize = UInt32(out.count) - centralStart
+
+        put32(0x0605_4B50) // end of central directory
+        put16(0)
+        put16(0)
+        put16(UInt16(centrals.count))
+        put16(UInt16(centrals.count))
+        put32(centralSize)
+        put32(centralStart)
+        put16(0)
+        return Data(out)
+    }
+
+    /// Raw DEFLATE (RFC 1951) via Compression's `COMPRESSION_ZLIB`, which
+    /// Apple defines as exactly that format — the same payload ZIP
+    /// method 8 carries.
+    private func deflateRaw(_ data: Data) -> [UInt8] {
+        let input = [UInt8](data)
+        var output = [UInt8](repeating: 0, count: input.count + 1024 + input.count / 2)
+        let written: Int = input.withUnsafeBufferPointer { src in
+            output.withUnsafeMutableBufferPointer { dst in
+                compression_encode_buffer(
+                    dst.baseAddress!,
+                    dst.count,
+                    src.baseAddress!,
+                    src.count,
+                    nil,
+                    COMPRESSION_ZLIB
+                )
+            }
+        }
+        precondition(written > 0, "deflate encode failed")
+        return Array(output[..<written])
+    }
+
+    private func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xEDB8_8320 : 0)
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+}

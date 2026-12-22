@@ -200,9 +200,9 @@ enum ChapterTokenizer {
                 if sawWhitespace, lookahead < input.count {
                     let next = input[lookahead].character
                     if next.isLetter && next.isLowercase {
-                        // Skip hyphen + whitespace; the letter is emitted
-                        // on the next iteration.
-                        index += 1
+                        // Skip hyphen + whitespace; the letter at
+                        // `lookahead` is emitted on the next iteration.
+                        index = lookahead
                         continue
                     }
                 }
