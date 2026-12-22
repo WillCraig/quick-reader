@@ -4,6 +4,7 @@ xcuserdata/
 *.xcuserdatad/*.xcscmblueprint
 *.xccheckout
 build/
+.build-dd/
 DerivedData/
 *.moved-aside
 *.xcodeproj/xcshareddata/xcschemes/*.xcscheme.user
