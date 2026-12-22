@@ -14,6 +14,8 @@ Import a DRM-free EPUB or PDF, press play, and read one word at a time at a fixe
 Draft 4 spec is the single source of truth — see [SPEC.md](SPEC.md).
 Decisions locked: (1) fast reader first — RSVP with red focal letter and upcoming-words preview is the product; (2) books first — EPUB/PDF; (3) strip-first on iPad. Articles/code are v1.1.
 
+**v1 first run (Dec 2026) — built and green on Simulator:** XcodeGen project (`project.yml`), local packages `Packages/RsvpEngine` (tokenizer/pacing/ORP/chunking/cursor, §4), `Packages/EpubKit` (§7.1), `Packages/PdfIngestion` (Path A reflow / Path B page / manual Vision OCR, §7.2), `Packages/Acceptance` (§13-14 harness); app target with Library (§8), Settings skeleton (§11), Importer, CADisplayLink RSVP strip + Sentence Peek + TextKit 2 Full Page + Teleprompter (§4-6, see [PROFILING.md](PROFILING.md) for the CA-vs-Metal call), SwiftData + CloudKit sync (§9, see [SYNC.md](SYNC.md)). Full gate: `scripts/run_all_tests.sh` — 199 tests, 0 failures. §17 acceptance is **not** yet fully green — device legs remain manual (§17 checklist in [ACCEPTANCE.md](ACCEPTANCE.md)). Not yet installed on a physical iPad (Simulator + tests are the bar for this run).
+
 ## Building
 
 The Xcode project is generated with [XcodeGen](https://github.com/yonaskolb/XcodeGen) from `project.yml` (committed). Regenerate after adding/removing source files:
