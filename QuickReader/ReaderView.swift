@@ -78,6 +78,7 @@ struct ReaderView: View {
     @State private var wordsThisSession = 0
     @State private var isMakingReadable = false
     @State private var wasPlayingBeforeResize = false
+    @State private var resizeSettleCounter = 0
     @State private var lastPinchScale: CGFloat = 1
     @State private var isFinished = false
 
@@ -137,6 +138,7 @@ struct ReaderView: View {
     // MARK: Body
 
     var body: some View {
+        GeometryReader { resizeProxy in
         VStack(spacing: 0) {
             topBar
             if let loadError, chapters.isEmpty, !book.isPdfPageMode {
@@ -174,6 +176,20 @@ struct ReaderView: View {
             }
         }
         .background(Color(uiColor: .systemBackground))
+        // §2/§4.6: resize pauses playback; resume once the size settles.
+        .onChange(of: resizeProxy.size) { old, new in
+            guard old != .zero, old != new else { return }
+            if isPlaying { wasPlayingBeforeResize = true; isPlaying = false }
+            resizeSettleCounter += 1
+        }
+        .task(id: resizeSettleCounter) {
+            guard resizeSettleCounter > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(400))
+            if wasPlayingBeforeResize {
+                wasPlayingBeforeResize = false
+                if !showsPeek { isPlaying = true }
+            }
+        }
         .task { await loadBook() }
         .onDisappear {
             savePosition()
@@ -226,6 +242,7 @@ struct ReaderView: View {
                 }
                 .presentationDetents([.medium, .large])
             }
+        }
         }
     }
 

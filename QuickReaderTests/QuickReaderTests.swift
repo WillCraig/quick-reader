@@ -1,6 +1,7 @@
 import Foundation
 import SwiftData
 import Testing
+import RsvpEngine
 @testable import QuickReader
 
 @Suite("Token contract smoke tests")

@@ -252,6 +252,7 @@ final class RsvpStripUIView: UIView {
     private func layoutLayers() {
         let width = bounds.width, height = bounds.height
         guard width > 0, height > 0 else { return }
+        wordLayer.frame = CGRect(origin: .zero, size: bounds.size)
         let anchorX = ORPGeometry.anchorX(width: width)
         // Focal ticks (§4.1)
         let tickLen: CGFloat = 10
