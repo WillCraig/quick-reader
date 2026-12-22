@@ -5,15 +5,19 @@
       "name": "Mill, Utilitarianism (Project Gutenberg EPUB/TXT)",
       "source": "gutenberg",
       "licenseBasis": "Public domain (Project Gutenberg release of a pre-1874 work); downloaded locally by scripts/fetch_gutenberg.sh into the gitignored FixturesLocal/ directory and never committed.",
-      "expectedChapters": null,
-      "expectedWordCountRange": null,
-      "knownSentence": null,
+      "expectedChapters": 3,
+      "expectedWordCountRange": [30325, 30938],
+      "knownSentence": {
+        "text": "The author of this essay has reason for believing himself to be the first person who brought the word utilitarian into use.",
+        "chapterIndex": 1,
+        "tokenIndex": 1
+      },
       "importTimeBudgetSec": 3.0,
       "generatedBy": null,
       "generatedAtTestTime": false,
       "standIn": null,
-      "status": "manual",
-      "notes": "SPEC §13 fixture 1. EPUB is the clean v1 path; the TXT twin tests Gutenberg header/footer stripping, which is v1.1 ingestion (SPEC §7.3) specified now, not yet implemented. expectedChapters/expectedWordCountRange/knownSentence are null until the locally fetched EPUB is measured with EpubKit (counts only may be recorded here; book bytes never enter the repo)."
+      "status": "measured",
+      "notes": "SPEC §13 fixture 1. EPUB is the clean v1 path; the TXT twin tests Gutenberg header/footer stripping, which is v1.1 ingestion (SPEC §7.3) specified now, not yet implemented. Measured 2026-12-22 by parsing the fetched pg11224.epub with EpubKit on this Mac (debug): 3 spine chapters, 30632 tokens (±1% range left), 0 warnings, import 1.758 s vs the 3.0 s budget. Counts only are recorded here; the downloaded bytes were deleted after the bench and never touched git. Note: EpubKit spine-fallback yields 3 chapters (the Gutenberg EPUB's own file grouping, including its license file), not Mill's 5 logical chapters (10 TOC entries), and the stream includes the Gutenberg header/license tokens — stripping those is part of the v1.1 TXT path."
     },
     {
       "id": "turing-computing-machinery",

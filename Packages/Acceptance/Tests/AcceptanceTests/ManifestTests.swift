@@ -90,6 +90,20 @@ final class ManifestTests: XCTestCase {
             "Mill entry must point at the gitignored local-fetch directory"
         )
 
+        // Measured 2026-12-22 with EpubKit on the fetched pg11224.epub
+        // (debug Mac): 3 spine chapters, 30,632 tokens, import 1.758 s.
+        // Pinned here so parser drift on the real file fails loudly.
+        XCTAssertEqual(mill.expectedChapters, 3)
+        let millRange = try XCTUnwrap(mill.expectedWordCountRange)
+        XCTAssertTrue(
+            millRange[0] <= 30_632 && 30_632 <= millRange[1],
+            "Mill range \(millRange) must contain measured 30632 (±1%)"
+        )
+        let millKnown = try XCTUnwrap(mill.knownSentence)
+        XCTAssertEqual(millKnown.chapterIndex, 1)
+        XCTAssertEqual(millKnown.tokenIndex, 1)
+        XCTAssertTrue(millKnown.text.hasPrefix("The author of this essay"))
+
         for id in ["turing-computing-machinery", "vinge-singularity-html", "chalmers-singularity-pdf"] {
             let entry = try XCTUnwrap(manifest.fixture(id: id), id)
             XCTAssertFalse(entry.generatedAtTestTime, id)
