@@ -1,0 +1,98 @@
+{
+  "fixtures": [
+    {
+      "id": "mill-utilitarianism",
+      "name": "Mill, Utilitarianism (Project Gutenberg EPUB/TXT)",
+      "source": "gutenberg",
+      "licenseBasis": "Public domain (Project Gutenberg release of a pre-1874 work); downloaded locally by scripts/fetch_gutenberg.sh into the gitignored FixturesLocal/ directory and never committed.",
+      "expectedChapters": null,
+      "expectedWordCountRange": null,
+      "knownSentence": null,
+      "importTimeBudgetSec": 3.0,
+      "generatedBy": null,
+      "generatedAtTestTime": false,
+      "standIn": null,
+      "status": "manual",
+      "notes": "SPEC §13 fixture 1. EPUB is the clean v1 path; the TXT twin tests Gutenberg header/footer stripping, which is v1.1 ingestion (SPEC §7.3) specified now, not yet implemented. expectedChapters/expectedWordCountRange/knownSentence are null until the locally fetched EPUB is measured with EpubKit (counts only may be recorded here; book bytes never enter the repo)."
+    },
+    {
+      "id": "turing-computing-machinery",
+      "name": "Turing, Computing Machinery and Intelligence (PDF)",
+      "source": "public",
+      "licenseBasis": "Freely circulated publisher PDF of a 1950 journal article; the real file is supplied locally only and never committed. The acceptance suite uses a generated Turing-like academic PDF instead (see standIn).",
+      "expectedChapters": null,
+      "expectedWordCountRange": null,
+      "knownSentence": null,
+      "importTimeBudgetSec": 3.0,
+      "generatedBy": null,
+      "generatedAtTestTime": false,
+      "standIn": "Generated born-digital academic PDF built at test time in PdfAcceptanceTests (headers/footers/page numbers stripped, footnote-style references inline per PdfIngestion's documented limitation); real-file chapter/word counts remain unmeasured.",
+      "status": "manual",
+      "notes": "SPEC §13 fixture 2 (academic PDF reflow, footnotes, references). PdfIngestion cannot write PDF outlines from CoreGraphics, so the generated stand-in exercises the single-chapter + page-list fallback; chapter detection from a real outline is manual-only until a locally supplied outlined copy is measured."
+    },
+    {
+      "id": "vinge-singularity-html",
+      "name": "Vinge, The Coming Technological Singularity (HTML)",
+      "source": "public",
+      "licenseBasis": "Author-published HTML on the web; referenced by URL only, never vendored or committed.",
+      "expectedChapters": null,
+      "expectedWordCountRange": null,
+      "knownSentence": null,
+      "importTimeBudgetSec": 3.0,
+      "generatedBy": null,
+      "generatedAtTestTime": false,
+      "standIn": null,
+      "status": "blocked",
+      "notes": "SPEC §13 fixture 3. HTML import is v1.1 (SPEC §7.3, §16); v1 specifies the ingestion logic only: hard line breaks must rejoin into paragraphs. Blocked on the v1.1 HTML importer."
+    },
+    {
+      "id": "chalmers-singularity-pdf",
+      "name": "Chalmers, The Singularity: A Philosophical Analysis (PDF)",
+      "source": "public",
+      "licenseBasis": "Author-posted PDF of a journal article; the real file is supplied locally only and never committed.",
+      "expectedChapters": null,
+      "expectedWordCountRange": null,
+      "knownSentence": null,
+      "importTimeBudgetSec": 3.0,
+      "generatedBy": null,
+      "generatedAtTestTime": false,
+      "standIn": null,
+      "status": "blocked",
+      "notes": "SPEC §13 fixture 4 (long dense PDF, headings to chapters). Blocked on supplying a local copy: with no outline writer available to generated fixtures, real chapter counts require measuring the actual outlined PDF locally (counts only may be recorded here)."
+    },
+    {
+      "id": "scanned-page-pdf",
+      "name": "Scanned-page PDF (Path B + OCR)",
+      "source": "generated",
+      "licenseBasis": "Generated at test time; contains no third-party material.",
+      "expectedChapters": null,
+      "expectedWordCountRange": null,
+      "knownSentence": null,
+      "importTimeBudgetSec": 3.0,
+      "generatedBy": "PdfIngestionTests.makePDF (blank pages, no text layer) + PdfAcceptanceTests manifest cross-check",
+      "generatedAtTestTime": true,
+      "standIn": null,
+      "status": "manual",
+      "notes": "SPEC §13 fixture 5. Path B classification, page rendering, and OCR badging are automated in PdfIngestionTests; expectedChapters/word counts are null because Path B has no token stream until the user runs OCR. OCR quality on a real scan is a manual device check (ACCEPTANCE.md §17)."
+    },
+    {
+      "id": "synthetic-novel-520-page-epub",
+      "name": "Synthetic 520-page novel EPUB with footnotes and images (generated)",
+      "source": "generated",
+      "licenseBasis": "Generated in code at test time from a fixed word list; contains no third-party material and no real book text.",
+      "expectedChapters": 26,
+      "expectedWordCountRange": [51532, 52573],
+      "knownSentence": {
+        "text": "The violet comet crossed the quiet harbor beneath silver morning rain.",
+        "chapterIndex": 0,
+        "tokenIndex": 2
+      },
+      "importTimeBudgetSec": 3.0,
+      "generatedBy": "SyntheticNovelBuilder.make() in Tests/AcceptanceTests (in-code EPUB zip, 26 chapters x 20 synthetic pages)",
+      "generatedAtTestTime": true,
+      "standIn": null,
+      "status": "automated",
+      "notes": "SPEC §13 fixture 6 stand-in (a real 500+ page novel would be copyrighted and cannot be committed). Exact generated token count is 52053 (52001 body words + 52 heading words); the range above is that count +/-1% per SPEC §13. One footnote per chapter (26 total) whose words must never enter the token stream, plus a cover and per-chapter diagram image."
+    }
+  ]
+}
