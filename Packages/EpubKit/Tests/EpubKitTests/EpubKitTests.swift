@@ -150,6 +150,27 @@ final class EpubKitTests: XCTestCase {
         XCTAssertEqual(book.toc[1].title, "Nested Part")
     }
 
+    func testCrossChapterFootnoteAndHeadingFallbackTitle() throws {
+        // Reference marker in chapter 1, definition in a separate
+        // endnotes spine file (which produces no chapter of its own).
+        // No nav/NCX here, so the title falls back to the heading.
+        let book = try EpubParser.parse(
+            data: makeCrossChapterFootnoteFixture(), fileName: "endnotes.epub")
+
+        XCTAssertEqual(book.chapters.count, 1)
+        XCTAssertEqual(book.chapters[0].title, "Real Heading")
+        XCTAssertEqual(book.chapters[0].tokens.count, 9)
+        XCTAssertEqual(book.chapters[0].tokens.map(\.text),
+                       ["Real", "Heading", "Body", "text", "here.", "More", "text", "follows", "now."])
+
+        XCTAssertEqual(book.footnotes.count, 1)
+        XCTAssertEqual(book.footnotes[0].id, "fn9")
+        XCTAssertEqual(book.footnotes[0].chapterIndex, 0)
+        XCTAssertEqual(book.footnotes[0].tokenIndex, 5)
+        XCTAssertEqual(book.footnotes[0].text, "Endnote words here.")
+        XCTAssertEqual(book.search("endnote"), [])
+    }
+
     // MARK: - Failure + partial import (SPEC §12)
 
     func testCorruptZipThrowsNamedError() {
@@ -364,6 +385,41 @@ final class EpubKitTests: XCTestCase {
             ("OEBPS/toc.ncx", Data(ncx.utf8), false),
             ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), false),
             ("OEBPS/images/cover.png", coverBytes, false),
+        ])
+    }
+
+    private func makeCrossChapterFootnoteFixture() -> Data {
+        let container = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Endnotes Book</dc:title><dc:creator>Sam Annotator</dc:creator><dc:language>en</dc:language></metadata>
+        <manifest>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="notes" href="endnotes.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/><itemref idref="notes"/></spine>
+        </package>
+        """
+        let chapter1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ignored</title></head><body>
+        <h1>Real Heading</h1>
+        <p>Body text here.<sup><a id="cite1" href="#fn9">9</a></sup> More text follows now.</p>
+        </body></html>
+        """
+        let endnotes = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Endnotes</title></head><body>
+        <section epub:type="endnotes"><ol><li id="fn9"><p>Endnote words here.<a epub:type="backlink" href="#cite1">↩</a></p></li></ol></section>
+        </body></html>
+        """
+        return makeZip(files: [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("content.opf", Data(opf.utf8), false),
+            ("chapter1.xhtml", Data(chapter1.utf8), false),
+            ("endnotes.xhtml", Data(endnotes.utf8), false),
         ])
     }
 

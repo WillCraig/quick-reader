@@ -247,16 +247,20 @@ and table text is not indexed (§5/§7.1 step 4).
 cd Packages/EpubKit && swift test
 ```
 
-8 XCTest cases. Fixtures are built **in code at test time** — a
+9 XCTest cases. Fixtures are built **in code at test time** — a
 hand-written zip writer (STORE, or DEFLATE via Compression) assembles:
 mimetype, container.xml, OPF (series + editor-role creator + cover),
 EPUB 3 nav (nested entries), two XHTML chapters (heading, paragraphs,
 `<em>`/`<strong>`, abbreviation/number tokens, hyphenated line break,
 `<aside epub:type="footnote">` with backlink, table, `<img>`), cover
 bytes; plus an EPUB 2 fixture (NCX nested navPoints, `calibre:series`,
-meta cover). Assertions cover metadata, chapter count/titles, token
+meta cover) and a cross-chapter footnote fixture (reference in
+chapter 1, definition in a tokenless endnotes file, heading-fallback
+title). Assertions cover metadata, chapter count/titles, token
 counts/flags/punctuation/offsets, footnote exclusion + anchor, cover
 bytes, index term & phrase search at known positions, DEFLATE parity,
 corrupt/truncated zip errors, missing container/OPF errors, and
 partial import around a missing spine file. No real or copyrighted
-`.epub` is committed anywhere.
+`.epub` is committed anywhere (parser behaviour was additionally
+spot-checked against public-domain Project Gutenberg EPUBs during
+development, scratch only).
