@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "EpubKit",
     platforms: [
-        .iOS(.v26),
+        .iOS("26.0"),
         .macOS(.v15),
     ],
     products: [

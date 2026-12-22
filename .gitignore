@@ -17,6 +17,8 @@ DerivedData/
 Packages/*
 !Packages/EpubKit/
 !Packages/EpubKit/**
+Packages/EpubKit/.build/
+Packages/EpubKit/.swiftpm/
 Package.resolved
 .swiftpm/
 .swiftpm/
