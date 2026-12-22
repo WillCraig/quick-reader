@@ -44,6 +44,7 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         ENABLE_PREVIEWS: "YES"
         SUPPORTS_MACCATALYST: "NO"
+        CODE_SIGN_ENTITLEMENTS: QuickReader/QuickReader.entitlements
     scheme:
       testTargets:
         - QuickReaderTests

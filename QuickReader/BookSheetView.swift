@@ -100,11 +100,11 @@ struct BookSheetView: View {
             }
 
             Section("Chapters") {
-                if book.chapters.isEmpty {
+                if (book.chapters ?? []).isEmpty {
                     Text("No chapter list yet — TOC arrives with ingestion (SPEC §7).")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(book.chapters.sorted { $0.chapterIndex < $1.chapterIndex }, id: \.id) { chapter in
+                    ForEach((book.chapters ?? []).sorted { $0.chapterIndex < $1.chapterIndex }, id: \.id) { chapter in
                         HStack {
                             Text(chapter.title).lineLimit(1)
                             Spacer()
@@ -117,11 +117,11 @@ struct BookSheetView: View {
             }
 
             Section("Highlights & Notes") {
-                if book.highlights.isEmpty {
+                if (book.highlights ?? []).isEmpty {
                     Text("No highlights yet.")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(book.highlights, id: \.id) { highlight in
+                    ForEach(book.highlights ?? [], id: \.id) { highlight in
                         Text(highlight.text).lineLimit(2)
                     }
                 }
