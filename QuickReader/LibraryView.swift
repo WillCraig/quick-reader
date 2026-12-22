@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UniformTypeIdentifiers
 
 /// Library home (SPEC §3, §8): Currently Reading shelf first, then All Books,
 /// cover grid / list toggle, and a title/author search filter.
@@ -9,6 +10,21 @@ struct LibraryView: View {
     @State private var searchText = ""
     @State private var showsGrid = true
     @State private var showsSettings = false
+    @Environment(\.modelContext) private var modelContext
+    @State private var showsImporter = false
+    @State private var isImporting = false
+    @State private var importError: String?
+    @State private var pendingDuplicate: PendingDuplicate?
+
+    private struct PendingDuplicate {
+        var prepared: PreparedBook
+        var existing: Book
+        var sameHash: Bool
+    }
+
+    private var importContentTypes: [UTType] {
+        [UTType(filenameExtension: "epub") ?? .data, UTType(filenameExtension: "pdf") ?? .data]
+    }
 
     private var filteredBooks: [Book] {
         guard !searchText.isEmpty else { return books }
@@ -37,6 +53,17 @@ struct LibraryView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
+                    showsImporter = true
+                } label: {
+                    if isImporting {
+                        ProgressView()
+                    } else {
+                        Label("Import", systemImage: "plus")
+                    }
+                }
+                .disabled(isImporting)
+
+                Button {
                     showsGrid.toggle()
                 } label: {
                     Label(showsGrid ? "List" : "Grid", systemImage: showsGrid ? "list.bullet" : "square.grid.2x2")
@@ -53,6 +80,89 @@ struct LibraryView: View {
         .sheet(isPresented: $showsSettings) {
             NavigationStack {
                 SettingsView()
+            }
+        }
+        .fileImporter(
+            isPresented: $showsImporter,
+            allowedContentTypes: importContentTypes,
+            allowsMultipleSelection: true
+        ) { result in
+            handleImportResult(result)
+        }
+        .alert("Import problem", isPresented: Binding(
+            get: { importError != nil },
+            set: { if !$0 { importError = nil } }
+        )) {
+            Button("OK", role: .cancel) { importError = nil }
+        } message: {
+            Text(importError ?? "")
+        }
+        .alert(
+            "Duplicate book",
+            isPresented: Binding(
+                get: { pendingDuplicate != nil },
+                set: { if !$0 { pendingDuplicate = nil } }
+            ),
+            presenting: pendingDuplicate
+        ) { pending in
+            Button("Replace (keep my place if the stream matches)") {
+                BookInserter.insert(pending.prepared, into: modelContext, replacing: pending.existing)
+                pendingDuplicate = nil
+            }
+            Button("Keep both") {
+                BookInserter.insert(pending.prepared, into: modelContext)
+                pendingDuplicate = nil
+            }
+            Button("Cancel", role: .cancel) { pendingDuplicate = nil }
+        } message: { pending in
+            Text("\u{201C}\(pending.prepared.title)\u{201D} looks like a book you already have (\(pending.existing.title)). Replace it, keep both copies, or cancel (SPEC \u{00A7}7.4).")
+        }
+    }
+
+    /// Import flow (§7.1/§7.2/§7.4): prepare on the background actor, then
+    /// duplicate-check (hash, then title/author), then insert on main.
+    private func handleImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            importError = error.localizedDescription
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            isImporting = true
+            Task {
+                defer { isImporting = false }
+                for url in urls {
+                    do {
+                        let prepared = try await BookImporter().prepare(url: url)
+                        let identities = books.map {
+                            ExistingBookIdentity(hash: $0.fileHash, title: $0.title, author: $0.author)
+                        }
+                        switch DuplicateDetector.decide(
+                            existing: identities,
+                            candidateHash: prepared.fileHash,
+                            candidateTitle: prepared.title,
+                            candidateAuthor: prepared.author
+                        ) {
+                        case .none:
+                            BookInserter.insert(prepared, into: modelContext)
+                        case .duplicate(let index, let sameHash):
+                            // Surface one duplicate at a time; remaining files in
+                            // a multi-select still import after this resolves is
+                            // out of scope for this pass — the alert choice applies
+                            // to this file, then the loop continues.
+                            if books.indices.contains(index) {
+                                pendingDuplicate = PendingDuplicate(prepared: prepared, existing: books[index], sameHash: sameHash)
+                                // Give the user a moment with the alert; if they
+                                // cancel, the prepared files are simply orphaned
+                                // in the container (regenerable, §9).
+                                try? await Task.sleep(for: .seconds(0.5))
+                            } else {
+                                BookInserter.insert(prepared, into: modelContext)
+                            }
+                        }
+                    } catch {
+                        importError = error.localizedDescription
+                    }
+                }
             }
         }
     }
@@ -115,11 +225,10 @@ struct LibraryView: View {
         ContentUnavailableView {
             Label("No books yet", systemImage: "books.vertical")
         } description: {
-            Text("Import a DRM-free EPUB or PDF (SPEC §7) and it will appear here.\nIngestion lands in a later workstream.")
+            Text("Import a DRM-free EPUB or PDF (SPEC §7) and it will appear here.")
         } actions: {
-            Button("Import Book…") {}
+            Button("Import Book…") { showsImporter = true }
                 .buttonStyle(.borderedProminent)
-                .disabled(true)
         }
     }
 }

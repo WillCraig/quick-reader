@@ -1,7 +1,7 @@
 import SwiftUI
 import RsvpEngine
 
-/// Stub for workstream E (SPEC §4 RSVP engine, §5 full page).
+/// Empty-strip state (SPEC §2): shown only when no book is open in a strip-shaped window.
 ///
 /// Shows the current position so navigation and position plumbing can be
 /// exercised end-to-end in the scaffold. The real strip renderer — ORP
@@ -21,7 +21,7 @@ struct ReaderPlaceholderView: View {
         VStack(spacing: 16) {
             Spacer()
 
-            Text("RSVP strip lands here (§4)")
+            Text("No book open")
                 .font(.title3.weight(.semibold))
                 .multilineTextAlignment(.center)
 
@@ -34,7 +34,7 @@ struct ReaderPlaceholderView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
 
-            Text("Workstream E replaces this placeholder with the RSVP engine, Sentence Peek (§4.5), and the full-page reader (§5).")
+            Text("Import a book in the Library (full-height window) and it will open here in the strip (§2).")
                 .font(.footnote)
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)

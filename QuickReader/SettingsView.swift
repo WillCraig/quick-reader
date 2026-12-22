@@ -11,6 +11,8 @@ struct SettingsView: View {
     @AppStorage("chunkSize") private var chunkSize = 1
     @AppStorage("previewTrailLength") private var previewTrailLength = 4
     @AppStorage("orpColorHex") private var orpColorHex = "#FF3B30"
+    @AppStorage("orpBold") private var orpBold = false
+    @AppStorage("orpUnderline") private var orpUnderline = false
     @AppStorage("smartPacing") private var smartPacing = true
     @AppStorage("rampIn") private var rampIn = true
     @AppStorage("pauseAtChapterEnd") private var pauseAtChapterEnd = false
@@ -100,6 +102,9 @@ struct SettingsView: View {
                 Text("Blue").tag("#0A84FF")
                 Text("None").tag("")
             }
+
+            Toggle("ORP bold (color-blind aid, §4.1)", isOn: $orpBold)
+            Toggle("ORP underline (color-blind aid, §4.1)", isOn: $orpUnderline)
 
             Toggle("Smart Pacing", isOn: $smartPacing)
             Button("Advanced pacing…") { showsAdvancedPacing = true }

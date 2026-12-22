@@ -1,0 +1,261 @@
+import Foundation
+import RsvpEngine
+
+// Pure, testable reader helpers (SPEC §4.1 ORP anchor, §4.5 sentence peek,
+// §5 two-way token sync, §7.4 duplicate detection). No UIKit here so the
+// logic is unit-testable without a run loop.
+
+// MARK: - ORP geometry (§4.1)
+
+/// ORP anchor geometry. The current word is positioned so the center of its
+/// ORP letter sits exactly on the anchor — invariance is what §17 checks
+/// ("ORP anchor does not move by a single pixel across a 10,000-word run").
+public enum ORPGeometry {
+    /// Anchor x as a fraction of strip width (§4.1: ~40% from left edge of word zone).
+    public static let anchorFraction: CGFloat = 0.40
+
+    public static func anchorX(width: CGFloat) -> CGFloat {
+        width * anchorFraction
+    }
+
+    /// X origin for a word whose ORP letter starts `preORPWidth` after the
+    /// word start and is `orpWidth` wide.
+    public static func wordOriginX(anchorX: CGFloat, preORPWidth: CGFloat, orpWidth: CGFloat) -> CGFloat {
+        anchorX - preORPWidth - orpWidth / 2
+    }
+
+    /// ORP center x for a word placed at `originX` — must equal `anchorX`.
+    public static func orpCenterX(originX: CGFloat, preORPWidth: CGFloat, orpWidth: CGFloat) -> CGFloat {
+        originX + preORPWidth + orpWidth / 2
+    }
+
+    /// Scale-to-fit factor for long words (§4.1/§12): shrink the word (never
+    /// the anchor) so it fits `availableWidth`. 1.0 when it already fits.
+    public static func fitScale(wordWidth: CGFloat, availableWidth: CGFloat) -> CGFloat {
+        guard wordWidth > 0, availableWidth > 0, wordWidth > availableWidth else { return 1 }
+        return availableWidth / wordWidth
+    }
+
+    /// Effective next-word trail count: setting clamped 0...6, compressed
+    /// to 2 in narrow windows (iPhone portrait / small Slide Over, §4.1).
+    public static func effectiveTrailCount(setting: Int, width: CGFloat) -> Int {
+        let clamped = min(max(setting, 0), 6)
+        return width < 500 ? min(clamped, 2) : clamped
+    }
+
+    /// Trail opacities: next words 1.0 / 0.6 / 0.35 / 0.2 then fading (§4.1).
+    public static func nextTrailOpacity(index: Int) -> Double {
+        switch index {
+        case 0: return 1.0
+        case 1: return 0.6
+        case 2: return 0.35
+        case 3: return 0.2
+        case 4: return 0.13
+        default: return 0.08
+        }
+    }
+
+    public static func prevTrailOpacity(index: Int) -> Double {
+        index == 0 ? 0.45 : 0.22
+    }
+
+    /// Scale factor for trail words (progressively smaller, §4.1).
+    public static func trailScale(index: Int) -> CGFloat {
+        max(0.55, 1.0 - CGFloat(index) * 0.12)
+    }
+}
+
+// MARK: - Chapter text / character-offset sync (§5)
+
+/// Builds the plain chapter text the way the token stream defines it
+/// (tokens joined by single spaces, "\n\n" before paragraph starts,
+/// headings on their own line) plus the Character range of every token.
+/// Full Page renders from this; position sync goes through these ranges.
+public enum ChapterTextBuilder {
+    public struct Built: Sendable {
+        public var text: String
+        /// Character offset/length per token, parallel to the input tokens.
+        public var ranges: [Range<Int>]
+    }
+
+    public static func build(tokens: [Token]) -> Built {
+        var text = ""
+        var ranges: [Range<Int>] = []
+        ranges.reserveCapacity(tokens.count)
+        for (index, token) in tokens.enumerated() {
+            if index > 0 {
+                text += (token.isParagraphStart || token.isHeading) ? "\n\n" : " "
+            }
+            let start = text.count
+            text += token.text
+            ranges.append(start..<text.count)
+        }
+        return Built(text: text, ranges: ranges)
+    }
+
+    /// Character offset of a token (`token.characterOffset` from ingestion is
+    /// into the source text; this maps our built text instead).
+    public static func characterOffset(ofToken tokenIndex: Int, in built: Built) -> Int? {
+        guard built.ranges.indices.contains(tokenIndex) else { return nil }
+        return built.ranges[tokenIndex].lowerBound
+    }
+
+    /// Token whose range contains `characterOffset` (clamped to ends).
+    /// This is the §5 "first visible token via character offset" lookup,
+    /// inverted: offset -> token.
+    public static func tokenIndex(forCharacterOffset offset: Int, in built: Built) -> Int? {
+        guard !built.ranges.isEmpty else { return nil }
+        if offset <= built.ranges[0].lowerBound { return 0 }
+        // Binary search: last range whose lowerBound <= offset.
+        var low = 0, high = built.ranges.count - 1, answer = 0
+        while low <= high {
+            let mid = (low + high) / 2
+            if built.ranges[mid].lowerBound <= offset {
+                answer = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return answer
+    }
+}
+
+// MARK: - Sentence splitting for Peek (§4.5)
+
+/// A sentence (or closing fragment) as a token range within one chapter.
+public struct SentenceRange: Equatable, Sendable {
+    public var tokenRange: Range<Int>
+    public var tokens: [Token]
+    public var text: String { tokens.map(\.text).joined(separator: " ") }
+}
+
+public struct SentencePeekModel: Equatable, Sendable {
+    public var previous: SentenceRange?
+    public var current: SentenceRange
+    public var next: SentenceRange?
+    /// Index of the tapped/current word inside `current`.
+    public var currentTokenIndex: Int
+
+    /// Splits a chapter into sentences: a sentence ends after a
+    /// `sentenceEnd` or `paragraphEnd` token (§4.5).
+    public static func sentences(in chapter: [Token]) -> [SentenceRange] {
+        var result: [SentenceRange] = []
+        var start = 0
+        for index in chapter.indices {
+            let cls = chapter[index].punctuationClass
+            if cls == .sentenceEnd || cls == .paragraphEnd {
+                result.append(SentenceRange(tokenRange: start..<(index + 1), tokens: Array(chapter[start...(index)])))
+                start = index + 1
+            }
+        }
+        if start < chapter.count {
+            result.append(SentenceRange(tokenRange: start..<chapter.count, tokens: Array(chapter[start...])))
+        }
+        return result
+    }
+
+    /// Peek model around `tokenIndex` in one chapter (clamped).
+    public static func peek(in chapter: [Token], around tokenIndex: Int) -> SentencePeekModel? {
+        guard !chapter.isEmpty else { return nil }
+        let clamped = min(max(tokenIndex, 0), chapter.count - 1)
+        let all = sentences(in: chapter)
+        guard let idx = all.firstIndex(where: { $0.tokenRange.contains(clamped) }) else { return nil }
+        return SentencePeekModel(
+            previous: idx > 0 ? all[idx - 1] : nil,
+            current: all[idx],
+            next: idx + 1 < all.count ? all[idx + 1] : nil,
+            currentTokenIndex: clamped
+        )
+    }
+}
+
+// MARK: - Duplicate detection (§7.4)
+
+public struct ExistingBookIdentity: Equatable, Sendable {
+    public var hash: String?
+    public var title: String
+    public var author: String
+}
+
+public enum DuplicateDecision: Equatable, Sendable {
+    case none
+    /// Same file hash OR same normalized title+author as this existing book.
+    case duplicate(existingIndex: Int, sameHash: Bool)
+}
+
+/// Pure duplicate rule (§7.4): match on file hash first, fall back to
+/// normalized title+author. The UI offers Replace / Keep both / Cancel.
+public enum DuplicateDetector {
+    public static func normalize(_ string: String) -> String {
+        string.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    public static func decide(
+        existing: [ExistingBookIdentity],
+        candidateHash: String?,
+        candidateTitle: String,
+        candidateAuthor: String
+    ) -> DuplicateDecision {
+        if let candidateHash, !candidateHash.isEmpty {
+            if let idx = existing.firstIndex(where: { $0.hash == candidateHash }) {
+                return .duplicate(existingIndex: idx, sameHash: true)
+            }
+        }
+        let title = normalize(candidateTitle)
+        let author = normalize(candidateAuthor)
+        guard !title.isEmpty else { return .none }
+        if let idx = existing.firstIndex(where: {
+            normalize($0.title) == title && normalize($0.author) == author && !author.isEmpty
+        }) {
+            return .duplicate(existingIndex: idx, sameHash: false)
+        }
+        if let idx = existing.firstIndex(where: { normalize($0.title) == title && author.isEmpty }) {
+            return .duplicate(existingIndex: idx, sameHash: false)
+        }
+        return .none
+    }
+}
+
+// MARK: - Linear full-text search (§5 fallback)
+
+public enum LinearSearch {
+    /// Case-insensitive substring search over joined token text per chapter.
+    /// Returns start positions of phrase matches (token granularity).
+    public static func search(query: String, chapters: [[Token]], limit: Int = 100) -> [BookPosition] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return [] }
+        var results: [BookPosition] = []
+        for (chapterIndex, chapter) in chapters.enumerated() {
+            // Sliding window in characters over token texts joined by spaces.
+            var joined = ""
+            var starts: [Int] = [] // character offset of each token in joined
+            for token in chapter {
+                if !joined.isEmpty { joined += " " }
+                starts.append(joined.count)
+                joined += token.text
+            }
+            let haystack = joined.lowercased()
+            var searchRange = haystack.startIndex..<haystack.endIndex
+            while results.count < limit,
+                  let found = haystack.range(of: needle, range: searchRange) {
+                let charOffset = haystack.distance(from: haystack.startIndex, to: found.lowerBound)
+                // Map char offset -> token via binary search on starts.
+                var lo = 0, hi = starts.count - 1, answer = 0
+                while lo <= hi {
+                    let mid = (lo + hi) / 2
+                    if starts[mid] <= charOffset { answer = mid; lo = mid + 1 } else { hi = mid - 1 }
+                }
+                results.append(BookPosition(chapterIndex: chapterIndex, tokenIndex: answer))
+                searchRange = found.upperBound..<haystack.endIndex
+                if searchRange.isEmpty { break }
+            }
+            if results.count >= limit { break }
+        }
+        return results
+    }
+}

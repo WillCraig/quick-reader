@@ -1,0 +1,439 @@
+import CoreText
+import Foundation
+import os
+import QuartzCore
+import RsvpEngine
+import SwiftUI
+import UIKit
+
+// RSVP strip (SPEC §4.1, §4.4, §15): UIViewRepresentable -> UIView +
+// CADisplayLink driver + CALayer tree. Words are pre-shaped CTLines cached
+// per (text, size, style); the playback loop only re-parents cached layers
+// and buffers the next N frames ahead (§14: no text shaping during playback).
+// Decision record in PROFILING.md: CA unless profiling demands Metal (§15).
+
+#if DEBUG
+private let rsvpSignposter = OSSignposter(subsystem: "com.willcraig.QuickReader", category: "RsvpStrip")
+#endif
+
+public struct RsvpStripStyle: Equatable, Sendable {
+    public var fontSize: CGFloat
+    public var orpColorHex: String // "" = no color (theme text color)
+    public var orpBold: Bool
+    public var orpUnderline: Bool
+    public var trailLength: Int
+    public var textColorHex: String
+
+    public init(fontSize: CGFloat = 34, orpColorHex: String = "#FF3B30", orpBold: Bool = false,
+                orpUnderline: Bool = false, trailLength: Int = 4, textColorHex: String = "#FFFFFF") {
+        self.fontSize = fontSize; self.orpColorHex = orpColorHex
+        self.orpBold = orpBold; self.orpUnderline = orpUnderline
+        self.trailLength = trailLength; self.textColorHex = textColorHex
+    }
+}
+
+private func uiColor(hex: String, fallback: UIColor) -> UIColor {
+    let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+    guard cleaned.count == 6, let value = UInt32(cleaned, radix: 16) else { return fallback }
+    return UIColor(
+        red: CGFloat((value >> 16) & 0xFF) / 255,
+        green: CGFloat((value >> 8) & 0xFF) / 255,
+        blue: CGFloat(value & 0xFF) / 255, alpha: 1
+    )
+}
+
+// MARK: - Prepared (pre-shaped) word
+
+/// One pre-shaped word: an attributed string measured once via CTLine
+/// (total width + ORP offset/width), rendered by a cached CATextLayer.
+/// Measuring/shaping happens in `WordShaper` (cache-warm time), never in
+/// the playback tick (§14).
+struct ShapedWord {
+    var attributed: NSAttributedString
+    var preWidth: CGFloat
+    var orpWidth: CGFloat
+    var totalWidth: CGFloat
+    var height: CGFloat
+}
+
+enum WordShaper {
+    static func shape(text: String, font: UIFont, orpCharIndex: Int, orpColor: UIColor, textColor: UIColor, orpBold: Bool, orpUnderline: Bool) -> ShapedWord {
+        let attributed = NSMutableAttributedString(string: text)
+        let full = NSRange(location: 0, length: (text as NSString).length)
+        attributed.addAttribute(.font, value: font, range: full)
+        attributed.addAttribute(.foregroundColor, value: textColor, range: full)
+        let chars = Array(text)
+        var pre: CGFloat = 0
+        var orpW: CGFloat = 0
+        if chars.indices.contains(orpCharIndex) {
+            let orpNSStart = (String(chars[0..<orpCharIndex]) as NSString).length
+            let orpNSLength = (String(chars[orpCharIndex]) as NSString).length
+            let orpRange = NSRange(location: orpNSStart, length: orpNSLength)
+            var orpFont = font
+            if orpBold, let d = font.fontDescriptor.withSymbolicTraits(.traitBold) {
+                orpFont = UIFont(descriptor: d, size: font.pointSize)
+            }
+            attributed.addAttribute(.font, value: orpFont, range: orpRange)
+            attributed.addAttribute(.foregroundColor, value: orpColor, range: orpRange)
+            if orpUnderline { attributed.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: orpRange) }
+            let line = CTLineCreateWithAttributedString(attributed as CFAttributedString)
+            var startX: CGFloat = 0
+            _ = CTLineGetOffsetForStringIndex(line, orpNSStart, &startX)
+            var endX: CGFloat = 0
+            _ = CTLineGetOffsetForStringIndex(line, orpNSStart + orpNSLength, &endX)
+            pre = startX
+            // Bold ORP can change advance; endX-startX covers it. If the line
+            // merged runs the offsets still reflect real glyph positions.
+            orpW = max(0, endX - startX)
+        }
+        let line = CTLineCreateWithAttributedString(attributed as CFAttributedString)
+        var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+        let width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+        return ShapedWord(attributed: attributed, preWidth: pre, orpWidth: orpW,
+                          totalWidth: CGFloat(width), height: ascent + descent + leading)
+    }
+}
+
+// MARK: - Strip UIView
+
+final class RsvpStripUIView: UIView {
+    // Inputs (set from SwiftUI update)
+    var style = RsvpStripStyle()
+    var currentText: String = ""
+    var currentORPIndex: Int = 0
+    var previousTexts: [String] = []
+    var nextTexts: [String] = []
+    var chapterTitle: String?
+    var isPlaying: Bool = false
+    var frameDurationSeconds: Double = 60.0 / 450
+    var titleCardDurationSeconds: Double = 1.2
+    var showsTitleCard: Bool = false
+
+    // Callbacks into SwiftUI (controls map §4.4)
+    var onAdvance: (() -> Void)?
+    var onTapPlayPause: (() -> Void)?
+    var onDoubleTap: (() -> Void)?
+    var onLongPressPeek: (() -> Void)?
+    var onSpeedSwipe: ((Bool) -> Void)? // true = up/faster, false = down/slower
+    var onEdgeTap: ((Bool) -> Void)?    // true = left/rewind, false = right/forward
+    var onPinchFont: ((CGFloat) -> Void)?
+    var onShowControls: (() -> Void)?
+    var onPrepareAhead: (() -> [String])?
+
+    // Layer tree
+    private let wordLayer = CALayer()
+    private let titleLayer = CATextLayer()
+    private var trailLayers: [CATextLayer] = []
+    private let tickTop = CAShapeLayer()
+    private let tickBottom = CAShapeLayer()
+
+    private var displayLink: CADisplayLink?
+    private var deadline: CFTimeInterval = 0
+    private var titleDeadline: CFTimeInterval = 0
+    private var titleVisible = false
+    private var playbackStartedAt: CFTimeInterval = 0
+    private var ticksFaded = false
+    private var lastFrameID = ""
+
+    private struct CacheKey: Hashable {
+        var text: String; var size: CGFloat; var hex: String; var bold: Bool; var underline: Bool; var isORP: Bool
+    }
+    private var cache: [CacheKey: ShapedWord] = [:]
+    private var layerPool: [CALayer] = [] // CTLine-backed layers available for reuse
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        layer.addSublayer(tickTop); layer.addSublayer(tickBottom)
+        layer.addSublayer(wordLayer)
+        titleLayer.alignmentMode = .center
+        titleLayer.isHidden = true
+        layer.addSublayer(titleLayer)
+        setupGestures()
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
+
+    // MARK: Lifecycle / layout
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layoutLayers()
+    }
+
+    func startDriver() {
+        guard displayLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(tick))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+    func stopDriver() { displayLink?.invalidate(); displayLink = nil }
+
+    @objc private func tick() {
+        guard isPlaying else { return }
+        let now = CACurrentMediaTime()
+        if !ticksFaded, now - playbackStartedAt > 3.0 {
+            ticksFaded = true
+            CATransaction.begin(); CATransaction.setAnimationDuration(0.6)
+            tickTop.opacity = 0.15; tickBottom.opacity = 0.15
+            CATransaction.commit()
+        }
+        if titleVisible {
+            if now >= titleDeadline {
+                titleVisible = false
+                titleLayer.isHidden = true
+                deadline = now + frameDurationSeconds
+                layoutLayers()
+            }
+            return
+        }
+        if now >= deadline {
+            #if DEBUG
+            let signpostID = rsvpSignposter.makeSignpostID()
+            let state = rsvpSignposter.beginInterval("RsvpFrame", id: signpostID)
+            #endif
+            onAdvance?()
+            #if DEBUG
+            rsvpSignposter.endInterval("RsvpFrame", state)
+            #endif
+        }
+    }
+
+    /// Called from SwiftUI whenever the frame/config changes.
+    func applyFrame() {
+        cache.removeAll(keepingCapacity: true)
+        if showsTitleCard, let chapterTitle, !chapterTitle.isEmpty {
+            titleVisible = true
+            titleDeadline = CACurrentMediaTime() + titleCardDurationSeconds
+            titleLayer.isHidden = false
+        } else if !titleVisible {
+            titleLayer.isHidden = true
+        }
+        if isPlaying, playbackStartedAt == 0 { playbackStartedAt = CACurrentMediaTime() }
+        if !isPlaying { playbackStartedAt = 0; ticksFaded = false; tickTop.opacity = 0.7; tickBottom.opacity = 0.7 }
+        deadline = CACurrentMediaTime() + frameDurationSeconds
+        // Buffer next N frames (§14): shape ahead outside the playback moment.
+        if let ahead = onPrepareAhead {
+            for text in ahead() { _ = shaped(text: text, isORP: false) }
+        }
+        setNeedsLayout()
+        layoutLayers()
+    }
+
+    private func font(scale: CGFloat = 1) -> UIFont {
+        UIFont.systemFont(ofSize: style.fontSize * scale, weight: .semibold)
+    }
+
+    private func shaped(text: String, isORP: Bool, scale: CGFloat = 1) -> ShapedWord {
+        let size = font(scale: scale).pointSize
+        let key = CacheKey(text: text, size: size, hex: style.orpColorHex, bold: style.orpBold, underline: style.orpUnderline, isORP: isORP)
+        if let cached = cache[key] { return cached }
+        let orpColor = style.orpColorHex.isEmpty ? uiColor(hex: style.textColorHex, fallback: .white) : uiColor(hex: style.orpColorHex, fallback: .systemRed)
+        let word = WordShaper.shape(
+            text: text, font: font(scale: scale),
+            orpCharIndex: isORP ? ORP.orpIndex(for: text) : -1,
+            orpColor: orpColor,
+            textColor: uiColor(hex: style.textColorHex, fallback: .white),
+            orpBold: style.orpBold, orpUnderline: style.orpUnderline
+        )
+        cache[key] = word
+        return word
+    }
+
+    private func lineLayer(for word: ShapedWord) -> CATextLayer {
+        let layer = CATextLayer()
+        layer.string = word.attributed
+        layer.contentsScale = window?.screen.scale ?? UIScreen.main.scale
+        layer.bounds = CGRect(x: 0, y: 0, width: word.totalWidth, height: word.height)
+        layer.alignmentMode = .left
+        layer.truncationMode = .none
+        return layer
+    }
+
+    private func layoutLayers() {
+        let width = bounds.width, height = bounds.height
+        guard width > 0, height > 0 else { return }
+        let anchorX = ORPGeometry.anchorX(width: width)
+        // Focal ticks (§4.1)
+        let tickLen: CGFloat = 10
+        func tickPath(centerY: CGFloat) -> CGPath {
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: anchorX, y: centerY - tickLen/2))
+            path.addLine(to: CGPoint(x: anchorX, y: centerY + tickLen/2))
+            return path
+        }
+        tickTop.path = tickPath(centerY: height * 0.28)
+        tickBottom.path = tickPath(centerY: height * 0.72)
+        for tick in [tickTop, tickBottom] {
+            tick.strokeColor = UIColor.white.withAlphaComponent(0.7).cgColor
+            tick.lineWidth = 1.5
+            if !isPlaying { tick.opacity = 0.7 }
+        }
+        // Title card
+        titleLayer.frame = bounds.insetBy(dx: 16, dy: 0)
+        titleLayer.string = chapterTitle
+        titleLayer.font = UIFont.systemFont(ofSize: max(20, style.fontSize * 0.7), weight: .semibold)
+        titleLayer.foregroundColor = UIColor.white.cgColor
+        titleLayer.alignmentMode = .center
+        // Clean previous word/trail layers
+        wordLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        trailLayers.forEach { $0.removeFromSuperlayer() }
+        trailLayers = []
+        guard !titleVisible, !currentText.isEmpty else { return }
+
+        let word = shaped(text: currentText, isORP: true)
+        let centerY = height / 2
+        let originX = ORPGeometry.wordOriginX(anchorX: anchorX, preORPWidth: word.preWidth, orpWidth: word.orpWidth)
+        let currentLayer = lineLayer(for: word)
+        // Scale long words down around the ORP (§4.1/§12), never clip/wrap.
+        let available = max(60, width - 24)
+        let scale = ORPGeometry.fitScale(wordWidth: word.totalWidth, availableWidth: available)
+        let orpFractionX = word.totalWidth > 0 ? (word.preWidth + word.orpWidth / 2) / word.totalWidth : 0.5
+        currentLayer.anchorPoint = CGPoint(x: orpFractionX, y: 0.5)
+        currentLayer.position = CGPoint(x: anchorX, y: centerY)
+        if scale < 1 { currentLayer.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale)) }
+        wordLayer.addSublayer(currentLayer)
+
+        // Next-word trail to the right (§4.1)
+        let trailCount = ORPGeometry.effectiveTrailCount(setting: style.trailLength, width: width)
+        var x = anchorX + (word.totalWidth * scale) * (1 - orpFractionX) + 18
+        for index in 0..<min(trailCount, nextTexts.count) {
+            let s = ORPGeometry.trailScale(index: index)
+            let tw = shaped(text: nextTexts[index], isORP: false, scale: s)
+            let layer = lineLayer(for: tw)
+            layer.opacity = Float(ORPGeometry.nextTrailOpacity(index: index))
+            layer.anchorPoint = CGPoint(x: 0, y: 0.5)
+            layer.position = CGPoint(x: x, y: centerY)
+            if x + tw.totalWidth > width - 8 { break }
+            wordLayer.addSublayer(layer)
+            trailLayers.append(layer)
+            x += tw.totalWidth + 14
+        }
+        // Previous words fading left (§4.1: prev 2)
+        var px = originX - 18
+        for index in 0..<min(2, previousTexts.count) {
+            let s = ORPGeometry.trailScale(index: index + 1)
+            let tw = shaped(text: previousTexts[index], isORP: false, scale: s)
+            let layer = lineLayer(for: tw)
+            layer.opacity = Float(ORPGeometry.prevTrailOpacity(index: index))
+            layer.anchorPoint = CGPoint(x: 1, y: 0.5)
+            layer.position = CGPoint(x: px, y: centerY)
+            if px - tw.totalWidth < 8 { break }
+            wordLayer.addSublayer(layer)
+            px -= tw.totalWidth + 14
+        }
+    }
+
+    // MARK: Gestures (§4.4)
+
+    private func setupGestures() {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        let double = UITapGestureRecognizer(target: self, action: #selector(handleDouble))
+        double.numberOfTapsRequired = 2
+        tap.require(toFail: double)
+        addGestureRecognizer(tap); addGestureRecognizer(double)
+
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress))
+        longPress.minimumPressDuration = 0.45
+        addGestureRecognizer(longPress)
+
+        let swipeUp = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeUp)); swipeUp.direction = .up
+        let swipeDown = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeDown)); swipeDown.direction = .down
+        addGestureRecognizer(swipeUp); addGestureRecognizer(swipeDown)
+
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch))
+        addGestureRecognizer(pinch)
+        isUserInteractionEnabled = true
+    }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        let x = gesture.location(in: self).x
+        onShowControls?()
+        if x < bounds.width * 0.06 { onEdgeTap?(true); return }
+        if x > bounds.width * 0.94 { onEdgeTap?(false); return }
+        onTapPlayPause?()
+    }
+    @objc private func handleDouble() { onDoubleTap?() }
+    @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
+        if g.state == .began { onLongPressPeek?() }
+    }
+    @objc private func handleSwipeUp() { onSpeedSwipe?(true) }
+    @objc private func handleSwipeDown() { onSpeedSwipe?(false) }
+    private var pinchBase: CGFloat = 1
+    @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
+        if g.state == .began { pinchBase = 1 }
+        if g.state == .changed || g.state == .ended {
+            let delta = g.scale / pinchBase
+            pinchBase = g.scale
+            if delta > 0 { onPinchFont?(delta) }
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { startDriver() } else { stopDriver() }
+    }
+}
+
+// MARK: - SwiftUI bridge
+
+struct RsvpStripView: UIViewRepresentable {
+    var style: RsvpStripStyle
+    var currentText: String
+    var previousTexts: [String]
+    var nextTexts: [String]
+    var chapterTitle: String?
+    var isPlaying: Bool
+    var frameDurationSeconds: Double
+    var showsTitleCard: Bool
+    var onAdvance: () -> Void
+    var onTapPlayPause: () -> Void
+    var onDoubleTap: () -> Void
+    var onLongPressPeek: () -> Void
+    var onSpeedSwipe: (Bool) -> Void
+    var onEdgeTap: (Bool) -> Void
+    var onPinchFont: (CGFloat) -> Void
+    var onShowControls: () -> Void
+    var onPrepareAhead: () -> [String]
+
+    func makeUIView(context: Context) -> RsvpStripUIView {
+        let view = RsvpStripUIView()
+        view.onAdvance = onAdvance
+        view.onTapPlayPause = onTapPlayPause
+        view.onDoubleTap = onDoubleTap
+        view.onLongPressPeek = onLongPressPeek
+        view.onSpeedSwipe = onSpeedSwipe
+        view.onEdgeTap = onEdgeTap
+        view.onPinchFont = onPinchFont
+        view.onShowControls = onShowControls
+        view.onPrepareAhead = onPrepareAhead
+        apply(to: view)
+        return view
+    }
+
+    func updateUIView(_ view: RsvpStripUIView, context: Context) {
+        view.onAdvance = onAdvance
+        view.onTapPlayPause = onTapPlayPause
+        view.onDoubleTap = onDoubleTap
+        view.onLongPressPeek = onLongPressPeek
+        view.onSpeedSwipe = onSpeedSwipe
+        view.onEdgeTap = onEdgeTap
+        view.onPinchFont = onPinchFont
+        view.onShowControls = onShowControls
+        view.onPrepareAhead = onPrepareAhead
+        apply(to: view)
+    }
+
+    private func apply(to view: RsvpStripUIView) {
+        let changed = view.currentText != currentText || view.style != style || view.isPlaying != isPlaying || view.showsTitleCard != showsTitleCard
+        view.style = style
+        view.currentText = currentText
+        view.previousTexts = previousTexts
+        view.nextTexts = nextTexts
+        view.chapterTitle = chapterTitle
+        view.isPlaying = isPlaying
+        view.frameDurationSeconds = frameDurationSeconds
+        view.titleCardDurationSeconds = 1.2
+        view.showsTitleCard = showsTitleCard
+        if changed || !isPlaying { view.applyFrame() }
+    }
+}

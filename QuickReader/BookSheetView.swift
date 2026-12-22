@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import SwiftData
 
 /// Book Sheet (SPEC §3): cover, author, progress, chapters, highlights,
@@ -11,6 +12,28 @@ struct BookSheetView: View {
 
     var body: some View {
         List {
+            if let coverData = book.coverData, let uiImage = UIImage(data: coverData) {
+                Section {
+                    Image(uiImage: uiImage)
+                        .resizable().scaledToFit()
+                        .frame(maxHeight: 260)
+                        .frame(maxWidth: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .listRowSeparator(.hidden)
+            }
+            if book.isPdfPageMode {
+                Section("Scanned PDF") {
+                    Text(book.ingestionDescription ?? "Scanned — page view, OCR not run")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Text("RSVP is unavailable until OCR runs. Open the book and tap “Make readable” — OCR is manual only (SPEC §7.2).")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if let description = book.ingestionDescription {
+                Section {
+                    Text(description).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Section {
                 HStack(alignment: .top, spacing: 16) {
                     RoundedRectangle(cornerRadius: 10)
@@ -107,7 +130,7 @@ struct BookSheetView: View {
         .navigationTitle("Book")
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(isPresented: $showsReader) {
-            ReaderPlaceholderView(bookTitle: book.title, position: book.bookPosition)
+            ReaderView(book: book)
         }
     }
 }
