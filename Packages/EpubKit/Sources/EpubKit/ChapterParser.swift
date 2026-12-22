@@ -196,6 +196,14 @@ final class ChapterWalker {
     private var pendingSpace = false
     private var pendingParagraphStart = true // chapter start starts a block
 
+    // Incremental token counting for O(1) insertion-point indices (see
+    // `appendStyled`). A rescan per id/footnote/table would be quadratic
+    // on real books (thousands of ids × chapter length).
+    private var tokenCountSoFar = 0
+    private var inGroup = false
+    private var groupCounted = false
+    private var pendingHyphenJoin = false
+
     private(set) var footnotes: [FootnoteDefinitionCollected] = []
     private(set) var noterefs: [NoterefCollected] = []
     private(set) var tables: [TableCollected] = []
@@ -234,12 +242,12 @@ final class ChapterWalker {
                 continue
             }
             if pendingSpace {
-                characters.append(StyledCharacter(
+                appendStyled(StyledCharacter(
                     character: " ", isItalic: false, isBold: false,
                     isHeading: environment.isHeading, isParagraphStart: false))
                 pendingSpace = false
             }
-            characters.append(StyledCharacter(
+            appendStyled(StyledCharacter(
                 character: character,
                 isItalic: environment.isItalic,
                 isBold: environment.isBold,
@@ -267,34 +275,47 @@ final class ChapterWalker {
         }
     }
 
-    /// Insertion-point token index at the current position, accounting
-    /// for hyphen rejoins and orphan-punctuation merges so it matches
-    /// the final token numbering as closely as possible.
+    /// Appends one styled character while maintaining the incremental
+    /// token count. Mirrors the final numbering rules: a group counts
+    /// once its first letter/number lands (pure-punctuation groups —
+    /// leading orphans that prepend, later orphans that merge back —
+    /// never count), and a group following `alnum + "-" + space` whose
+    /// first letter is lowercase is a hyphen-rejoined continuation of
+    /// the previous counted group, not a new token.
+    private func appendStyled(_ styled: StyledCharacter) {
+        let character = styled.character
+        if character.isWhitespace {
+            // Record whether the group that just ended could rejoin the
+            // next one across a line-break hyphen (exam- ple).
+            pendingHyphenJoin = characters.count >= 2
+                && characters[characters.count - 1].character == "-"
+                && (characters[characters.count - 2].character.isLetter
+                    || characters[characters.count - 2].character.isNumber)
+            inGroup = false
+            groupCounted = false
+        } else {
+            if !inGroup {
+                inGroup = true
+                if pendingHyphenJoin, character.isLetter, character.isLowercase {
+                    groupCounted = true // merged token already counted
+                } else {
+                    groupCounted = false
+                }
+                pendingHyphenJoin = false
+            }
+            if !groupCounted, character.isLetter || character.isNumber {
+                tokenCountSoFar += 1
+                groupCounted = true
+            }
+        }
+        characters.append(styled)
+    }
+
+    /// Insertion-point token index at the current position: the number
+    /// of tokens started so far (the index the next token will have),
+    /// maintained incrementally by ``appendStyled``.
     private func currentTokenIndex() -> Int {
-        let rejoined = ChapterTokenizer.rejoinHyphenatedLineBreaks(characters)
-        var count = 0
-        var sawAlphanumericToken = false
-        var currentGroup = ""
-        func finishGroup() {
-            guard !currentGroup.isEmpty else { return }
-            if currentGroup.contains(where: { $0.isLetter || $0.isNumber }) {
-                count += 1
-                sawAlphanumericToken = true
-            } else if !sawAlphanumericToken {
-                // Leading orphans prepend to the next token: no counting yet.
-            }
-            // Orphans after a real token merge into it: not counted.
-            currentGroup = ""
-        }
-        for styled in rejoined {
-            if styled.character.isWhitespace {
-                finishGroup()
-            } else {
-                currentGroup.append(styled.character)
-            }
-        }
-        finishGroup()
-        return count
+        tokenCountSoFar
     }
 
     // MARK: - Tree walk

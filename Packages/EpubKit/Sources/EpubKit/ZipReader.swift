@@ -25,7 +25,8 @@ struct ZipArchive: Sendable {
 
     let fileName: String
     let entries: [Entry]
-    private let data: Data
+    /// Archive bytes, materialised once at init (not per entry read).
+    private let bytes: [UInt8]
     private let byName: [String: Entry]
 
     /// Parses only the central directory. Entry payloads are inflated
@@ -33,13 +34,13 @@ struct ZipArchive: Sendable {
     /// chapter still yields its earlier chapters (partial import, §12).
     init(data: Data, fileName: String) throws {
         self.fileName = fileName
-        self.data = data
         guard !data.isEmpty else { throw EpubError.emptyFile(file: fileName) }
         guard data.count >= 22 else {
             throw EpubError.corruptZip(file: fileName, detail: "the file is too small to be a ZIP archive")
         }
 
         let bytes = [UInt8](data)
+        self.bytes = bytes
         func u16(_ offset: Int) throws -> Int {
             guard offset >= 0, offset + 2 <= bytes.count else {
                 throw EpubError.corruptZip(file: fileName, detail: "unexpected end of file at byte \(offset)")
@@ -152,7 +153,7 @@ struct ZipArchive: Sendable {
         guard let entry = byName[name] else {
             throw EpubError.missingFile(file: fileName, path: name)
         }
-        let bytes = [UInt8](data)
+        let bytes = self.bytes
         func u16(_ offset: Int) throws -> Int {
             guard offset >= 0, offset + 2 <= bytes.count else {
                 throw EpubError.corruptZip(file: fileName, detail: "entry \(name) has a damaged local header")

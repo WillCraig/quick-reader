@@ -169,13 +169,19 @@ enum ChapterTokenizer {
 
         // Reconstructed plain text + offsets (§4.2 "character offset in
         // chapter source"): space-joined, paragraph breaks as "\n\n".
+        // The offset is tracked incrementally — `text.count` per token
+        // would be O(chapter²) on long chapters.
         var text = ""
+        var offset = 0
         for index in tokens.indices {
             if index > 0 {
-                text += tokens[index].isParagraphStart ? "\n\n" : " "
+                let separator = tokens[index].isParagraphStart ? "\n\n" : " "
+                text += separator
+                offset += separator.count
             }
-            tokens[index].characterOffset = text.count
+            tokens[index].characterOffset = offset
             text += tokens[index].text
+            offset += tokens[index].text.count
         }
         return (tokens, text)
     }
