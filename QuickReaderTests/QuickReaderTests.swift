@@ -56,6 +56,6 @@ struct ModelTests {
         #expect(fetched.count == 1)
         #expect(fetched.first?.title == "Utilitarianism")
         #expect(fetched.first?.bookPosition == BookPosition(chapterIndex: 1, tokenIndex: 500))
-        #expect(fetched.first?.chapters.first?.title == "General Remarks")
+        #expect(fetched.first?.chapters?.first?.title == "General Remarks")
     }
 }

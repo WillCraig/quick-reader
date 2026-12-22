@@ -12,12 +12,16 @@ import SwiftData
 /// land with workstream E.
 @main
 struct QuickReaderApp: App {
-    /// Plain local store for workstream A; CloudKit sync is workstream F (§9).
+    /// SwiftData container per SPEC §9 (workstream F): CloudKit mirroring
+    /// (`iCloud.com.willcraig.QuickReader`, via entitlements) when the §11
+    /// iCloud gate is on, local-only otherwise, in-memory for previews/tests.
+    /// CloudKit creation failure falls back to local-only; see
+    /// `SyncContainerPlan` / `ModelContainerFactory` and SYNC.md.
     let modelContainer: ModelContainer
 
     init() {
         do {
-            modelContainer = try QuickReaderModelContainer.make()
+            modelContainer = try ModelContainerFactory.makeForLaunch().container
         } catch {
             // Last-resort in-memory store so the shell still launches (previews/tests path).
             modelContainer = try! QuickReaderModelContainer.make(inMemoryOnly: true)
