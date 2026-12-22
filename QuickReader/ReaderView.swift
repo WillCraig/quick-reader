@@ -343,6 +343,8 @@ struct ReaderView: View {
         return RsvpStripView(
             style: stripStyle,
             currentText: currentText,
+            // §4.3 chunk mode: ORP anchors on the middle word of the chunk.
+            currentORPIndex: chunkSize > 1 ? Chunk(tokens: currentChunkTokens).orpIndexInChunkText : -1,
             previousTexts: around.prev,
             nextTexts: around.next,
             chapterTitle: chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "Chapter \(position.chapterIndex + 1)",

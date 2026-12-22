@@ -100,7 +100,7 @@ final class RsvpStripUIView: UIView {
     // Inputs (set from SwiftUI update)
     var style = RsvpStripStyle()
     var currentText: String = ""
-    var currentORPIndex: Int = 0
+    var currentORPIndex: Int = -1 // -1 = derive from text; chunk mode passes middle-word anchor
     var previousTexts: [String] = []
     var nextTexts: [String] = []
     var chapterTitle: String?
@@ -230,7 +230,7 @@ final class RsvpStripUIView: UIView {
         let orpColor = style.orpColorHex.isEmpty ? uiColor(hex: style.textColorHex, fallback: .white) : uiColor(hex: style.orpColorHex, fallback: .systemRed)
         let word = WordShaper.shape(
             text: text, font: font(scale: scale),
-            orpCharIndex: isORP ? ORP.orpIndex(for: text) : -1,
+            orpCharIndex: isORP ? (currentORPIndex >= 0 ? currentORPIndex : ORP.orpIndex(for: text)) : -1,
             orpColor: orpColor,
             textColor: uiColor(hex: style.textColorHex, fallback: .white),
             orpBold: style.orpBold, orpUnderline: style.orpUnderline
@@ -380,6 +380,7 @@ final class RsvpStripUIView: UIView {
 struct RsvpStripView: UIViewRepresentable {
     var style: RsvpStripStyle
     var currentText: String
+    var currentORPIndex: Int = -1
     var previousTexts: [String]
     var nextTexts: [String]
     var chapterTitle: String?
@@ -428,6 +429,7 @@ struct RsvpStripView: UIViewRepresentable {
         let changed = view.currentText != currentText || view.style != style || view.isPlaying != isPlaying || view.showsTitleCard != showsTitleCard
         view.style = style
         view.currentText = currentText
+        view.currentORPIndex = currentORPIndex
         view.previousTexts = previousTexts
         view.nextTexts = nextTexts
         view.chapterTitle = chapterTitle
