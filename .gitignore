@@ -14,7 +14,8 @@ DerivedData/
 
 # Swift Package Manager
 .build/
-Packages/
+Packages/*
+!Packages/PdfIngestion/
 Package.resolved
 .swiftpm/
 .swiftpm/
