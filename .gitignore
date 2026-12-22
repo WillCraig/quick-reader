@@ -14,8 +14,9 @@ DerivedData/
 *.dSYM
 
 # Swift Package Manager
+# NOTE: Packages/ itself is tracked (local packages live there); per-package
+# .build/ dirs are ignored by the .build/ pattern below.
 .build/
-Packages/
 Package.resolved
 .swiftpm/
 .swiftpm/
