@@ -178,7 +178,10 @@ struct PositionConflictTests {
         let far = snap(chapter: 4, token: 0, at: 100, sessionSeconds: .nan)
         let near = snap(chapter: 1, token: 0, at: 0, sessionSeconds: 3_600)
         let r = PositionConflictResolver.resolve(local: far, remote: near)
-        #expect(r.winningSnapshot == far)
+        // (Whole-snapshot equality cannot be used here: NaN != NaN.)
+        #expect(r.winnerSide == .local)
+        #expect(r.winningSnapshot.position == far.position)
+        #expect(r.winningSnapshot.updatedAt == far.updatedAt)
         #expect(r.reason == .newestTimestampWins)
         // Equal position/timestamp: a real session length beats NaN.
         let withSeconds = snap(chapter: 4, token: 0, at: 0, sessionSeconds: 10)
