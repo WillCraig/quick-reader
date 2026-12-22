@@ -146,6 +146,9 @@ final class PdfIngestionTests: XCTestCase {
         let paragraphEndToken = result.tokens.first { $0.text == "sentence." }
         XCTAssertEqual(paragraphEndToken?.punctuationClass, .paragraphEnd)
         XCTAssertEqual(paragraphEndToken?.isParagraphStart, false)
+        XCTAssertEqual(result.tokens.first?.isParagraphStart, true)
+        XCTAssertEqual(result.tokens.first { $0.text == "A" }?.isParagraphStart, true,
+                       "first token of the page-1 second paragraph")
 
         // Indexing invariants: sequential tokenIndex, single chapter,
         // strictly increasing character offsets.
