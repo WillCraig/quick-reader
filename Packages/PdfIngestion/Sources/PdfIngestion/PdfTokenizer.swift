@@ -1,4 +1,5 @@
 import Foundation
+import RsvpEngine
 
 /// Paragraph assembly + tokenisation for reflowed PDF text (SPEC §4.2).
 /// This is the PDF-flavoured slice of tokenisation: whitespace-delimited

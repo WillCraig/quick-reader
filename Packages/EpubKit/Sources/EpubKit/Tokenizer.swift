@@ -1,4 +1,5 @@
 import Foundation
+import RsvpEngine
 
 /// One character of flattened chapter text plus the styles inherited from
 /// its inline ancestors (SPEC §4.2: italics/bold preserved, publisher CSS

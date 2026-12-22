@@ -1,4 +1,5 @@
 import Foundation
+import RsvpEngine
 
 /// EPUB ingestion entry point (SPEC §7.1).
 ///

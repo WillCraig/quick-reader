@@ -7,11 +7,17 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		164DA4D7551CD09724D1576E /* EpubKit in Frameworks */ = {isa = PBXBuildFile; productRef = 48B68A0AC351CC1C08CBEF5A /* EpubKit */; };
+		16DEACD84BF3C33E4008CC10 /* PdfIngestion in Frameworks */ = {isa = PBXBuildFile; productRef = 0AEFB3295FB9963164EE5A0B /* PdfIngestion */; };
 		2736B447B5635F739AC2D369 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B022D0ABD154A82846CD3F8F /* LibraryView.swift */; };
 		4341B7235F964365D4DFE60F /* QuickReaderApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F401D797632CADB8E51365B /* QuickReaderApp.swift */; };
 		496868B79937A350B8BC5827 /* QuickReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4541EA4C5C0A33024E58FFF7 /* QuickReaderTests.swift */; };
 		4BE5BD6163E9AD0D0BD19955 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 916237D87ED3FE88C6EBE1E9 /* SettingsView.swift */; };
+		5A8B32000829595EF7566D7C /* RsvpEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 3B4B107570AFE1159E132C18 /* RsvpEngine */; };
+		5C07EB17273C60BF774EEBCA /* EpubKit in Frameworks */ = {isa = PBXBuildFile; productRef = E26944538FA84695B58E952E /* EpubKit */; };
 		7F8C797C959B810FE8C596EC /* BookSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 037896B69BC2FA8C9A551896 /* BookSheetView.swift */; };
+		8DD223C42A4AD169383D2CEE /* RsvpEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 79E265E1BD4E027E096676B3 /* RsvpEngine */; };
+		BA92CE3C452001601A037E8A /* PdfIngestion in Frameworks */ = {isa = PBXBuildFile; productRef = EA5EDA251665CDE82DBE2230 /* PdfIngestion */; };
 		CF6897582CF2AD66C75601BB /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 165CD17D15BD0E3FF509E6F1 /* Assets.xcassets */; };
 		DA34D7905B17097A2999B7F2 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = D396E2B83838D3B8A8CAB44A /* Models.swift */; };
 		F30221B3E2CA749015A20936 /* ReaderPlaceholderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F996BCB61FC7BA782FC77E20 /* ReaderPlaceholderView.swift */; };
@@ -32,15 +38,51 @@
 		0F401D797632CADB8E51365B /* QuickReaderApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickReaderApp.swift; sourceTree = "<group>"; };
 		165CD17D15BD0E3FF509E6F1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		4541EA4C5C0A33024E58FFF7 /* QuickReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickReaderTests.swift; sourceTree = "<group>"; };
+		743F61EECADE7BE1FC40601D /* EpubKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = EpubKit; path = Packages/EpubKit; sourceTree = SOURCE_ROOT; };
 		8204EFBB80FAB5DB1641C5FF /* QuickReaderTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = QuickReaderTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		916237D87ED3FE88C6EBE1E9 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		9B0A624A7D5D496A55488A63 /* RsvpEngine */ = {isa = PBXFileReference; lastKnownFileType = folder; name = RsvpEngine; path = Packages/RsvpEngine; sourceTree = SOURCE_ROOT; };
 		B022D0ABD154A82846CD3F8F /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
+		C048F6EF937E6FFB0E7C7788 /* PdfIngestion */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PdfIngestion; path = Packages/PdfIngestion; sourceTree = SOURCE_ROOT; };
 		CB1CA3FA73CD094B8BE6C4E2 /* QuickReader.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = QuickReader.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		D396E2B83838D3B8A8CAB44A /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		F996BCB61FC7BA782FC77E20 /* ReaderPlaceholderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPlaceholderView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
+/* Begin PBXFrameworksBuildPhase section */
+		57FBD0D4269BCE3DB4E07FB7 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5A8B32000829595EF7566D7C /* RsvpEngine in Frameworks */,
+				164DA4D7551CD09724D1576E /* EpubKit in Frameworks */,
+				BA92CE3C452001601A037E8A /* PdfIngestion in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DE6DEE3707790188B29EFD7A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8DD223C42A4AD169383D2CEE /* RsvpEngine in Frameworks */,
+				5C07EB17273C60BF774EEBCA /* EpubKit in Frameworks */,
+				16DEACD84BF3C33E4008CC10 /* PdfIngestion in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
 /* Begin PBXGroup section */
+		3DF135ABCACC6705D6B5A504 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				743F61EECADE7BE1FC40601D /* EpubKit */,
+				C048F6EF937E6FFB0E7C7788 /* PdfIngestion */,
+				9B0A624A7D5D496A55488A63 /* RsvpEngine */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
 		4525D56B4A92EE3C3DD7E1EB /* QuickReaderTests */ = {
 			isa = PBXGroup;
 			children = (
@@ -75,6 +117,7 @@
 		7F06C51FD705130044CBF715 = {
 			isa = PBXGroup;
 			children = (
+				3DF135ABCACC6705D6B5A504 /* Packages */,
 				65E8ABA1B8C5BE05D20CBF58 /* QuickReader */,
 				4525D56B4A92EE3C3DD7E1EB /* QuickReaderTests */,
 				7E1FEBBF6827CB9E046171B5 /* Products */,
@@ -90,6 +133,7 @@
 			buildPhases = (
 				186DFA8A5485CAAB90C6FC5A /* Sources */,
 				E051AF37C906EB1AA044C913 /* Resources */,
+				57FBD0D4269BCE3DB4E07FB7 /* Frameworks */,
 			);
 			buildRules = (
 			);
@@ -97,6 +141,9 @@
 			);
 			name = QuickReader;
 			packageProductDependencies = (
+				3B4B107570AFE1159E132C18 /* RsvpEngine */,
+				48B68A0AC351CC1C08CBEF5A /* EpubKit */,
+				EA5EDA251665CDE82DBE2230 /* PdfIngestion */,
 			);
 			productName = QuickReader;
 			productReference = CB1CA3FA73CD094B8BE6C4E2 /* QuickReader.app */;
@@ -107,6 +154,7 @@
 			buildConfigurationList = 297B12022ACE36A61D482CCC /* Build configuration list for PBXNativeTarget "QuickReaderTests" */;
 			buildPhases = (
 				6136F0A31CA35EE0F343FB48 /* Sources */,
+				DE6DEE3707790188B29EFD7A /* Frameworks */,
 			);
 			buildRules = (
 			);
@@ -115,6 +163,9 @@
 			);
 			name = QuickReaderTests;
 			packageProductDependencies = (
+				79E265E1BD4E027E096676B3 /* RsvpEngine */,
+				E26944538FA84695B58E952E /* EpubKit */,
+				0AEFB3295FB9963164EE5A0B /* PdfIngestion */,
 			);
 			productName = QuickReaderTests;
 			productReference = 8204EFBB80FAB5DB1641C5FF /* QuickReaderTests.xctest */;
@@ -146,6 +197,11 @@
 			);
 			mainGroup = 7F06C51FD705130044CBF715;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				A556D51C6E5FCACC1CFBE830 /* XCLocalSwiftPackageReference "Packages/EpubKit" */,
+				11D71AE7DACCD33C383F795D /* XCLocalSwiftPackageReference "Packages/PdfIngestion" */,
+				27E220E1EFA2498347117B7B /* XCLocalSwiftPackageReference "Packages/RsvpEngine" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 7E1FEBBF6827CB9E046171B5 /* Products */;
 			projectDirPath = "";
@@ -445,6 +501,48 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		11D71AE7DACCD33C383F795D /* XCLocalSwiftPackageReference "Packages/PdfIngestion" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/PdfIngestion;
+		};
+		27E220E1EFA2498347117B7B /* XCLocalSwiftPackageReference "Packages/RsvpEngine" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/RsvpEngine;
+		};
+		A556D51C6E5FCACC1CFBE830 /* XCLocalSwiftPackageReference "Packages/EpubKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/EpubKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		0AEFB3295FB9963164EE5A0B /* PdfIngestion */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = PdfIngestion;
+		};
+		3B4B107570AFE1159E132C18 /* RsvpEngine */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = RsvpEngine;
+		};
+		48B68A0AC351CC1C08CBEF5A /* EpubKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = EpubKit;
+		};
+		79E265E1BD4E027E096676B3 /* RsvpEngine */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = RsvpEngine;
+		};
+		E26944538FA84695B58E952E /* EpubKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = EpubKit;
+		};
+		EA5EDA251665CDE82DBE2230 /* PdfIngestion */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = PdfIngestion;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 637176F60031FBF2F3FEF514 /* Project object */;
 }

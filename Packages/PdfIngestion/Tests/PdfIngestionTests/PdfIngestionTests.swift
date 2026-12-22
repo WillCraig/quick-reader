@@ -3,6 +3,7 @@ import Foundation
 import CoreGraphics
 import CoreText
 @testable import PdfIngestion
+import RsvpEngine
 
 /// Fixture 2/5 notes (SPEC §13): born-digital academic-style PDF (reflow)
 /// and a scanned-style PDF with no text layer (Path B).

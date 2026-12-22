@@ -1,4 +1,5 @@
 import Foundation
+import RsvpEngine
 
 /// Simple in-memory inverted index over the token stream (SPEC §7.1
 /// step 6): normalised term → every position it occurs at.

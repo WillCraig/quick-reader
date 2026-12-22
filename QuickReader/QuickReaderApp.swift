@@ -1,4 +1,5 @@
 import SwiftUI
+import RsvpEngine
 import SwiftData
 
 /// App entry (SPEC §2, §3, §15): SwiftUI shell, window-size adaptive.

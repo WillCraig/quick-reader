@@ -1,4 +1,5 @@
 import SwiftUI
+import RsvpEngine
 
 /// Stub for workstream E (SPEC §4 RSVP engine, §5 full page).
 ///
