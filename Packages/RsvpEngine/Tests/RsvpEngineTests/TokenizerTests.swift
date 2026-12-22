@@ -1,0 +1,286 @@
+import XCTest
+@testable import RsvpEngine
+
+final class TokenizerTests: XCTestCase {
+    private func tokenize(_ text: String) -> [Token] {
+        Tokenizer.tokenize(chapterIndex: 0, paragraphs: [ParagraphInput(text: text)])
+    }
+
+    private func texts(_ tokens: [Token]) -> [String] { tokens.map(\.text) }
+
+    func testNumberWithCommasAndDecimalIsOneToken() {
+        let tokens = tokenize("It cost 1,000.50 dollars today.")
+        XCTAssertEqual(texts(tokens), ["It", "cost", "1,000.50", "dollars", "today."])
+        XCTAssertTrue(tokens[2].isNumberToken)
+        XCTAssertEqual(tokens[2].punctuationClass, .none)
+    }
+
+    func testDecimalPointInsideNumberIsNotSentenceEnd() {
+        let tokens = tokenize("Pi is 3.14 roughly speaking.")
+        XCTAssertEqual(tokens[2].text, "3.14")
+        XCTAssertTrue(tokens[2].isNumberToken)
+        XCTAssertEqual(tokens[2].punctuationClass, .none)
+    }
+
+    func testHonorificAbbreviationsDoNotEndSentences() {
+        let tokens = tokenize("Dr. Smith met Mr. Jones and Mrs. Adams today.")
+        XCTAssertEqual(tokens[0].punctuationClass, .none) // Dr.
+        XCTAssertEqual(tokens[2].punctuationClass, .none) // Mr.
+        XCTAssertEqual(tokens[5].punctuationClass, .none) // Mrs.
+    }
+
+    func testLatinAbbreviationsDoNotEndSentences() {
+        let tokens = tokenize("Use e.g. this or i.e. that, etc. right now.")
+        XCTAssertEqual(texts(tokens), ["Use", "e.g.", "this", "or", "i.e.", "that,", "etc.", "right", "now."])
+        XCTAssertEqual(tokens[1].punctuationClass, .none)
+        XCTAssertEqual(tokens[4].punctuationClass, .none)
+        XCTAssertEqual(tokens[6].punctuationClass, .none)
+    }
+
+    func testDottedAndOtherAbbreviationsDoNotEndSentences() {
+        let tokens = tokenize("In the U.S. and U.K. store vs. St. Louis approx. five miles away.")
+        XCTAssertEqual(tokens[2].punctuationClass, .none) // U.S.
+        XCTAssertEqual(tokens[5].punctuationClass, .none) // U.K.
+        XCTAssertEqual(tokens[7].punctuationClass, .none) // vs.
+        XCTAssertEqual(tokens[8].punctuationClass, .none) // St.
+        XCTAssertEqual(tokens[10].punctuationClass, .none) // approx.
+    }
+
+    func testSentenceEndPunctuation() {
+        let tokens = tokenize("Stop! Wait? Go now.")
+        XCTAssertEqual(tokens[0].punctuationClass, .sentenceEnd)
+        XCTAssertEqual(tokens[1].punctuationClass, .sentenceEnd)
+        XCTAssertEqual(tokens[2].punctuationClass, .none)
+    }
+
+    func testSentenceEndWithClosingQuote() {
+        let tokens = tokenize("She said \"Go home.\" Then left.")
+        XCTAssertEqual(tokens[2].text, "\"Go")
+        XCTAssertEqual(tokens[3].text, "home.\"")
+        XCTAssertEqual(tokens[3].punctuationClass, .sentenceEnd)
+    }
+
+    func testSentenceEndWithClosingBracket() {
+        let tokens = tokenize("(Really!) Yes indeed.")
+        XCTAssertEqual(tokens[0].text, "(Really!)")
+        XCTAssertEqual(tokens[0].punctuationClass, .sentenceEnd)
+    }
+
+    func testCommaSemicolonColonClasses() {
+        let tokens = tokenize("one, two; three: four five.")
+        XCTAssertEqual(tokens[0].punctuationClass, .comma)
+        XCTAssertEqual(tokens[1].punctuationClass, .semicolonColon)
+        XCTAssertEqual(tokens[2].punctuationClass, .semicolonColon)
+        XCTAssertEqual(tokens[3].punctuationClass, .none)
+        XCTAssertEqual(tokens[4].punctuationClass, .paragraphEnd)
+    }
+
+    func testParagraphEndSupersedesSentenceEnd() {
+        let tokens = Tokenizer.tokenize(chapterIndex: 0, paragraphs: [
+            ParagraphInput(text: "Hello world."),
+            ParagraphInput(text: "Next para here."),
+        ])
+        XCTAssertEqual(tokens[1].punctuationClass, .paragraphEnd)
+        XCTAssertEqual(tokens[4].punctuationClass, .paragraphEnd)
+    }
+
+    func testParagraphStartFlags() {
+        let tokens = Tokenizer.tokenize(chapterIndex: 0, paragraphs: [
+            ParagraphInput(text: "One two three."),
+            ParagraphInput(text: "Four five."),
+        ])
+        XCTAssertEqual(tokens.map(\.isParagraphStart), [true, false, false, true, false])
+    }
+
+    func testHeadingAndChapterAndTokenIndices() {
+        let chapters = Tokenizer.tokenize(chapters: [
+            [ParagraphInput(text: "Chapter one starts here.")],
+            [ParagraphInput(text: "A Heading", isHeading: true), ParagraphInput(text: "Body text follows.")],
+        ])
+        XCTAssertEqual(chapters.count, 2)
+        XCTAssertEqual(chapters[1][0].chapterIndex, 1)
+        XCTAssertEqual(chapters[1][0].tokenIndex, 0)
+        XCTAssertTrue(chapters[1][0].isHeading)
+        XCTAssertTrue(chapters[1][1].isHeading)
+        XCTAssertEqual(chapters[1][2].tokenIndex, 2)
+        XCTAssertFalse(chapters[1][2].isHeading)
+        XCTAssertTrue(chapters[1][2].isParagraphStart)
+    }
+
+    func testCharacterOffsetsUseParagraphJoin() {
+        let tokens = Tokenizer.tokenize(chapterIndex: 0, paragraphs: [
+            ParagraphInput(text: "Hi there."),
+            ParagraphInput(text: "Yo now."),
+        ])
+        XCTAssertEqual(tokens.map(\.characterOffset), [0, 3, 11, 14])
+        let chapterText = "Hi there.\n\nYo now."
+        for token in tokens {
+            let start = chapterText.index(chapterText.startIndex, offsetBy: token.characterOffset)
+            XCTAssertTrue(chapterText[start...].hasPrefix(token.text))
+        }
+    }
+
+    func testHyphenatedLineBreakRejoinedLowercase() {
+        let tokens = tokenize("This exam-\nple works well.")
+        XCTAssertEqual(texts(tokens), ["This", "example", "works", "well."])
+        // Offset points into the original text (start of "exam-").
+        XCTAssertEqual(tokens[1].characterOffset, 5)
+        XCTAssertEqual(tokens[3].characterOffset, 21)
+    }
+
+    func testHyphenatedLineBreakKeepsHyphenBeforeUppercase() {
+        let tokens = tokenize("New-\nYork city lights.")
+        XCTAssertEqual(texts(tokens), ["New-York", "city", "lights."])
+    }
+
+    func testStandaloneEmDashAttachesToPreviousToken() {
+        let tokens = tokenize("Hello — world again.")
+        XCTAssertEqual(texts(tokens), ["Hello—", "world", "again."])
+        XCTAssertEqual(tokens[0].punctuationClass, .other)
+    }
+
+    func testUnspacedEmDashStaysAttached() {
+        let tokens = tokenize("Hello—world again now.")
+        XCTAssertEqual(texts(tokens), ["Hello—world", "again", "now."])
+    }
+
+    func testStandaloneEllipsisAttachesToPreviousToken() {
+        let tokens = tokenize("Wait ... what happened here.")
+        XCTAssertEqual(texts(tokens), ["Wait...", "what", "happened", "here."])
+        XCTAssertEqual(tokens[0].punctuationClass, .other)
+    }
+
+    func testDialogueDashAtParagraphStartAttachesToNextToken() {
+        let tokens = tokenize("— Hello there friend.")
+        XCTAssertEqual(texts(tokens), ["—Hello", "there", "friend."])
+        XCTAssertTrue(tokens[0].isParagraphStart)
+    }
+
+    func testURLIsSingleFlaggedToken() {
+        let tokens = tokenize("Visit https://example.com/path today now.")
+        XCTAssertEqual(tokens[1].text, "https://example.com/path")
+        XCTAssertTrue(tokens[1].isURLOrEmail)
+        XCTAssertEqual(tokens[1].punctuationClass, .other)
+    }
+
+    func testEmailIsSingleFlaggedToken() {
+        let tokens = tokenize("Mail ana@example.com please soon.")
+        XCTAssertEqual(tokens[1].text, "ana@example.com")
+        XCTAssertTrue(tokens[1].isURLOrEmail)
+        XCTAssertEqual(tokens[1].punctuationClass, .other)
+    }
+
+    func testBareDomainIsFlaggedAsURL() {
+        let tokens = tokenize("See example.com today please.")
+        XCTAssertEqual(tokens[1].text, "example.com")
+        XCTAssertTrue(tokens[1].isURLOrEmail)
+    }
+
+    func testNumberTokenWithCommaKeepsNumberFlag() {
+        let tokens = tokenize("I have 42, not 3.5 things.")
+        XCTAssertEqual(tokens[2].text, "42,")
+        XCTAssertTrue(tokens[2].isNumberToken)
+        XCTAssertEqual(tokens[2].punctuationClass, .comma)
+        XCTAssertEqual(tokens[4].text, "3.5")
+        XCTAssertTrue(tokens[4].isNumberToken)
+    }
+
+    func testAllCapsFlag() {
+        let tokens = tokenize("The NASA and US budgets grow.")
+        XCTAssertTrue(tokens[1].isAllCaps)
+        XCTAssertFalse(tokens[0].isAllCaps)
+        XCTAssertFalse(tokens[3].isAllCaps) // "US": only 2 letters (< 3+ rule)
+    }
+
+    func testEmphasisRunsMarkTokens() {
+        // "plain italic bold end": italic at 6..<12, bold at 13..<17.
+        let paragraph = ParagraphInput(text: "plain italic bold end", emphasisRuns: [
+            EmphasisRun(start: 6, length: 6, isItalic: true),
+            EmphasisRun(start: 13, length: 4, isBold: true),
+        ])
+        let tokens = Tokenizer.tokenize(chapterIndex: 0, paragraphs: [paragraph])
+        XCTAssertEqual(texts(tokens), ["plain", "italic", "bold", "end"])
+        XCTAssertFalse(tokens[0].isItalic || tokens[0].isBold)
+        XCTAssertTrue(tokens[1].isItalic)
+        XCTAssertFalse(tokens[1].isBold)
+        XCTAssertTrue(tokens[2].isBold)
+        XCTAssertFalse(tokens[2].isItalic)
+        XCTAssertFalse(tokens[3].isItalic || tokens[3].isBold)
+    }
+
+    func testWholeParagraphEmphasisConvenience() {
+        let tokens = Tokenizer.tokenize(chapterIndex: 0, paragraphs: [
+            ParagraphInput(text: "Softly spoken words.", isHeading: false, isItalic: true, isBold: false)
+        ])
+        XCTAssertTrue(tokens.allSatisfy(\.isItalic))
+        XCTAssertFalse(tokens[0].isBold)
+    }
+
+    func testCJKCharactersBecomeSingleCharacterTokens() {
+        let tokens = tokenize("世界你好 hello")
+        XCTAssertEqual(texts(tokens), ["世", "界", "你", "好", "hello"])
+        XCTAssertEqual(tokens.map(\.characterOffset), [0, 1, 2, 3, 5])
+        XCTAssertTrue(tokens[0].isParagraphStart)
+        XCTAssertFalse(tokens[4].isParagraphStart)
+    }
+
+    func testCJKPunctuationAttachesAsSentenceEnd() {
+        let tokens = tokenize("你好。世界")
+        XCTAssertEqual(texts(tokens), ["你", "好。", "世", "界"])
+        XCTAssertEqual(tokens[1].punctuationClass, .sentenceEnd)
+    }
+
+    func testEmptyParagraphsProduceNoTokens() {
+        let tokens = Tokenizer.tokenize(chapterIndex: 0, paragraphs: [
+            ParagraphInput(text: ""),
+            ParagraphInput(text: "   "),
+            ParagraphInput(text: "Only this remains."),
+        ])
+        XCTAssertEqual(texts(tokens), ["Only", "this", "remains."])
+        XCTAssertTrue(tokens[0].isParagraphStart)
+        XCTAssertEqual(tokens[0].characterOffset, 7) // "" + "\n\n" + "   " + "\n\n"
+    }
+
+    func testPunctuationOnlyParagraphIsSingleToken() {
+        let tokens = tokenize("—")
+        XCTAssertEqual(texts(tokens), ["—"])
+        XCTAssertEqual(tokens[0].punctuationClass, .paragraphEnd)
+    }
+
+    func testInternalPunctuationDoesNotSplitWords() {
+        let tokens = tokenize("don't can't e-mail o'clock now.")
+        XCTAssertEqual(texts(tokens), ["don't", "can't", "e-mail", "o'clock", "now."])
+    }
+
+    func testTokenIndicesSequentialAcrossParagraphs() {
+        let tokens = Tokenizer.tokenize(chapterIndex: 3, paragraphs: [
+            ParagraphInput(text: "One two."),
+            ParagraphInput(text: "Three four five."),
+        ])
+        XCTAssertEqual(tokens.map(\.tokenIndex), [0, 1, 2, 3, 4])
+        XCTAssertTrue(tokens.allSatisfy { $0.chapterIndex == 3 })
+    }
+
+    func testPlainTextSplitsOnBlankLines() {
+        let tokens = Tokenizer.tokenize(text: "One two.\n\nThree four.\n\nFive six.")
+        XCTAssertEqual(texts(tokens), ["One", "two.", "Three", "four.", "Five", "six."])
+        XCTAssertEqual(tokens.filter(\.isParagraphStart).map(\.text), ["One", "Three", "Five"])
+    }
+
+    func testInitialsDoNotEndSentences() {
+        let tokens = tokenize("J. R. Tolkien wrote books.")
+        XCTAssertEqual(tokens[0].punctuationClass, .none)
+        XCTAssertEqual(tokens[1].punctuationClass, .none)
+    }
+
+    func testFootnoteRefAndPositionContract() {
+        let footnote = FootnoteRef(id: "n1", chapterIndex: 2, text: "A note.")
+        XCTAssertEqual(footnote.id, "n1")
+        XCTAssertEqual(footnote.chapterIndex, 2)
+        let a = BookPosition(chapterIndex: 1, tokenIndex: 9)
+        let b = BookPosition(chapterIndex: 2, tokenIndex: 0)
+        let c = BookPosition(chapterIndex: 1, tokenIndex: 10)
+        XCTAssertLessThan(a, b) // chapter dominates token
+        XCTAssertLessThan(a, c)
+    }
+}

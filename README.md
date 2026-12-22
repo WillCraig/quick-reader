@@ -16,7 +16,27 @@ Decisions locked: (1) fast reader first — RSVP with red focal letter and upcom
 
 ## Building
 
-Open the Xcode project in the repo root (created by workstream A) and build for an iOS Simulator. No third-party dependencies to fetch.
+The Xcode project is generated with [XcodeGen](https://github.com/yonaskolb/XcodeGen) from `project.yml` (committed). Regenerate after adding/removing source files:
+
+```sh
+xcodegen generate
+```
+
+Build for the iOS Simulator (deployment target iOS 26.0, universal iPhone + iPad, no signing required):
+
+```sh
+xcodebuild -project QuickReader.xcodeproj -scheme QuickReader -destination 'generic/platform=iOS Simulator' build CODE_SIGNING_ALLOWED=NO
+```
+
+Run the smoke tests (Swift Testing, in-memory SwiftData):
+
+```sh
+xcodebuild -project QuickReader.xcodeproj -scheme QuickReader -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test CODE_SIGNING_ALLOWED=NO
+```
+
+(Tests need a concrete simulator — pick any installed one with `xcrun simctl list devices available`.)
+
+No third-party dependencies to fetch. Xcode 27 / Swift 6 toolchain; see `SPEC.md` §15 for the architecture.
 
 ## License
 

@@ -4,6 +4,7 @@ xcuserdata/
 *.xcuserdatad/*.xcscmblueprint
 *.xccheckout
 build/
+.build-dd/
 DerivedData/
 *.moved-aside
 *.xcodeproj/xcshareddata/xcschemes/*.xcscheme.user
@@ -13,9 +14,9 @@ DerivedData/
 *.dSYM
 
 # Swift Package Manager
+# NOTE: Packages/ itself is tracked (local packages live there); per-package
+# .build/ dirs are ignored by the .build/ pattern below.
 .build/
-Packages/*
-!Packages/PdfIngestion/
 Package.resolved
 .swiftpm/
 .swiftpm/
