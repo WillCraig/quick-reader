@@ -31,8 +31,10 @@ xcodebuild -project QuickReader.xcodeproj -scheme QuickReader -destination 'gene
 Run the smoke tests (Swift Testing, in-memory SwiftData):
 
 ```sh
-xcodebuild -project QuickReader.xcodeproj -scheme QuickReader -destination 'generic/platform=iOS Simulator' test CODE_SIGNING_ALLOWED=NO
+xcodebuild -project QuickReader.xcodeproj -scheme QuickReader -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test CODE_SIGNING_ALLOWED=NO
 ```
+
+(Tests need a concrete simulator — pick any installed one with `xcrun simctl list devices available`.)
 
 No third-party dependencies to fetch. Xcode 27 / Swift 6 toolchain; see `SPEC.md` §15 for the architecture.
 
