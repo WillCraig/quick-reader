@@ -1,4 +1,5 @@
 import Foundation
+import RsvpEngine
 
 // MARK: - Position conflict resolution (SPEC §9)
 //
