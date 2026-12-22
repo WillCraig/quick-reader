@@ -1,0 +1,47 @@
+# Xcode
+xcuserdata/
+*.xcuserstate
+*.xcuserdatad/*.xcscmblueprint
+*.xccheckout
+build/
+DerivedData/
+*.moved-aside
+*.xcodeproj/xcshareddata/xcschemes/*.xcscheme.user
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager
+.build/
+Packages/
+Package.resolved
+.swiftpm/
+.swiftpm/
+Pods/
+
+# Carthage
+Carthage/Build/
+Carthage/Checkouts/
+
+# Fastlane
+fastlane/report.xml
+fastlane/Preview.html
+fastlane/screenshots/**/*.png
+fastlane/test_output
+
+# Code Signatures
+*.mobileprovision
+
+# macOS / misc
+.DS_Store
+*.swp
+*~
+*.orig
+
+# Secrets — never commit
+.env
+*.p12
+*.cer
+*.pem
+*.key
