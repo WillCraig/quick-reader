@@ -49,7 +49,7 @@ fetch_one() {
   fi
 }
 
-# Primary Gutenberg cache URLs for ID 11224 (verified 2006-... live:
+# Primary Gutenberg cache URLs for ID 11224 (verified live at authoring:
 # pg11224.epub is application/epub+zip, pg11224.txt is text/plain).
 fetch_one "pg${ID}.epub" "https://www.gutenberg.org/cache/epub/${ID}/pg${ID}.epub" "PK"
 fetch_one "pg${ID}.txt" "https://www.gutenberg.org/cache/epub/${ID}/pg${ID}.txt" "text"
