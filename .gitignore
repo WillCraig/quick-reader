@@ -14,7 +14,9 @@ DerivedData/
 
 # Swift Package Manager
 .build/
-Packages/
+Packages/*
+!Packages/EpubKit/
+!Packages/EpubKit/**
 Package.resolved
 .swiftpm/
 .swiftpm/
