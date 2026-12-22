@@ -107,12 +107,18 @@ public enum BookShelf: String, Codable, CaseIterable, Sendable {
 
 // MARK: - SwiftData models (SPEC §9)
 //
-// CloudKit sync is added by workstream F; workstream A uses a plain local
-// container (see QuickReaderApp). Token streams are cached files, not models.
+// CloudKit mirroring is wired by workstream F (see QuickReaderApp /
+// ModelContainerFactory / SYNC.md). Two CloudKit schema rules forced changes
+// here (Apple: mirroring does not support unique constraints or nonoptional
+// relationships): `@Attribute(.unique)` was removed from every `id`, and
+// to-many relationships are optional (`[T]?`, default `[]` — callers use
+// `?? []`). `@Attribute(.externalStorage)` on `Book.coverData` stays: large
+// binaries are exactly what it is for. Token streams are cached files, not
+// models.
 
 @Model
 public final class Book {
-    @Attribute(.unique) public var id: UUID = UUID()
+    public var id: UUID = UUID()
     public var title: String = ""
     public var author: String = ""
     public var seriesName: String?
@@ -134,20 +140,21 @@ public final class Book {
     public var createdAt: Date = Date()
     public var lastReadAt: Date?
 
+    // To-many relationships are optional for CloudKit mirroring (§9, workstream F).
     @Relationship(deleteRule: .cascade, inverse: \ChapterInfoRecord.book)
-    public var chapters: [ChapterInfoRecord] = []
+    public var chapters: [ChapterInfoRecord]? = []
     @Relationship(deleteRule: .cascade, inverse: \PositionRecord.book)
     public var position: PositionRecord?
     @Relationship(deleteRule: .cascade, inverse: \Highlight.book)
-    public var highlights: [Highlight] = []
+    public var highlights: [Highlight]? = []
     @Relationship(deleteRule: .cascade, inverse: \Bookmark.book)
-    public var bookmarks: [Bookmark] = []
+    public var bookmarks: [Bookmark]? = []
     @Relationship(deleteRule: .cascade, inverse: \ReadingSession.book)
-    public var sessions: [ReadingSession] = []
+    public var sessions: [ReadingSession]? = []
     @Relationship(deleteRule: .cascade, inverse: \BookSettings.book)
     public var settings: BookSettings?
     @Relationship(inverse: \Collection.books)
-    public var collections: [Collection] = []
+    public var collections: [Collection]? = []
 
     public init(
         title: String,
@@ -187,7 +194,7 @@ public final class Book {
 
 @Model
 public final class ChapterInfoRecord {
-    @Attribute(.unique) public var id: UUID = UUID()
+    public var id: UUID = UUID()
     public var book: Book?
     public var chapterIndex: Int = 0
     public var title: String = ""
@@ -202,7 +209,7 @@ public final class ChapterInfoRecord {
 
 @Model
 public final class PositionRecord {
-    @Attribute(.unique) public var id: UUID = UUID()
+    public var id: UUID = UUID()
     public var book: Book?
     public var chapterIndex: Int = 0
     public var tokenIndex: Int = 0
@@ -223,7 +230,7 @@ public final class PositionRecord {
 
 @Model
 public final class Highlight {
-    @Attribute(.unique) public var id: UUID = UUID()
+    public var id: UUID = UUID()
     public var book: Book?
     public var chapterIndex: Int = 0
     public var tokenIndex: Int = 0
@@ -249,7 +256,7 @@ public final class Highlight {
 
 @Model
 public final class Bookmark {
-    @Attribute(.unique) public var id: UUID = UUID()
+    public var id: UUID = UUID()
     public var book: Book?
     public var chapterIndex: Int = 0
     public var tokenIndex: Int = 0
@@ -265,13 +272,14 @@ public final class Bookmark {
 
 @Model
 public final class Collection {
-    @Attribute(.unique) public var id: UUID = UUID()
+    public var id: UUID = UUID()
     public var name: String = ""
     public var sortOrder: Int = 0
     public var createdAt: Date = Date()
     // Inverse side of Book.collections — no @Relationship here: declaring the
     // macro on both sides is a circular-reference error in SwiftData.
-    public var books: [Book] = []
+    // Optional to-many for CloudKit mirroring (§9, workstream F).
+    public var books: [Book]? = []
 
     public init(name: String, sortOrder: Int = 0) {
         self.name = name
@@ -282,7 +290,7 @@ public final class Collection {
 /// Per-book overrides; nil fields fall back to GlobalSettings / @AppStorage (SPEC §10–§11).
 @Model
 public final class BookSettings {
-    @Attribute(.unique) public var id: UUID = UUID()
+    public var id: UUID = UUID()
     public var book: Book?
     public var overrideWPM: Int?
     public var chunkSize: Int?
@@ -294,11 +302,12 @@ public final class BookSettings {
     public init() {}
 }
 
-/// Global library/settings record (SPEC §9, §11). Sync via CloudKit lands in F;
-/// the Settings UI skeleton binds trivial controls to @AppStorage for now.
+/// Global library/settings record (SPEC §9, §11). Syncs via CloudKit when the
+/// `iCloudEnabled` gate is on (workstream F, see SYNC.md); the Settings UI
+/// skeleton still binds trivial controls to @AppStorage for now.
 @Model
 public final class GlobalSettings {
-    @Attribute(.unique) public var id: UUID = UUID()
+    public var id: UUID = UUID()
     // RSVP (§11)
     public var defaultWPM: Int = 450
     public var perBookSpeedMemory: Bool = true
@@ -324,7 +333,7 @@ public final class GlobalSettings {
 
 @Model
 public final class ReadingSession {
-    @Attribute(.unique) public var id: UUID = UUID()
+    public var id: UUID = UUID()
     public var book: Book?
     public var startedAt: Date = Date()
     public var endedAt: Date?
@@ -354,8 +363,9 @@ public enum QuickReaderModelContainer {
         ])
     }
 
-    /// Plain local container for workstream A. Pass `inMemoryOnly: true` in
-    /// previews and tests. CloudKit is wired up by workstream F (SPEC §9).
+    /// Local/in-memory container used by previews and tests. The launch
+    /// container (with CloudKit per SPEC §9) is built by
+    /// `ModelContainerFactory` in QuickReader/Sync/.
     public static func make(inMemoryOnly: Bool = false) throws -> ModelContainer {
         let configuration = ModelConfiguration(
             schema: schema,

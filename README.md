@@ -38,6 +38,16 @@ xcodebuild -project QuickReader.xcodeproj -scheme QuickReader -destination 'plat
 
 No third-party dependencies to fetch. Xcode 27 / Swift 6 toolchain; see `SPEC.md` §15 for the architecture.
 
+## Sync (SPEC §9)
+
+SwiftData + CloudKit sync (`iCloud.com.willcraig.QuickReader`), the §9
+position-conflict rule (further wins only if newer **and** session ≥ 30 s,
+otherwise newest timestamp — with one literal-reading ambiguity in the
+< 30 s case flagged there), and a crash-safe per-book position file written
+on every pause (batched every 5 s during playback, §4.6). Setup, what syncs
+vs what stays a regenerable local file, and the local-only toggle are in
+[SYNC.md](SYNC.md).
+
 ## License
 
 [MIT](LICENSE) © 2026 Will Craig
