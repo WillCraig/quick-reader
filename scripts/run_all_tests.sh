@@ -16,6 +16,10 @@
 # `xcodegen generate` first), SKIP_APP=1 (packages only, for slow hosts).
 set -uo pipefail
 
+# NOTE: on Will's Mac `grep` on PATH is a ripgrep-flavoured shim (bgrep)
+# that rejects -E; use system grep for POSIX -E semantics when present.
+if [ -x /usr/bin/grep ]; then GREP=/usr/bin/grep; else GREP=grep; fi
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG_DIR="${TEST_LOG_DIR:-$ROOT/.build/acceptance-logs}"
 mkdir -p "$LOG_DIR"
@@ -31,20 +35,30 @@ FAILURES=0
 
 extract_count() {
   local log="$1"
-  local line
+  local xctest_line="" swift_line="" xn=0 sn=0
+
   # XCTest (swift test): last "Executed N tests, with M failures ..." line.
-  line="$(grep -E 'Executed [0-9]+ tests?, with [0-9]+ failures?' "$log" 2>/dev/null | tail -1)"
-  if [ -n "$line" ]; then
-    echo "$line" | sed -E 's/^[[:space:]]*Executed ([0-9]+ tests?, with [0-9]+ failures?).*/\1/'
-    return
-  fi
+  xctest_line="$("$GREP" -E 'Executed [0-9]+ tests?, with [0-9]+ failures?' "$log" 2>/dev/null | tail -1)"
+  [ -n "$xctest_line" ] && xn="$(printf '%s' "$xctest_line" | sed -E 's/.*Executed ([0-9]+).*/\1/')"
+
   # Swift Testing (app tests): "Test run with N tests in M suites passed".
-  line="$(grep -E 'Test run with [0-9]+ tests?' "$log" 2>/dev/null | tail -1)"
-  if [ -n "$line" ]; then
-    echo "$line" | sed -E 's/.*(Test run with [0-9]+ tests?).*/\1/'
-    return
+  # A log can contain BOTH (an empty XCTest run plus Swift Testing), so
+  # report whichever tally is larger rather than the first match.
+  swift_line="$("$GREP" -E 'Test run with [0-9]+ tests?' "$log" 2>/dev/null | tail -1)"
+  [ -n "$swift_line" ] && sn="$(printf '%s' "$swift_line" | sed -E 's/.*Test run with ([0-9]+).*/\1/')"
+
+  case "$xn" in (*[!0-9]*|"") xn=0 ;; esac
+  case "$sn" in (*[!0-9]*|"") sn=0 ;; esac
+
+  if [ "$sn" -gt "$xn" ]; then
+    echo "$sn tests (Swift Testing)"
+  elif [ "$xn" -gt 0 ]; then
+    printf '%s' "$xctest_line" | sed -E 's/^[[:space:]]*Executed ([0-9]+ tests?, with [0-9]+ failures?).*/\1/'
+  elif [ "$sn" -gt 0 ]; then
+    echo "$sn tests (Swift Testing)"
+  else
+    echo "see log"
   fi
-  echo "see log"
 }
 
 run_suite() {
@@ -85,7 +99,7 @@ if [ "${SKIP_APP:-}" = "1" ]; then
 else
   SIM_NAME="${SIM_NAME:-iPhone 17}"
   AVAILABLE="$(xcrun simctl list devices available 2>/dev/null || true)"
-  if ! printf '%s\n' "$AVAILABLE" | grep -Eq "^[[:space:]]*${SIM_NAME}[[:space:]]*\("; then
+  if ! printf '%s\n' "$AVAILABLE" | "$GREP" -Eq "^[[:space:]]*${SIM_NAME}[[:space:]]*\("; then
     FALLBACK="$(printf '%s\n' "$AVAILABLE" \
       | sed -n 's/^[[:space:]]*\(iPhone[^()]*\) ([0-9A-Fa-f-]*) .*/\1/p' \
       | head -1 | sed 's/[[:space:]]*$//')"

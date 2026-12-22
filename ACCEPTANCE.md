@@ -157,8 +157,8 @@ never as the device budget met.
 | §14 budget | Target | Measured here | Caveat / status |
 |---|---|---|---|
 | Cold launch → last word screen, playable | < 300 ms (device) | **170–231 ms** (two debug runs) for cold JSON-decode of a 50,001-token cache (8.8 MB) + cursor positioning to token 50,000 (`PerfHarnessTests`) | Mac proxy, *pessimistic*: full-stream decode vs §14's per-chapter token paging. Device leg still manual (checklist #4). Hard CI guard is 2,000 ms; <300 ms is the recorded target, and both runs happened to land under it on this Mac. |
-| Synthetic-novel import (§7.1, feeds §14/§17.1) | < 3 s (iPad Air 4) | **0.785 s** to parse the generated 52,053-token EPUB (`EpubAcceptanceTests`); Mill's real 30,632-token EPUB benched at **1.758 s** | Debug Mac, parse-only (zip bytes prebuilt). Hard assert 10 s. Real-novel-on-iPad number still manual. |
-| 10k-word pacing loop (engine throughput sanity) | — (no target) | **41–54 ms** for 10,000 `SessionPacer.duration` calls (`PerfHarnessTests`) | Labels the loop cost only; says nothing about frame pacing. |
+| Synthetic-novel import (§7.1, feeds §14/§17.1) | < 3 s (iPad Air 4) | **0.75–0.79 s** to parse the generated 52,053-token EPUB across debug runs (`EpubAcceptanceTests`); Mill's real 30,632-token EPUB benched at **1.758 s** | Debug Mac, parse-only (zip bytes prebuilt). Hard assert 10 s. Real-novel-on-iPad number still manual. |
+| 10k-word pacing loop (engine throughput sanity) | — (no target) | **41–62 ms** for 10,000 `SessionPacer.duration` calls across debug runs (`PerfHarnessTests`) | Labels the loop cost only; says nothing about frame pacing. |
 | RSVP rendering 120 Hz / zero dropped frames, 10 min @ 600 wpm | sustained | not measured | Needs the app renderer on a ProMotion device (manual). |
 | Font/theme re-layout of current chapter | < 100 ms | not measured | Needs Full Page UI (manual/blocked on app reader). |
 | Memory: token strings paged per chapter | 1M-word book OK | not measured | Design property (§9 cache + per-chapter paging); no harness leg yet. |
