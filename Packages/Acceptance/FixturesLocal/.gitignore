@@ -1,0 +1,4 @@
+# Downloaded real books live here locally (see scripts/fetch_gutenberg.sh).
+# NEVER commit them: real epub/txt/pdf bytes stay out of git, forever.
+*
+!.gitignore
