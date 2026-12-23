@@ -406,6 +406,146 @@ final class PdfIngestionTests: XCTestCase {
             scanned.bookSheetDescription)
     }
 
+    // MARK: - Outline → chapters (issue #42, hand-written outline PDF)
+
+    /// Hand-written 4-page PDF carrying a real `/Outlines` tree, so the
+    /// outline→chapters path in `chapterBoundaries` runs end-to-end
+    /// through the public ingest API (CoreGraphics cannot write
+    /// outlines; these bytes are generated in code like
+    /// `makeLockedPDF`, with our own words only — license-clean).
+    ///
+    /// Layout: page 0 is an untitled preface (before the first
+    /// bookmark); "Alpha Opening" (page 1) nests "Alpha Detail"
+    /// (page 2); "Beta Closing" (page 3) is followed by a duplicate
+    /// bookmark to the same page, which the documented
+    /// first-bookmark-wins dedupe must drop.
+    func makeOutlinedPDF() -> Data {
+        func contentStream(lines: [String]) -> String {
+            var out = "BT /F1 12 Tf 72 716 Td"
+            for (index, line) in lines.enumerated() {
+                if index > 0 { out += " 0 -28 Td" }
+                out += " (\(line)) Tj"
+            }
+            return out + " ET"
+        }
+        let pageLines: [[String]] = [
+            [
+                "Preface words before the first bookmark in this book.",
+                "A short preface paragraph introduces the handmade fixture.",
+            ],
+            [
+                "Alpha Opening",
+                "Alpha chapter body sentence one stands here today.",
+                "A second Alpha sentence follows on the same page.",
+            ],
+            [
+                "Alpha Detail",
+                "Detail body words continue the handmade story onward.",
+                "More detail sentences fill this short page fully now.",
+            ],
+            [
+                "Beta Closing",
+                "Beta closing words finish the handmade book here today.",
+                "The final sentence ends this little generated fixture.",
+            ],
+        ]
+        func streamObject(_ content: String) -> String {
+            "<< /Length \(content.utf8.count) >>\nstream\n\(content)\nendstream"
+        }
+        // Object map (fixed numbering, referenced by the xref below):
+        // 1 catalog, 2 pages, 3-6 page bodies, 7-10 content streams,
+        // 11 font, 12 outlines root, 13 Alpha, 14 Alpha Detail,
+        // 15 Beta, 16 Beta duplicate (same destination page as 15).
+        let pageObjects = (0..<4).map { page in
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                + "/Contents \(7 + page) 0 R "
+                + "/Resources << /Font << /F1 11 0 R >> >> >>"
+        }
+        let bodies: [String] = [
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 12 0 R /PageMode /UseOutlines >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>",
+            pageObjects[0], pageObjects[1], pageObjects[2], pageObjects[3],
+            streamObject(contentStream(lines: pageLines[0])),
+            streamObject(contentStream(lines: pageLines[1])),
+            streamObject(contentStream(lines: pageLines[2])),
+            streamObject(contentStream(lines: pageLines[3])),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            "<< /Type /Outlines /First 13 0 R /Last 16 0 R /Count 4 >>",
+            "<< /Title (Alpha Opening) /Parent 12 0 R /Next 15 0 R "
+                + "/First 14 0 R /Last 14 0 R /Count 1 /Dest [4 0 R /XYZ 0 792 null] >>",
+            "<< /Title (Alpha Detail) /Parent 13 0 R /Dest [5 0 R /XYZ 0 792 null] >>",
+            "<< /Title (Beta Closing) /Parent 12 0 R /Prev 13 0 R /Next 16 0 R "
+                + "/Dest [6 0 R /XYZ 0 792 null] >>",
+            "<< /Title (Beta Closing Duplicate) /Parent 12 0 R /Prev 15 0 R "
+                + "/Dest [6 0 R /XYZ 0 792 null] >>",
+        ]
+        var out: [UInt8] = []
+        func append(_ s: String) { out.append(contentsOf: s.utf8) }
+        append("%PDF-1.4\n")
+        var offsets: [Int] = []
+        for (index, body) in bodies.enumerated() {
+            offsets.append(out.count)
+            append("\(index + 1) 0 obj\n\(body)\nendobj\n")
+        }
+        let xref = out.count
+        append("xref\n0 17\n0000000000 65535 f \n")
+        for offset in offsets { append(String(format: "%010d 00000 n \n", offset)) }
+        append("trailer\n<< /Size 17 /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n")
+        return Data(out)
+    }
+
+    func testHandWrittenOutlinePDFReflowsToOutlineChapters() throws {
+        let data = makeOutlinedPDF()
+
+        // Fixture sanity: PDFKit really sees the outline, so the
+        // assertions below exercise outline→chapter slicing, not the
+        // no-outline fallback.
+        let document = try XCTUnwrap(PDFDocument(data: data))
+        XCTAssertNotNil(document.outlineRoot)
+        let boundaries = PdfIngestor.chapterBoundaries(document: document)
+        XCTAssertEqual(boundaries.map(\.startPageIndex), [0, 1, 2, 3])
+        XCTAssertEqual(boundaries.map(\.title),
+                       [nil, "Alpha Opening", "Alpha Detail", "Beta Closing"])
+
+        let ingest = try PdfIngestor.ingest(pdf: data)
+        guard case .reflow(let result) = ingest else {
+            XCTFail("Expected .reflow, got \(ingest.classification.path)")
+            return
+        }
+        XCTAssertEqual(result.classification.pageCount, 4)
+
+        // Chapters: untitled preface + 3 outline chapters; the
+        // same-page duplicate bookmark is dropped (first wins).
+        XCTAssertEqual(result.chapters.map(\.title),
+                       [nil, "Alpha Opening", "Alpha Detail", "Beta Closing"])
+        XCTAssertEqual(result.chapters.map(\.startPageIndex), [0, 1, 2, 3])
+        XCTAssertEqual(result.chapters.map(\.endPageIndex), [0, 1, 2, 3])
+        XCTAssertEqual(result.chapters.map(\.tokenCount), [17, 19, 19, 19])
+        XCTAssertEqual(result.bookSheetDescription, "Reflowed · 4 pages → 4 chapters")
+
+        // No text lost to slicing: chapter counts sum to the stream.
+        XCTAssertEqual(result.wordCount, 74)
+        XCTAssertEqual(result.chapters.reduce(0) { $0 + $1.tokenCount }, result.wordCount)
+        XCTAssertEqual(result.pageList.count, 4)
+
+        // Known sentence lands at an exact (chapter, token) position:
+        // "Alpha chapter body sentence one stands here today." opens
+        // chapter 1's body, right after its 2-token heading line.
+        let alphaTokens = result.tokens(inChapter: 1)
+        XCTAssertEqual(Array(alphaTokens.prefix(2)).map(\.text), ["Alpha", "Opening"])
+        XCTAssertTrue(alphaTokens[0].isHeading)
+        let known = try XCTUnwrap(alphaTokens.first { $0.text == "Alpha" && $0.tokenIndex == 2 })
+        XCTAssertEqual(known.chapterIndex, 1)
+        XCTAssertEqual(Array(alphaTokens[2...9]).map(\.text),
+                       ["Alpha", "chapter", "body", "sentence", "one", "stands", "here", "today."])
+
+        // Per-chapter tokenIndex restarts at 0 and stays sequential.
+        for chapter in result.chapters {
+            let chapterTokens = result.tokens(inChapter: chapter.index)
+            XCTAssertEqual(chapterTokens.map(\.tokenIndex), Array(0..<chapterTokens.count))
+        }
+    }
+
     // MARK: - Errors
 
     func testCorruptDataThrowsPlainLanguageError() {
