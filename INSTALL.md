@@ -49,6 +49,19 @@ evidence section below, which is how the profile was created.
   `CloudKit` service entries remain. If Xcode ever asks about Push, it is
   not needed for this install. (Debug build, not an App Store build.)
 
+## Resume Widget (optional, one GUI toggle)
+
+The Resume Widget target ships in this build but starts in its empty
+state ("Import a book to begin") because the App Group
+`group.com.willcraig.QuickReader` is not entitled yet — CLI signed
+builds cannot register new App Groups ("No Accounts"); that
+registration needs one Xcode GUI session. Optional, after the app
+installs fine: select the **QuickReader** and **QuickReaderWidget**
+targets → Signing & Capabilities → + App Groups →
+`group.com.willcraig.QuickReader` on both, then Run again. The widget
+then shows your last book/word and taps resume it. Until then the app
+is unaffected.
+
 ## Import your first book
 
 1. In the Library, tap **+** (Import, top-right).
