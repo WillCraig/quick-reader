@@ -383,6 +383,8 @@ struct SettingsView: View {
             Button("Delete all data", role: .destructive) {
                 showsDeleteConfirm = true
             }
+            // [stats #32] Reading stats page entry point (SPEC §8).
+            NavigationLink("Reading Stats") { ReadingStatsView() }
             .disabled(books.isEmpty)
         }
         .confirmationDialog(

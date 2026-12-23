@@ -192,23 +192,28 @@ public enum Pacing {
 
     // MARK: - Chunk durations (§4.3 chunk mode)
 
-    /// Chunk multiplier: longest token's length factor × terminating
-    /// (last) token's punctuation factor × longest token's secondary
-    /// factors (number / all-caps / URL) × paragraph-first factor when the
-    /// chunk opens a paragraph. 1.0 when smart pacing is off.
+    /// Effective multiplier for a chunk frame: the **sum** of the per-token
+    /// multipliers (`multiplier(for:)` for each token in the chunk).
+    ///
+    /// Effective-wpm invariant: a frame showing N words must last as long
+    /// as those N words at 1-word pacing, otherwise chunk 3 at a displayed
+    /// 450 wpm delivers ~1350 wpm. Summing per-token multipliers (each
+    /// token keeps its own §4.3 length/punctuation/number/all-caps/URL and
+    /// paragraph-first factors) is what guarantees that. This supersedes
+    /// the earlier "longest word + terminating punctuation, one word's
+    /// worth of time" reading, which broke the invariant. A 1-word chunk's
+    /// multiplier equals its token's multiplier, exactly as before. An
+    /// empty chunk has multiplier 0. When smart pacing is off each token
+    /// contributes 1.0, so the frame multiplier equals the word count.
     public static func chunkMultiplier(for chunk: Chunk, config: PacingConfig = PacingConfig()) -> Double {
-        guard config.smartPacing, !chunk.tokens.isEmpty else { return 1.0 }
-        let longest = chunk.tokens.max { $0.alphanumericLength < $1.alphanumericLength } ?? chunk.tokens[0]
-        var factor = lengthFactor(forAlphanumericLength: longest.alphanumericLength, config: config)
-        factor *= punctuationFactor(for: chunk.tokens[chunk.tokens.count - 1].punctuationClass, config: config)
-        factor *= secondaryFactors(for: longest, config: config)
-        if let first = chunk.tokens.first, first.isParagraphStart {
-            factor *= max(0, config.paragraphFirstMultiplier)
-        }
-        return factor
+        chunk.tokens.reduce(0.0) { $0 + multiplier(for: $1, config: config) }
     }
 
-    /// Chunk word duration excluding the blank beat.
+    /// Chunk word duration excluding blank beats: the sum of the per-token
+    /// word durations, each ramp-scaled at its own successive session
+    /// index (`sessionIndex`, `sessionIndex + 1`, …) so a chunk sequence
+    /// costs exactly what the same words cost one at a time. For a 1-word
+    /// chunk this is identical to `wordDurationMs(for:)`.
     public static func chunkWordDurationMs(
         for chunk: Chunk,
         wpm: Int,
@@ -216,13 +221,21 @@ public enum Pacing {
         sessionIndex: Int = 0,
         rampLength: Int = rampInWordCount
     ) -> Double {
-        baseDurationMs(wpm: wpm)
-            * chunkMultiplier(for: chunk, config: config)
-            * rampDurationMultiplier(sessionIndex: sessionIndex, rampLength: rampLength, enabled: config.rampInEnabled)
+        chunk.tokens.enumerated().reduce(0.0) { sum, pair in
+            sum + wordDurationMs(
+                for: pair.element,
+                wpm: wpm,
+                config: config,
+                sessionIndex: sessionIndex + pair.offset,
+                rampLength: rampLength
+            )
+        }
     }
 
-    /// Full duration for one chunk frame: chunk word duration + blank beat
-    /// when the chunk terminates a paragraph.
+    /// Full duration for one chunk frame: chunk word duration + blank
+    /// beats (one per paragraph-end token in the chunk; normally only the
+    /// terminating token can carry one). For a 1-word chunk this equals
+    /// `durationMs(for:)` exactly.
     public static func chunkDurationMs(
         for chunk: Chunk,
         wpm: Int,
@@ -230,8 +243,8 @@ public enum Pacing {
         sessionIndex: Int = 0,
         rampLength: Int = rampInWordCount
     ) -> Double {
-        let beat = chunk.tokens.last.map { blankBeatMs(for: $0, config: config) } ?? 0
-        return chunkWordDurationMs(for: chunk, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength) + beat
+        let beats = chunk.tokens.reduce(0.0) { $0 + blankBeatMs(for: $1, config: config) }
+        return chunkWordDurationMs(for: chunk, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength) + beats
     }
 }
 

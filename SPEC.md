@@ -130,7 +130,7 @@ Title, author, series + number, cover (pick from book images or a photo) — edi
 ## 9. Data, Sync & Storage
 - **Entities:** Book, Chapter, TokenStream (cached file per book), Position (chapter+token, per book), Highlight, Bookmark, Collection, BookSettings, GlobalSettings, ReadingSession (for stats/time-left learning).
 - **Storage:** Book files + token caches in the app's iCloud Drive container when iCloud is on (default) — books appear on both devices; caches are regenerable and excluded from sync (rebuilt per device). Local-only mode in Settings for any book or globally.
-- **Sync:** SwiftData + CloudKit for library/positions/highlights/settings. **Conflict rule for position: the further position wins only if it's newer *and* from a session that played ≥ 30 s; otherwise newest timestamp wins.** (Prevents an accidental open on the other device from wiping your place.)
+- **Sync:** SwiftData + CloudKit for library/positions/highlights/settings. **Conflict rule for position: the further position wins only if it's newer *and* from a session that played ≥ 30 s; otherwise newest timestamp wins.** Case (c′): a further-but-newer position from a session that played < 30 s does **not** win — the nearer (existing) position is kept, so the ≥ 30 s clause actually changes the outcome. (Prevents an accidental open on the other device from wiping your place.)
 - Position also written to a tiny local file on every pause — even a crash mid-chapter loses at most the words since the last pause.
 - Export: highlights/notes per book as Markdown; whole-library backup as a folder of original files + JSON of positions/highlights.
 

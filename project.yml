@@ -8,7 +8,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    DEVELOPMENT_TEAM: ""
+    DEVELOPMENT_TEAM: R956U7L6NL
+    CODE_SIGN_STYLE: Automatic
     IPHONEOS_DEPLOYMENT_TARGET: "26.0"
     MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1"
@@ -30,6 +31,27 @@ targets:
       - package: RsvpEngine
       - package: EpubKit
       - package: PdfIngestion
+    # SPEC §7.4 import routes: declare EPUB/PDF document types so Quick
+    # Reader appears in "Open in" from Mail/Files/AirDrop (and the Share
+    # Sheet's open-in apps list), and files can be opened in place.
+    # XcodeGen writes QuickReader/Info.plist from these properties and
+    # points INFOPLIST_FILE at it; the INFOPLIST_KEY_* settings below
+    # still merge into the built plist (GENERATE_INFOPLIST_FILE=YES).
+    info:
+      path: QuickReader/Info.plist
+      properties:
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: EPUB Book
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - org.idpf.epub-container
+          - CFBundleTypeName: PDF Document
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - com.adobe.pdf
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.QuickReader

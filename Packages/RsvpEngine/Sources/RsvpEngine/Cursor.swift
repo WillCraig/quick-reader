@@ -122,40 +122,48 @@ public struct RsvpCursor: Equatable, Sendable {
     }
 
     /// Jumps to the first token of `chapterIndex` (skipping forward, then
-    /// backward, past empty chapters). Returns whether the cursor moved
-    /// to a valid token; out-of-range indices leave the cursor unchanged.
+    /// backward, past empty chapters, so an empty requested chapter lands
+    /// on the nearest non-empty chapter instead). Returns **whether the
+    /// position actually changed**: `false` when already at the landing
+    /// position, when the index is out of range, or when no chapter has
+    /// tokens — and in the empty-chapter case the landing chapter may
+    /// differ from `chapterIndex` while still returning `true` (the
+    /// cursor did move). Callers that must confirm the exact chapter
+    /// should compare `position.chapterIndex` after the call.
     @discardableResult
     public mutating func goToChapter(_ chapterIndex: Int) -> Bool {
+        let before = position
         guard chapters.indices.contains(chapterIndex) else { return false }
         if !chapters[chapterIndex].isEmpty {
             position = BookPosition(chapterIndex: chapterIndex, tokenIndex: 0)
-            return true
-        }
-        if let next = nextNonEmptyChapter(after: chapterIndex) {
+        } else if let next = nextNonEmptyChapter(after: chapterIndex) {
             position = BookPosition(chapterIndex: next, tokenIndex: 0)
-            return true
-        }
-        if let previous = previousNonEmptyChapter(before: chapterIndex) {
+        } else if let previous = previousNonEmptyChapter(before: chapterIndex) {
             position = BookPosition(chapterIndex: previous, tokenIndex: 0)
-            return true
         }
-        return false
+        return position != before
     }
 
     /// First token of the next non-empty chapter after the current one.
+    /// Returns whether the position actually changed (always the case when
+    /// a later chapter exists, since the landing chapter differs).
     @discardableResult
     public mutating func goToNextChapter() -> Bool {
+        let before = position
         guard let next = nextNonEmptyChapter(after: position.chapterIndex) else { return false }
         position = BookPosition(chapterIndex: next, tokenIndex: 0)
-        return true
+        return position != before
     }
 
     /// First token of the previous non-empty chapter before the current one.
+    /// Returns whether the position actually changed (always the case when
+    /// an earlier chapter exists, since the landing chapter differs).
     @discardableResult
     public mutating func goToPreviousChapter() -> Bool {
+        let before = position
         guard let previous = previousNonEmptyChapter(before: position.chapterIndex) else { return false }
         position = BookPosition(chapterIndex: previous, tokenIndex: 0)
-        return true
+        return position != before
     }
 
     /// Sets an arbitrary position, clamped/normalized into the stream.

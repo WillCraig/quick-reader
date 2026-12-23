@@ -84,7 +84,15 @@ struct ReaderView: View {
     @State private var firstVisibleToken: Int = 0
     @State private var searchResults: [BookPosition] = []
     @State private var playingSeconds: Double = 0
+    /// §9 crash-safe local position file, batched writes (§4.6). Owned here
+    /// so the pause path flushes it and `advanceFrame` schedules periodic
+    /// writes through the same writer.
+    @State private var positionFileWriter = BatchedPositionWriter(store: PositionFileStore())
+    @State private var playingSecondsAtLastPeriodicSave: Double = 0
     @State private var wordsThisSession = 0
+    // [stats #32] Reading-stats recorder (SPEC §8/§9): turns the two counters
+    // above into ReadingSession records at pause/background/disappear ends.
+    @State private var statsRecorder = StatsRecorder()
     @State private var isMakingReadable = false
     @State private var wasPlayingBeforeResize = false
     @State private var resizeSettleCounter = 0
@@ -250,6 +258,10 @@ struct ReaderView: View {
         }
         .task { await loadBook() }
         .onDisappear {
+            // [stats #32] Flush even mid-play (isPlaying may still be true here).
+            _ = statsRecorder.flush(book: book, context: modelContext,
+                                    currentWords: wordsThisSession, currentSeconds: playingSeconds,
+                                    endPosition: position)
             savePosition()
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -261,7 +273,11 @@ struct ReaderView: View {
         }
         .onChange(of: isPlaying) { _, playing in
             UIApplication.shared.isIdleTimerDisabled = playing && keepScreenAwake
-            if playing { scheduleControlsAutoHide() }
+            if playing {
+                // [stats #32] Open a stats segment at the resume position.
+                statsRecorder.beginSegmentIfNeeded(position: position, at: Date())
+                scheduleControlsAutoHide()
+            }
             else { showsControls = true; savePosition() }
         }
         // §11 live effect: a pacing toggle change re-times the current frame
@@ -509,7 +525,17 @@ struct ReaderView: View {
             return
         }
         // Regenerate from stored source (§9 caches are regenerable).
+        // — delimited #33 edit (steering 2 item 7): a book that just
+        // synced down may have its source present (possibly an iCloud
+        // placeholder) while its cache never synced — rebuild and proceed
+        // below. If the source itself isn't on this device yet, say so
+        // plainly instead of the bare "no token stream".
         if let source = book.sourceFileName {
+            guard TokenCacheStore.existingSourceURL(for: book) != nil else {
+                loadError = "This book's file isn't on this device yet — it may still be syncing from iCloud."
+                loaded = true
+                return
+            }
             do {
                 let prepared = try await BookImporter().rebuild(sourceFileName: source)
                 apply(cache: prepared.tokenCache())
@@ -537,6 +563,30 @@ struct ReaderView: View {
         chapterTitles = cache.chapterTitles
         footnotes = cache.footnotes
         tableRefs = cache.tableRefs
+        // §9 restore (book-open / launch path): when both the crash-safe
+        // local file and the SwiftData store-of-record position exist,
+        // resolve them through PositionConflictResolver via the pure
+        // PositionRestorePolicy seam (candidates are validated/clamped
+        // before the resolver sees them). SwiftData remains the store of
+        // record; the file is the crash-safe mirror + conflict input. The
+        // resolved position is not written back here — the next
+        // savePosition() persists it to both stores, and re-resolving on a
+        // later open is stable.
+        let storedSnapshot = book.position.map {
+            PositionSnapshot(
+                position: $0.bookPosition,
+                updatedAt: $0.updatedAt,
+                lastSessionSeconds: $0.lastSessionSeconds
+            )
+        }
+        let filePosition = positionFileWriter.store.load(bookID: book.id)
+        if let restored = PositionRestorePolicy.resolvedPosition(
+            stored: storedSnapshot,
+            file: filePosition,
+            chapterTokenCounts: cache.chapters.map(\.count)
+        ) {
+            position = restored
+        }
         let normalized = cursorAt(position).position
         position = normalized
         firstVisibleToken = normalized.tokenIndex
@@ -633,14 +683,26 @@ struct ReaderView: View {
         let usedDuration = frameDuration
         var cursor = cursorAt(position)
         let oldChapter = position.chapterIndex
-        guard cursor.advanceByChunk() != 0 else {
+        let advanced = cursor.advanceByChunk()
+        guard advanced != 0 else {
             isPlaying = false
             finishBook()
             return
         }
-        wordsThisSession += chunkSize
+        // Actual tokens advanced (a partial chunk at chapter/book end moves
+        // fewer than `chunkSize`); never credit words never shown.
+        wordsThisSession += advanced
         playingSeconds += usedDuration
         setPosition(cursor.position)
+        // §4.6/§9 periodic save: schedule a batched crash-safe file write
+        // every ~5 s of playback so a crash mid-playback loses at most the
+        // current batch window, not the whole session.
+        if PositionRestorePolicy.shouldSavePeriodic(
+            elapsedSinceLastSave: playingSeconds - playingSecondsAtLastPeriodicSave
+        ) {
+            playingSecondsAtLastPeriodicSave = playingSeconds
+            persistPositionToFile(flush: false)
+        }
         if cursor.position.chapterIndex != oldChapter, pauseAtChapterEnd {
             isPlaying = false
         }
@@ -770,10 +832,36 @@ struct ReaderView: View {
             book.shelf = (finishedThreshold > 0 && book.progressFraction >= finishedThreshold)
                 ? .finished : .currentlyReading
         }
+        // [stats #32] Record a ReadingSession at real session ends. The 5 s
+        // batched save above only runs while playing, so the !isPlaying
+        // guard keeps this to pause/background/finish boundaries; repeat
+        // calls are no-ops (recorder baselines already advanced).
+        if !isPlaying {
+            _ = statsRecorder.flush(book: book, context: modelContext,
+                                    currentWords: wordsThisSession, currentSeconds: playingSeconds,
+                                    endPosition: position)
+        }
         try? modelContext.save()
+        // §9/§4.6: every save (pause, disappear, background, finish —
+        // plus the periodic task above) also writes the crash-safe local
+        // position file, flushed immediately so no batch window loses it.
+        persistPositionToFile(flush: true)
         lastBookID = book.id.uuidString
         lastReaderMode = mode.rawValue
         returnedToLibrary = false
+    }
+
+    /// Write the current position through the batched crash-safe file
+    /// writer. `flush: true` on the pause/background path (SPEC §9 "on
+    /// every pause"); `flush: false` for the periodic mid-playback path,
+    /// where the writer's batch window coalesces the write.
+    private func persistPositionToFile(flush: Bool) {
+        positionFileWriter.schedule(
+            bookID: book.id,
+            position: position,
+            sessionSeconds: playingSeconds
+        )
+        if flush { positionFileWriter.flush() }
     }
 
     // MARK: - Keyboard (§4.4)

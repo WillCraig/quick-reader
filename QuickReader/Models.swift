@@ -285,9 +285,29 @@ public final class ReadingSession {
     public var wordsRead: Int = 0
     public var activeSeconds: Double = 0
     public var averageWPM: Double = 0
+    // [stats #32] Segment positions (SPEC §4.6 session recap / §8 stats):
+    // where playback started and ended during this recorded burst.
+    public var startChapterIndex: Int = 0
+    public var startTokenIndex: Int = 0
+    public var endChapterIndex: Int = 0
+    public var endTokenIndex: Int = 0
 
     public init(startedAt: Date = Date()) {
         self.startedAt = startedAt
+    }
+
+    public init(startedAt: Date, endedAt: Date?, wordsRead: Int, activeSeconds: Double,
+                averageWPM: Double, startChapterIndex: Int = 0, startTokenIndex: Int = 0,
+                endChapterIndex: Int = 0, endTokenIndex: Int = 0) {
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.wordsRead = wordsRead
+        self.activeSeconds = activeSeconds
+        self.averageWPM = averageWPM
+        self.startChapterIndex = startChapterIndex
+        self.startTokenIndex = startTokenIndex
+        self.endChapterIndex = endChapterIndex
+        self.endTokenIndex = endTokenIndex
     }
 }
 
