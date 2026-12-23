@@ -1,7 +1,7 @@
 # Install Quick Reader on Will's iPad — tomorrow morning (issue #47)
 
 Verified the night before (Dec 22): a signed device build succeeds and its
-`.app` carries the CloudKit container + push entitlements (evidence at the
+`.app` carries the CloudKit container entitlement (evidence at the
 bottom). No Apple Developer portal click should remain. Follow this literally:
 
 ## The install (about 5 minutes)
@@ -42,8 +42,12 @@ evidence section below, which is how the profile was created.
   unavailable (SPEC §9, `SYNC.md`), so the app launches correctly either way.
   Turning sync on and deploying the CloudKit schema are later steps — not
   tomorrow's gate.
-- `aps-environment` is `development` (Debug build) — correct for this install
-  path; it is not an App Store build.
+- **No Push entitlement, by design.** Nothing in the app uses Push
+  Notifications, so `aps-environment` was dropped from
+  `QuickReader.entitlements` (#47 steering) rather than letting automatic
+  signing fight over the Push capability. The CloudKit container +
+  `CloudKit` service entries remain. If Xcode ever asks about Push, it is
+  not needed for this install. (Debug build, not an App Store build.)
 
 ## Import your first book
 
@@ -85,12 +89,12 @@ Signing identity used: `Apple Development: wdcraig99@gmail.com (NFQW5JB4QB)`.
 
 ```xml
 application-identifier                  R956U7L6NL.com.willcraig.QuickReader
-aps-environment                         development
 com.apple.developer.icloud-container-identifiers  [ iCloud.com.willcraig.QuickReader ]
 com.apple.developer.icloud-services     [ CloudKit ]
 com.apple.developer.team-identifier     R956U7L6NL
 ```
+(no `aps-environment` — dropped per above; nothing in the app uses Push)
 
 The embedded provisioning profile likewise lists
 `com.apple.developer.icloud-container-identifiers =
-[iCloud.com.willcraig.QuickReader]` and `aps-environment = development`.
+[iCloud.com.willcraig.QuickReader]`.
