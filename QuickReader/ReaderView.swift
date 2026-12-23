@@ -284,6 +284,9 @@ struct ReaderView: View {
         // render its toolbar in on every presentation path.
         let isStripShape = resizeProxy.size.height < 260
         let chromeVisible = !isStripShape && (mode == .fullPage || showsControls || !isPlaying)
+        let chromeTextColor: Color = mode == .fullPage
+            ? Color(uiColor: uiColor(hex: ThemePalette.palette(for: effectivePageTheme).textHex, fallback: .label))
+            : Color(uiColor: uiColor(hex: ThemePalette.palette(for: effectiveStripTheme).textHex, fallback: .white))
         ZStack(alignment: .top) {
         NavigationStack {
         VStack(spacing: 0) {
@@ -328,25 +331,29 @@ struct ReaderView: View {
             if chromeVisible {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        returnedToLibrary = true; savePosition(); dismiss()
+                        savePosition(); returnedToLibrary = true; dismiss()
                     } label: {
                         Label("Library", systemImage: "chevron.left")
+                            .foregroundStyle(chromeTextColor)
                     }
                     .accessibilityHint("Back to your books") // [a11y #36]
                 }
                 ToolbarItem(placement: .principal) {
                     Text(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "Chapter \(position.chapterIndex + 1)")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(chromeTextColor)
                         .lineLimit(1)
                 }
                 if mode != .fullPage {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         Button { showsContents = true } label: {
                             Label("Contents", systemImage: "list.bullet")
+                                .foregroundStyle(chromeTextColor)
                         }
                         .accessibilityHint("Open the chapter list")
                         Button { showsSearchInBook = true } label: {
                             Label("Search", systemImage: "magnifyingglass")
+                                .foregroundStyle(chromeTextColor)
                         }
                         .accessibilityHint("Search this book's text")
                     }
@@ -354,6 +361,8 @@ struct ReaderView: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+        .toolbarBackgroundVisibility(chromeVisible ? .visible : .hidden, for: .navigationBar)
         // §2/§4.6: resize pauses playback; resume once the size settles.
         .onChange(of: resizeProxy.size) { old, new in
             guard old != .zero, old != new else { return }
@@ -647,7 +656,9 @@ struct ReaderView: View {
 
     private var transportRow: some View {
         HStack(spacing: 26) {
-            Button { move(byWords: -10) } label: { Image(systemName: "gobackward.10") }
+            Button { move(byWords: -10) } label: {
+                Image(systemName: "gobackward.10").font(.system(size: 20, weight: .semibold))
+            }
                 .accessibilityLabel("Back 10 words")
                 .accessibilityHint("Move back 10 words") // [a11y #36]
             Button { togglePlay() } label: {
@@ -655,7 +666,9 @@ struct ReaderView: View {
             }
             .accessibilityLabel(isPlaying ? "Pause" : "Play")
             .accessibilityHint(isPlaying ? "Pause RSVP playback" : "Play RSVP at \(pacer.wpm) words per minute") // [a11y #36]
-            Button { move(byWords: 10) } label: { Image(systemName: "goforward.10") }
+            Button { move(byWords: 10) } label: {
+                Image(systemName: "goforward.10").font(.system(size: 20, weight: .semibold))
+            }
                 .accessibilityLabel("Forward 10 words")
                 .accessibilityHint("Move forward 10 words") // [a11y #36]
             chapterJumpButtons
@@ -664,17 +677,21 @@ struct ReaderView: View {
 
     private var chapterJumpButtons: some View {
         Group {
-            Button { jumpChapter(by: -1) } label: { Image(systemName: "backward.end.fill") }
+            Button { jumpChapter(by: -1) } label: {
+                Image(systemName: "backward.end.fill").font(.system(size: 18, weight: .semibold))
+            }
                 .accessibilityLabel("Previous chapter")
                 .accessibilityHint("Go to the start of the previous chapter") // [a11y #36]
-            Button { jumpChapter(by: 1) } label: { Image(systemName: "forward.end.fill") }
+            Button { jumpChapter(by: 1) } label: {
+                Image(systemName: "forward.end.fill").font(.system(size: 18, weight: .semibold))
+            }
                 .accessibilityLabel("Next chapter")
                 .accessibilityHint("Go to the start of the next chapter") // [a11y #36]
         }
     }
 
     private var actionsRow: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button {
                 if reduceMotion {
                     showsSpeedSlider.toggle()
@@ -727,11 +744,16 @@ struct ReaderView: View {
     }
 
     private func pillLabel(_ title: String, systemImage: String) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.subheadline.weight(.semibold))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color.secondary.opacity(0.15), in: Capsule())
+        HStack(spacing: 5) {
+            Image(systemName: systemImage)
+            Text(title)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .font(.footnote.weight(.semibold))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.15), in: Capsule())
     }
 
     private var speedSliderRow: some View {
@@ -792,6 +814,10 @@ struct ReaderView: View {
     private func loadBook() async {
         refreshPacingConfig()
         if loaded { return }
+        // Opening a book is a reading session (§3 resume rule): until
+        // the user explicitly goes back to Library, relaunch resumes
+        // here. savePosition() must not touch this (see there).
+        returnedToLibrary = false
         pacer = SessionPacer(wpm: effectiveInitialWPM, config: pacingConfig)
         if book.isPdfPageMode {
             loaded = true
@@ -1203,7 +1229,11 @@ struct ReaderView: View {
         persistPositionToFile(flush: true)
         lastBookID = book.id.uuidString
         lastReaderMode = mode.rawValue
-        returnedToLibrary = false
+        // NOTE: returnedToLibrary is deliberately NOT reset here.
+        // savePosition() also runs from onDisappear — resetting the
+        // flag here meant "Library" (set true, then disappear saves)
+        // flipped straight back to the reader: you could never leave.
+        // The flag is cleared when a session opens (loadBook).
         // --- Resume Widget delimited block (#17, SPEC §4.6): publish the
         // small last-book snapshot to the App Group store the widget
         // reads. Best-effort (SwiftData + position file above remain

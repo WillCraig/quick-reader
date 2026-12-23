@@ -135,6 +135,12 @@ public enum RsvpTableCardPolicy {
 /// the playback tick (§14).
 struct ShapedWord {
     var attributed: NSAttributedString
+    /// Glyphs rasterized once at shaping time. The strip displays this
+    /// bitmap (layer.contents) instead of a CATextLayer string: mutating
+    /// a live CATextLayer's string+bounds per word composites stale
+    /// rasters against new frames (visible ghost/torn words during
+    /// playback), while swapping an immutable bitmap is atomic.
+    var image: CGImage
     var preWidth: CGFloat
     var orpWidth: CGFloat
     var totalWidth: CGFloat
@@ -142,7 +148,7 @@ struct ShapedWord {
 }
 
 enum WordShaper {
-    static func shape(text: String, font: UIFont, orpCharIndex: Int, orpColor: UIColor, textColor: UIColor, orpBold: Bool, orpUnderline: Bool) -> ShapedWord {
+    static func shape(text: String, font: UIFont, orpCharIndex: Int, orpColor: UIColor, textColor: UIColor, orpBold: Bool, orpUnderline: Bool, contentsScale: CGFloat = 1) -> ShapedWord {
         let attributed = NSMutableAttributedString(string: text)
         let full = NSRange(location: 0, length: (text as NSString).length)
         attributed.addAttribute(.font, value: font, range: full)
@@ -179,8 +185,41 @@ enum WordShaper {
         }
         var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
         let width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
-        return ShapedWord(attributed: attributed, preWidth: pre, orpWidth: orpW,
-                          totalWidth: CGFloat(width), height: ascent + descent + leading)
+        let height = ascent + descent + leading
+        return ShapedWord(
+            attributed: attributed,
+            image: Self.render(line: line, width: CGFloat(width), height: height,
+                               descent: descent, leading: leading, contentsScale: contentsScale),
+            preWidth: pre, orpWidth: orpW,
+            totalWidth: CGFloat(width), height: height)
+    }
+
+    /// Rasterizes one shaped line into a bitmap at the display scale
+    /// (top-left origin, baseline inset by descent+leading so the
+    /// bitmap matches the metrics layout positions by).
+    static func render(line: CTLine, width: CGFloat, height: CGFloat, descent: CGFloat, leading: CGFloat, contentsScale: CGFloat) -> CGImage {
+        let scale = max(contentsScale, 1)
+        let pixelWidth = max(1, Int((width * scale).rounded(.up)))
+        let pixelHeight = max(1, Int((height * scale).rounded(.up)))
+        guard let context = CGContext(
+            data: nil, width: pixelWidth, height: pixelHeight,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else {
+            // Unreachable in practice; a transparent 1x1 keeps layout sane.
+            let tiny = CGContext(
+                data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            return tiny.makeImage()!
+        }
+        context.scaleBy(x: scale, y: scale)
+        // Default y-up context: baseline sits descent+leading above
+        // the bottom edge, ascent rises toward the top (leading last).
+        context.translateBy(x: 0, y: descent + leading)
+        CTLineDraw(line, context)
+        return context.makeImage()!
     }
 }
 
@@ -229,9 +268,9 @@ final class RsvpStripUIView: UIView {
     // forced re-rasterization in the playback path.
     private let wordLayer = CALayer()
     private let titleLayer = CATextLayer()
-    private var currentWordLayer: CATextLayer?
-    private var nextTrailLayers: [CATextLayer] = []
-    private var prevTrailLayers: [CATextLayer] = []
+    private var currentWordLayer: CALayer?
+    private var nextTrailLayers: [CALayer] = []
+    private var prevTrailLayers: [CALayer] = []
     private let tickTop = CAShapeLayer()
     private let tickBottom = CAShapeLayer()
 
@@ -253,7 +292,7 @@ final class RsvpStripUIView: UIView {
     // === END table-card (#20 remainder) ===
 
     private struct CacheKey: Hashable {
-        var text: String; var size: CGFloat; var fontName: String; var hex: String; var bold: Bool; var underline: Bool; var isORP: Bool
+        var text: String; var size: CGFloat; var fontName: String; var hex: String; var bold: Bool; var underline: Bool; var isORP: Bool; var contentsScale: CGFloat
     }
     private var cache: [CacheKey: ShapedWord] = [:]
     private var lastCacheSignature = ""
@@ -468,7 +507,8 @@ final class RsvpStripUIView: UIView {
         // one cache entry per exact fit factor.
         let requestedSize = font(scale: scale).pointSize
         let size = (requestedSize * 2).rounded() / 2
-        let key = CacheKey(text: text, size: size, fontName: style.fontName, hex: style.orpColorHex, bold: style.orpBold, underline: style.orpUnderline, isORP: isORP)
+        let contentsScale = window?.screen.scale ?? UIScreen.main.scale
+        let key = CacheKey(text: text, size: size, fontName: style.fontName, hex: style.orpColorHex, bold: style.orpBold, underline: style.orpUnderline, isORP: isORP, contentsScale: contentsScale)
         if let cached = cache[key] { return cached }
         let orpColor = style.orpColorHex.isEmpty ? uiColor(hex: style.textColorHex, fallback: .white) : uiColor(hex: style.orpColorHex, fallback: .systemRed)
         let word = WordShaper.shape(
@@ -476,35 +516,33 @@ final class RsvpStripUIView: UIView {
             orpCharIndex: isORP ? (currentORPIndex >= 0 ? currentORPIndex : ORP.orpIndex(for: text)) : -1,
             orpColor: orpColor,
             textColor: uiColor(hex: style.textColorHex, fallback: .white),
-            orpBold: style.orpBold, orpUnderline: style.orpUnderline
+            orpBold: style.orpBold, orpUnderline: style.orpUnderline, contentsScale: contentsScale
         )
         cache[key] = word
         return word
     }
 
-    private func pooledLayer(_ pool: inout [CATextLayer], index: Int) -> CATextLayer {
+    private func pooledLayer(_ pool: inout [CALayer], index: Int) -> CALayer {
         while pool.count <= index {
-            let layer = CATextLayer()
-            layer.alignmentMode = .left
-            layer.truncationMode = .none
+            let layer = CALayer()
             wordLayer.addSublayer(layer)
             pool.append(layer)
         }
         return pool[index]
     }
 
-    private func pooledCurrent() -> CATextLayer {
+    private func pooledCurrent() -> CALayer {
         if let currentWordLayer { return currentWordLayer }
-        let layer = CATextLayer()
-        layer.alignmentMode = .left
-        layer.truncationMode = .none
+        let layer = CALayer()
         wordLayer.addSublayer(layer)
         currentWordLayer = layer
         return layer
     }
 
-    private func configure(_ layer: CATextLayer, with word: ShapedWord, screenScale: CGFloat) {
-        layer.string = word.attributed
+    private func configure(_ layer: CALayer, with word: ShapedWord, screenScale: CGFloat) {
+        // Immutable pre-rendered bitmap: swapping contents is atomic,
+        // unlike CATextLayer string mutation (stale-raster tearing).
+        layer.contents = word.image
         layer.contentsScale = screenScale
         layer.bounds = CGRect(x: 0, y: 0, width: word.totalWidth, height: word.height)
         layer.opacity = 1
@@ -512,6 +550,15 @@ final class RsvpStripUIView: UIView {
     }
 
     private func layoutLayers() {
+        // Pooled layers mutate position/bounds/contents every word.
+        // Without this, Core Animation implicitly ANIMATES those
+        // changes (~0.25s crossfade/slide), so at playback speed the
+        // previous word is always still ghosting under the new one.
+        // Word swaps must be atomic: disable implicit actions here.
+        // (The tick-fade in tick() uses its own explicit transaction.)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         let width = bounds.width, height = bounds.height
         guard width > 0, height > 0 else { return }
         wordLayer.frame = CGRect(origin: .zero, size: bounds.size)

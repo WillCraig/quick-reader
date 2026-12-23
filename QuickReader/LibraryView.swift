@@ -556,7 +556,7 @@ struct LibraryView: View {
                     Text(heroSubtitle(book))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                     ProgressView(value: book.progressFraction)
                         .tint(.accentColor)
                         .padding(.top, 2)
@@ -613,6 +613,7 @@ struct LibraryView: View {
                     }
                 }
 
+                if !libraryBooks.isEmpty {
                 Section {
                     if showsGrid {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 16)], spacing: 20) {
@@ -640,6 +641,7 @@ struct LibraryView: View {
                     Text("All Books")
                         .font(.title3.weight(.semibold))
                         .accessibilityAddTraits(.isHeader) // [a11y #36]
+                }
                 }
             }
             .padding()
