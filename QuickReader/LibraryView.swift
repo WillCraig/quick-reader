@@ -31,6 +31,15 @@ struct LibraryView: View {
     @State private var pendingPrompt: PendingImportPrompt?
     @State private var promptBox = PromptContinuationBox()
     @State private var isDropTargeted = false
+    /// Book whose sheet is showing (cell taps + context-menu Details).
+    @State private var detailBook: Book?
+    /// Book opened straight into the reader (hero tap, Resume menu).
+    @State private var resumeBook: Book?
+    /// Book awaiting Remove confirmation (context menu).
+    @State private var bookToRemove: Book?
+    /// File currently importing, for the progress banner.
+    @State private var importingFileName: String?
+    @AppStorage("defaultWPM") private var defaultWPM = 450
     /// Books known to the running batch (§7.4): seeded from the live
     /// `@Query` list at batch start and updated on every insert, so
     /// per-file duplicate checks always run against the current
@@ -114,6 +123,28 @@ struct LibraryView: View {
         }
         .navigationTitle("Library")
         .searchable(text: $searchText, prompt: "Search title or author")
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if isImporting { importBanner }
+        }
+        .navigationDestination(item: $detailBook) { book in
+            BookSheetView(book: book)
+        }
+        .fullScreenCover(item: $resumeBook) { book in
+            ReaderView(book: book)
+        }
+        .confirmationDialog(
+            "Remove this book?",
+            isPresented: Binding(
+                get: { bookToRemove != nil },
+                set: { if !$0 { bookToRemove = nil } }
+            ),
+            presenting: bookToRemove
+        ) { book in
+            Button("Remove", role: .destructive) { removeBook(book) }
+            Button("Cancel", role: .cancel) {}
+        } message: { book in
+            Text("\u{201C}\(book.title)\u{201D} will disappear from your library (on every device via iCloud). Its files on this device are cleaned up.")
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -214,6 +245,59 @@ struct LibraryView: View {
         }
     }
 
+    private var importBanner: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+            Text(importingFileName.map { "Importing \($0)…" } ?? "Importing…")
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(importingFileName.map { "Importing \($0)" } ?? "Importing")
+    }
+
+    /// "Chapter 12 · 64% · ≈ 8 min left in chapter" for the hero card.
+    private func heroSubtitle(_ book: Book) -> String {
+        let position = book.bookPosition
+        let chapters = (book.chapters ?? []).sorted { $0.chapterIndex < $1.chapterIndex }
+        let chapterTitle = chapters.first { $0.chapterIndex == position.chapterIndex }?.title
+            ?? "Chapter \(position.chapterIndex + 1)"
+        var parts = [chapterTitle, "\(book.progressPercent)%"]
+        if let record = chapters.first(where: { $0.chapterIndex == position.chapterIndex }) {
+            let remaining = max(0, record.tokenCount - position.tokenIndex)
+            parts.append("≈ \(ReadingTimeFormat.text(minutes: Double(remaining) / Double(max(1, defaultWPM)))) left in chapter")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Reader-oriented book actions (long-press / right-click): resume
+    /// first, details second, remove last.
+    @ViewBuilder
+    private func bookActions(_ book: Book) -> some View {
+        Button { resumeBook = book } label: {
+            Label(book.progressFraction > 0 ? "Resume" : "Start Reading", systemImage: "play.fill")
+        }
+        Button { detailBook = book } label: {
+            Label("Book Details", systemImage: "info.circle")
+        }
+        Divider()
+        Button(role: .destructive) { bookToRemove = book } label: {
+            Label("Remove from Library", systemImage: "trash")
+        }
+    }
+
+    @MainActor
+    private func removeBook(_ book: Book) {
+        modelContext.delete(book)
+        try? modelContext.save()
+        bookToRemove = nil
+        purgeOrphanedBookFiles()
+    }
+
     private var promptAlertTitle: String {
         switch pendingPrompt?.kind {
         case .partial: "Part of this book could be read"
@@ -269,6 +353,7 @@ struct LibraryView: View {
         var rtlImported = false // [a11y #36] §12 RTL notice, set at each insert
         while !importQueue.isEmpty {
             let url = importQueue.removeFirst()
+            importingFileName = url.lastPathComponent
             let prepared: PreparedBook
             do {
                 prepared = try await BookImporter().prepare(url: url)
@@ -337,6 +422,7 @@ struct LibraryView: View {
             }
         }
         isImporting = false
+        importingFileName = nil
         if rtlImported {
             // [a11y #36] RTL notice wins the single post-batch alert slot;
             // any per-file errors ride along in the same message.
@@ -432,18 +518,91 @@ struct LibraryView: View {
         _ = BookImporter.purgeOrphanedFiles(referencedFileNames: referenced)
     }
 
+    /// The one-tap resume target: most-recently-read book (the @Query
+    /// sort puts it first), shown only outside search.
+    private var heroBook: Book? {
+        searchText.isEmpty ? currentlyReading.first : nil
+    }
+
+    private var currentlyReadingShelf: [Book] {
+        heroBook == nil ? currentlyReading : Array(currentlyReading.dropFirst())
+    }
+
+    /// Grid/list contents: the hero book is excluded (it already leads
+    /// the screen) unless a search is running.
+    private var libraryBooks: [Book] {
+        guard let heroBook, searchText.isEmpty else { return filteredBooks }
+        return filteredBooks.filter { $0.id != heroBook.id }
+    }
+
+    /// Continue-reading card: cover, where you are, one tap back into
+    /// the exact word (ReaderView restores the saved position).
+    @ViewBuilder
+    private func heroCard(_ book: Book) -> some View {
+        Button {
+            resumeBook = book
+        } label: {
+            HStack(spacing: 14) {
+                BookCoverThumbnail(book: book, width: 72)
+                    .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(book.title)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text(book.author)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text(heroSubtitle(book))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    ProgressView(value: book.progressFraction)
+                        .tint(.accentColor)
+                        .padding(.top, 2)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "play.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(12)
+                    .background(Color.accentColor, in: Circle())
+                    .accessibilityHidden(true)
+            }
+            .padding(14)
+            .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
+            .contentShape(RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+        .contextMenu { bookActions(book) }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(book.title), \(book.author), \(heroSubtitle(book))")
+        .accessibilityHint("Resume reading at your saved place. Long-press for more actions")
+    }
+
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                if !currentlyReading.isEmpty {
+                if let heroBook {
+                    Section {
+                        heroCard(heroBook)
+                    } header: {
+                        Text("Continue Reading")
+                            .font(.title3.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader) // [a11y #36]
+                    }
+                }
+
+                if !currentlyReadingShelf.isEmpty {
                     Section {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(alignment: .top, spacing: 16) {
-                                ForEach(currentlyReading) { book in
-                                    NavigationLink(value: book) {
+                                ForEach(currentlyReadingShelf) { book in
+                                    Button { detailBook = book } label: {
                                         BookCoverCell(book: book, width: 130)
                                     }
                                     .buttonStyle(.plain)
+                                    .contextMenu { bookActions(book) }
                                 }
                             }
                         }
@@ -457,21 +616,23 @@ struct LibraryView: View {
                 Section {
                     if showsGrid {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 16)], spacing: 20) {
-                            ForEach(filteredBooks) { book in
-                                NavigationLink(value: book) {
+                            ForEach(libraryBooks) { book in
+                                Button { detailBook = book } label: {
                                     BookCoverCell(book: book)
                                 }
                                 .buttonStyle(.plain)
+                                .contextMenu { bookActions(book) }
                             }
                         }
                     } else {
                         VStack(spacing: 0) {
-                            ForEach(Array(filteredBooks.enumerated()), id: \.element.id) { index, book in
+                            ForEach(Array(libraryBooks.enumerated()), id: \.element.id) { index, book in
                                 if index > 0 { Divider() }
-                                NavigationLink(value: book) {
+                                Button { detailBook = book } label: {
                                     BookListRow(book: book)
                                 }
                                 .buttonStyle(.plain)
+                                .contextMenu { bookActions(book) }
                             }
                         }
                     }
@@ -482,9 +643,6 @@ struct LibraryView: View {
                 }
             }
             .padding()
-        }
-        .navigationDestination(for: Book.self) { book in
-            BookSheetView(book: book)
         }
     }
 
@@ -501,7 +659,56 @@ struct LibraryView: View {
     }
 }
 
-// MARK: - Cells
+/// Real cover art when the book has any, else a generated title/author
+/// placeholder (SPEC §7.1 step 5). Shared by the hero card, grid cells,
+/// list rows and the Book Sheet header.
+struct BookCoverThumbnail: View {
+    let book: Book
+    var width: CGFloat
+    var cornerRadius: CGFloat = 8
+
+    var body: some View {
+        Group {
+            if let coverData = book.coverData, let uiImage = UIImage(data: coverData) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    LinearGradient(
+                        colors: [
+                            Color(hue: hue, saturation: 0.55, brightness: 0.45),
+                            Color(hue: hue, saturation: 0.65, brightness: 0.28),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing)
+                    VStack(spacing: 4) {
+                        Image(systemName: "book.closed.fill")
+                            .font(.title2)
+                        Text(book.title)
+                            .font(.caption.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3)
+                        Text(book.author)
+                            .font(.caption2)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(6)
+                }
+            }
+        }
+        .frame(width: width, height: width * 1.4)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+
+    private var hue: Double {
+        let hues: [Double] = [0.58, 0.08, 0.38, 0.85, 0.45, 0.02]
+        var seed = 0
+        for scalar in book.title.unicodeScalars { seed += Int(scalar.value) }
+        return hues[abs(seed) % hues.count]
+    }
+}
 
 struct BookCoverCell: View {
     let book: Book
@@ -509,35 +716,16 @@ struct BookCoverCell: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .bottomLeading) {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(coverGradient)
-                    .frame(width: width, height: width * 1.4)
-                    .overlay {
-                        VStack(spacing: 4) {
-                            Image(systemName: "book.closed.fill")
-                                .font(.title2)
-                            Text(book.title)
-                                .font(.caption.weight(.semibold))
-                                .multilineTextAlignment(.center)
-                                .lineLimit(3)
-                                .padding(.horizontal, 6)
-                            Text(book.author)
-                                .font(.caption2)
-                                .lineLimit(1)
-                                .padding(.horizontal, 6)
-                        }
-                        .foregroundStyle(.white.opacity(0.92))
-                    }
-
-                Text(book.format.badgeText + (book.isOCR ? " · OCR" : ""))
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(6)
-            }
-            .frame(width: width)
+            BookCoverThumbnail(book: book, width: width)
+                .overlay(alignment: .bottomLeading) {
+                    Text(book.format.badgeText + (book.isOCR ? " · OCR" : ""))
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(6)
+                }
+                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
 
             ProgressView(value: book.progressFraction)
                 .tint(.accentColor)
@@ -550,22 +738,7 @@ struct BookCoverCell: View {
         // label now carries format/OCR too, hint names the destination.
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(book.title), \(book.author), \(book.format.badgeText)\(book.isOCR ? ", OCR" : ""), \(book.progressPercent) percent read")
-        .accessibilityHint("Opens book details")
-    }
-
-    private var coverGradient: LinearGradient {
-        let hues: [Double] = [0.58, 0.08, 0.38, 0.85, 0.45, 0.02]
-        var seed = 0
-        for scalar in book.title.unicodeScalars { seed += Int(scalar.value) }
-        let hue = hues[abs(seed) % hues.count]
-        return LinearGradient(
-            colors: [
-                Color(hue: hue, saturation: 0.55, brightness: 0.45),
-                Color(hue: hue, saturation: 0.65, brightness: 0.28),
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+        .accessibilityHint("Opens book details. Long-press for Resume and more actions")
     }
 }
 
@@ -574,10 +747,7 @@ struct BookListRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(.secondary.opacity(0.15))
-                .frame(width: 36, height: 50)
-                .overlay { Image(systemName: "book.closed") }
+            BookCoverThumbnail(book: book, width: 36, cornerRadius: 4)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(book.title).font(.body.weight(.medium)).lineLimit(1)
@@ -598,10 +768,11 @@ struct BookListRow: View {
         // mirroring BookCoverCell's label.
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(book.title), \(book.author), \(book.format.badgeText)\(book.isOCR ? ", OCR" : ""), \(book.progressPercent) percent read")
-        .accessibilityHint("Opens book details")
+        .accessibilityHint("Opens book details. Long-press for Resume and more actions")
     }
 }
 
+// MARK: - Cells
 #if DEBUG
 @MainActor
 private func previewContainer() -> ModelContainer {

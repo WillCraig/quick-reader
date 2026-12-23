@@ -34,6 +34,7 @@
 		87715ED6AF251359EA2AF522 /* TeleprompterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28941506842BB31556CF6960 /* TeleprompterView.swift */; };
 		89C9AE406166F8769A911CBD /* QuickReaderWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F4B083AED477A5173C320E86 /* QuickReaderWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		8DD223C42A4AD169383D2CEE /* RsvpEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 79E265E1BD4E027E096676B3 /* RsvpEngine */; };
+		8E679BE7B4E0FD06743CD19E /* ReaderContentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA16ACD578AC08329FC5F944 /* ReaderContentsView.swift */; };
 		95476F51D2250754A80B899D /* TeleprompterSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34F32DB6459212A923B6D3F0 /* TeleprompterSyncTests.swift */; };
 		9554EA448780C8E342F304EB /* StatsRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55E269EDB42C01F64C4AAFCC /* StatsRecorder.swift */; };
 		96DE739899737E8C01A5209B /* SentencePeekView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8241DCB5FE8424DB29E918CC /* SentencePeekView.swift */; };
@@ -137,6 +138,7 @@
 		F508A648EE0BBB38156BC003 /* PositionConflict.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PositionConflict.swift; sourceTree = "<group>"; };
 		F703E712BC7AACAA352190C7 /* ReadingStatsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingStatsView.swift; sourceTree = "<group>"; };
 		F996BCB61FC7BA782FC77E20 /* ReaderPlaceholderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPlaceholderView.swift; sourceTree = "<group>"; };
+		FA16ACD578AC08329FC5F944 /* ReaderContentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderContentsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -217,6 +219,7 @@
 				C06CDCA02D6899B684F21097 /* PerBookSettingsView.swift */,
 				3FE3D9D58A7150DF5C89C759 /* QuickReader.entitlements */,
 				0F401D797632CADB8E51365B /* QuickReaderApp.swift */,
+				FA16ACD578AC08329FC5F944 /* ReaderContentsView.swift */,
 				59BCC346B4A6C41C48FAB463 /* ReaderHelpers.swift */,
 				F996BCB61FC7BA782FC77E20 /* ReaderPlaceholderView.swift */,
 				6CF3DC8372D9737C4AE10E00 /* ReaderView.swift */,
@@ -410,6 +413,7 @@
 				652ED26769F3B665314D2D24 /* PositionConflict.swift in Sources */,
 				BF79FDC3C885323ABEDB2086 /* PositionFileStore.swift in Sources */,
 				4341B7235F964365D4DFE60F /* QuickReaderApp.swift in Sources */,
+				8E679BE7B4E0FD06743CD19E /* ReaderContentsView.swift in Sources */,
 				2B7EEE166E2D151CE63763A6 /* ReaderHelpers.swift in Sources */,
 				F30221B3E2CA749015A20936 /* ReaderPlaceholderView.swift in Sources */,
 				A6E31E83FEB2BD0EBA035D65 /* ReaderView.swift in Sources */,

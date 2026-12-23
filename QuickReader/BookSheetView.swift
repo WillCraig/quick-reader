@@ -75,21 +75,9 @@ struct BookSheetView: View {
             }
             Section {
                 HStack(alignment: .top, spacing: 16) {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(.secondary.opacity(0.15))
-                        .frame(width: 96, height: 134)
-                        .overlay {
-                            VStack(spacing: 6) {
-                                Image(systemName: "book.closed.fill")
-                                    .font(.title2)
-                                Text(book.title)
-                                    .font(.caption.weight(.semibold))
-                                    .multilineTextAlignment(.center)
-                                    .lineLimit(3)
-                                    .padding(.horizontal, 6)
-                            }
-                            .foregroundStyle(.secondary)
-                        }
+                    if book.coverData == nil {
+                        BookCoverThumbnail(book: book, width: 64)
+                    }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text(book.title).font(.title3.weight(.semibold))
@@ -124,6 +112,19 @@ struct BookSheetView: View {
                 .listRowSeparator(.hidden)
             }
 
+            Section {
+                Button {
+                    showsReader = true
+                } label: {
+                    Label(book.progressFraction > 0 ? "Resume" : "Start Reading", systemImage: "play.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityHint(book.progressFraction > 0 ? "Opens the reader at your saved place" : "Opens the reader at the beginning") // [a11y #36]
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            }
+
             Section("Progress") {
                 VStack(alignment: .leading, spacing: 6) {
                     ProgressView(value: book.progressFraction)
@@ -137,19 +138,6 @@ struct BookSheetView: View {
                 // [a11y #36] Progress bar + two stat lines as one element.
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("\(book.progressPercent) percent read, \(book.chapterCount) chapters, \(book.wordCount.formatted()) words. Chapter \(book.bookPosition.chapterIndex + 1), word \(book.bookPosition.tokenIndex + 1)")
-            }
-
-            Section {
-                Button {
-                    showsReader = true
-                } label: {
-                    Label(book.progressFraction > 0 ? "Resume" : "Start Reading", systemImage: "play.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .accessibilityHint(book.progressFraction > 0 ? "Opens the reader at your saved place" : "Opens the reader at the beginning") // [a11y #36]
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
             }
 
             // Per-book settings (§3/§10–§11, #29): additive hook; the

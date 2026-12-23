@@ -94,6 +94,13 @@ struct ReaderView: View {
     @State private var searchResults: [BookPosition] = []
     // #24: search-in-book sheet + lazily loaded persisted index (nil until first search).
     @State private var showsSearchInBook = false
+    @State private var showsContents = false
+    @State private var showsSpeedSlider = false
+    @State private var showsBookSettings = false
+    /// Prefix word offsets per chapter (progress line + time-left math
+    /// without re-summing the chapter list on every frame).
+    @State private var chapterStartOffsets: [Int] = []
+    @State private var totalWordCount = 0
     @State private var searchIndex: FullTextIndex?
     // Session counters live in a reference box, NOT @State: mutating
     // them on every word advance used to invalidate the entire
@@ -237,6 +244,13 @@ struct ReaderView: View {
         )
     }
 
+    /// Whole-book progress for the top progress line (§8-style stats
+    /// without a library round-trip).
+    private var bookProgress: Double {
+        guard totalWordCount > 0, chapterStartOffsets.indices.contains(position.chapterIndex) else { return 0 }
+        return Double(chapterStartOffsets[position.chapterIndex] + position.tokenIndex) / Double(totalWordCount)
+    }
+
     private func cursorAt(_ pos: BookPosition) -> RsvpCursor {
         RsvpCursor(chapters: chapters, position: pos, chunkSize: chunkSize)
     }
@@ -260,8 +274,19 @@ struct ReaderView: View {
 
     var body: some View {
         GeometryReader { resizeProxy in
+        // Strip shape (§2): a ~90-260pt tall window gets NO nav bar and
+        // a transport-only capsule — the word is the whole interface.
+        // Everywhere else the system nav bar (Library / chapter /
+        // Contents / Search) and Full Page's own bottom toolbar appear
+        // only when chrome is showing; during playback both collapse
+        // away entirely (conditional toolbar = no bar, no reserved
+        // height), which also gives Full Page a NavigationStack to
+        // render its toolbar in on every presentation path.
+        let isStripShape = resizeProxy.size.height < 260
+        let chromeVisible = !isStripShape && (mode == .fullPage || showsControls || !isPlaying)
+        ZStack(alignment: .top) {
+        NavigationStack {
         VStack(spacing: 0) {
-            topBar
             if let loadError, chapters.isEmpty, !book.isPdfPageMode {
                 ContentUnavailableView {
                     Label("Couldn't open this book", systemImage: "book.closed")
@@ -282,7 +307,9 @@ struct ReaderView: View {
                 modePane
                     .frame(maxHeight: .infinity)
                     .overlay(alignment: .bottom) {
-                        if showsControls || !isPlaying { controlsBar }
+                        if mode != .fullPage, showsControls || !isPlaying {
+                            readerChrome(isStripShape: isStripShape)
+                        }
                     }
                     .overlay(alignment: .top) {
                         if let speedFlash {
@@ -297,6 +324,36 @@ struct ReaderView: View {
             }
         }
         .background(Color(uiColor: .systemBackground))
+        .toolbar {
+            if chromeVisible {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        returnedToLibrary = true; savePosition(); dismiss()
+                    } label: {
+                        Label("Library", systemImage: "chevron.left")
+                    }
+                    .accessibilityHint("Back to your books") // [a11y #36]
+                }
+                ToolbarItem(placement: .principal) {
+                    Text(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "Chapter \(position.chapterIndex + 1)")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                if mode != .fullPage {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button { showsContents = true } label: {
+                            Label("Contents", systemImage: "list.bullet")
+                        }
+                        .accessibilityHint("Open the chapter list")
+                        Button { showsSearchInBook = true } label: {
+                            Label("Search", systemImage: "magnifyingglass")
+                        }
+                        .accessibilityHint("Search this book's text")
+                    }
+                }
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
         // §2/§4.6: resize pauses playback; resume once the size settles.
         .onChange(of: resizeProxy.size) { old, new in
             guard old != .zero, old != new else { return }
@@ -411,6 +468,30 @@ struct ReaderView: View {
                 highlightToken = pos.tokenIndex
             }
         }
+        .sheet(isPresented: $showsContents) {
+            ReaderContentsView(
+                chapterTitles: chapterTitles.isEmpty ? chapters.indices.map { "Chapter \($0 + 1)" } : chapterTitles,
+                chapterWordCounts: chapters.map(\.count),
+                currentChapter: position.chapterIndex,
+                currentToken: position.tokenIndex,
+                wpm: pacer.wpm,
+                onSelectChapter: { index in
+                    showsContents = false
+                    setPosition(BookPosition(chapterIndex: index, tokenIndex: 0))
+                },
+                onShowBookSettings: {
+                    showsContents = false
+                    showsBookSettings = true
+                })
+        }
+        .sheet(isPresented: $showsBookSettings) {
+            NavigationStack {
+                PerBookSettingsView(book: book)
+            }
+        }
+        } // NavigationStack
+        readingProgressBar
+        } // ZStack
         }
     }
 
@@ -419,39 +500,6 @@ struct ReaderView: View {
             get: { showsPeek && horizontalSizeClass != .regular },
             set: { if horizontalSizeClass != .regular { showsPeek = $0 } }
         )
-    }
-
-    private var topBar: some View {
-        HStack(spacing: 10) {
-            Button { returnedToLibrary = true; savePosition(); dismiss() } label: {
-                Label("Library", systemImage: "chevron.left")
-            }
-            .accessibilityHint("Back to your books") // [a11y #36]
-            Picker("Mode", selection: $mode) {
-                ForEach(ReaderMode.allCases) { m in Text(m.label).tag(m) }
-            }
-            .pickerStyle(.segmented)
-            .accessibilityHint("Switch between RSVP, Full Page and Teleprompter") // [a11y #36]
-            .frame(maxWidth: 340)
-            Spacer()
-            Text("\(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "")")
-                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            Button { showsControls.toggle() } label: {
-                Image(systemName: showsControls ? "eye.slash" : "eye")
-            }
-            .accessibilityLabel("Toggle controls")
-            .accessibilityHint(showsControls ? "Hides the playback controls" : "Shows the playback controls") // [a11y #36]
-            .accessibilityValue(showsControls ? "Controls shown" : "Controls hidden") // [a11y #36]
-            // #24 hook: present search-in-book (see SearchInBookView.swift).
-            Button { showsSearchInBook = true } label: {
-                Image(systemName: "magnifyingglass")
-            }
-            .accessibilityLabel("Search in Book")
-            .accessibilityHint("Search this book's text") // [a11y #36]
-        }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
-        .background(Color(uiColor: .secondarySystemBackground))
     }
 
     @ViewBuilder
@@ -572,61 +620,157 @@ struct ReaderView: View {
         .background(Color.black)
     }
 
-    private var controlsBar: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 18) {
-                Button { move(byWords: -10) } label: { Image(systemName: "gobackward.10") }
-                    .accessibilityLabel("Back 10 words")
-                    .accessibilityHint("Move back 10 words") // [a11y #36]
-                Button { togglePlay() } label: {
-                    Image(systemName: isPlaying ? "pause.fill" : "play.fill").font(.title3)
-                }
-                .accessibilityLabel(isPlaying ? "Pause" : "Play")
-                .accessibilityHint(isPlaying ? "Pause RSVP playback" : "Play RSVP at \(pacer.wpm) words per minute") // [a11y #36]
-                Button { move(byWords: 10) } label: { Image(systemName: "goforward.10") }
-                    .accessibilityLabel("Forward 10 words")
-                    .accessibilityHint("Move forward 10 words") // [a11y #36]
-                Button { jumpChapter(by: -1) } label: { Image(systemName: "backward.end.fill") }
-                    .accessibilityLabel("Previous chapter")
-                    .accessibilityHint("Go to the start of the previous chapter") // [a11y #36]
-                Button { peekButtonTapped() } label: { Label("Peek", systemImage: "text.magnifyingglass") }
-                    .accessibilityLabel("Peek sentence") // [a11y #36]
-                    .accessibilityHint("Show the current sentence; tap a word to move there") // [a11y #36]
-                Button { jumpChapter(by: 1) } label: { Image(systemName: "forward.end.fill") }
-                    .accessibilityLabel("Next chapter")
-                    .accessibilityHint("Go to the start of the next chapter") // [a11y #36]
+    /// Bottom reader chrome (RSVP + Teleprompter): transport row on
+    /// top, labeled reader actions below — the speed pill expands its
+    /// slider inline instead of demanding a trip to Settings. Floating
+    /// capsule, shown when paused (or briefly after a tap while
+    /// playing); the strip window shape keeps transport only.
+    /// Teleprompter owns its own play/pause (tap the text), so its row
+    /// is chapter jumps + actions, no transport.
+    private func readerChrome(isStripShape: Bool) -> some View {
+        VStack(spacing: 10) {
+            if showsSpeedSlider { speedSliderRow }
+            if mode == .rsvp {
+                transportRow
+            } else if mode == .teleprompter {
+                HStack(spacing: 26) { chapterJumpButtons }
             }
-            HStack(spacing: 10) {
-                Image(systemName: "tortoise")
-                    .accessibilityHidden(true) // [a11y #36] decorative; the slider names the value
-                Slider(value: Binding(
-                    get: { Double(pacer.wpm) },
-                    set: { setWpm(Int($0), flash: false) }
-                ), in: 100...1000, step: 10)
-                .accessibilityLabel("Speed") // [a11y #36]
-                .accessibilityValue("\(pacer.wpm) words per minute")
-                .accessibilityHint("Reading speed in words per minute") // [a11y #36]
-                Image(systemName: "hare")
-                    .accessibilityHidden(true) // [a11y #36]
-                Text("\(pacer.wpm) wpm").font(.caption.weight(.semibold)).monospacedDigit()
-                    .frame(width: 72, alignment: .leading)
-                    .accessibilityHidden(true) // [a11y #36] slider value announces it
-                // [a11y #36] Touch-only duplicate of the slider above;
-                // hidden from VoiceOver so speed is one adjustable element.
-                Stepper("", value: Binding(get: { pacer.wpm }, set: { setWpm($0) }),
-                        in: 100...1000, step: 10)
+            if !isStripShape { actionsRow }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+        .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+    }
+
+    private var transportRow: some View {
+        HStack(spacing: 26) {
+            Button { move(byWords: -10) } label: { Image(systemName: "gobackward.10") }
+                .accessibilityLabel("Back 10 words")
+                .accessibilityHint("Move back 10 words") // [a11y #36]
+            Button { togglePlay() } label: {
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill").font(.title2)
+            }
+            .accessibilityLabel(isPlaying ? "Pause" : "Play")
+            .accessibilityHint(isPlaying ? "Pause RSVP playback" : "Play RSVP at \(pacer.wpm) words per minute") // [a11y #36]
+            Button { move(byWords: 10) } label: { Image(systemName: "goforward.10") }
+                .accessibilityLabel("Forward 10 words")
+                .accessibilityHint("Move forward 10 words") // [a11y #36]
+            chapterJumpButtons
+        }
+    }
+
+    private var chapterJumpButtons: some View {
+        Group {
+            Button { jumpChapter(by: -1) } label: { Image(systemName: "backward.end.fill") }
+                .accessibilityLabel("Previous chapter")
+                .accessibilityHint("Go to the start of the previous chapter") // [a11y #36]
+            Button { jumpChapter(by: 1) } label: { Image(systemName: "forward.end.fill") }
+                .accessibilityLabel("Next chapter")
+                .accessibilityHint("Go to the start of the next chapter") // [a11y #36]
+        }
+    }
+
+    private var actionsRow: some View {
+        HStack(spacing: 8) {
+            Button {
+                if reduceMotion {
+                    showsSpeedSlider.toggle()
+                } else {
+                    withAnimation(.easeInOut(duration: 0.2)) { showsSpeedSlider.toggle() }
+                }
+            } label: {
+                pillLabel("\(pacer.wpm) wpm", systemImage: showsSpeedSlider ? "chevron.down" : "chevron.up")
+            }
+            .accessibilityLabel("Reading speed")
+            .accessibilityValue("\(pacer.wpm) words per minute")
+            .accessibilityHint("Show or hide the speed slider") // [a11y #36]
+
+            if mode == .rsvp {
+                Button { peekButtonTapped() } label: {
+                    pillLabel("Sentence", systemImage: "text.magnifyingglass")
+                }
+                .accessibilityLabel("Peek sentence")
+                .accessibilityHint("Show the current sentence; tap a word to move there") // [a11y #36]
+            }
+
+            if mode == .rsvp {
+                Button { highlightToken = position.tokenIndex; mode = .fullPage } label: {
+                    pillLabel("Page", systemImage: "doc.text")
+                }
+                .accessibilityLabel("Open Full Page at this word")
+            } else if mode == .teleprompter {
+                Button { mode = .rsvp } label: {
+                    pillLabel("RSVP", systemImage: "play.rectangle")
+                }
+                .accessibilityLabel("Switch to RSVP")
+            }
+
+            Menu {
+                Button { mode = .rsvp } label: {
+                    Label("RSVP Strip", systemImage: mode == .rsvp ? "checkmark" : "play.rectangle")
+                }
+                Button { highlightToken = position.tokenIndex; mode = .fullPage } label: {
+                    Label("Full Page", systemImage: mode == .fullPage ? "checkmark" : "doc.text")
+                }
+                Button { mode = .teleprompter } label: {
+                    Label("Teleprompter", systemImage: mode == .teleprompter ? "checkmark" : "text.alignleft")
+                }
+            } label: {
+                pillLabel("View", systemImage: "eye")
+            }
+            .accessibilityLabel("View mode")
+            .accessibilityValue(mode.label)
+        }
+    }
+
+    private func pillLabel(_ title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.secondary.opacity(0.15), in: Capsule())
+    }
+
+    private var speedSliderRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "tortoise")
+                .accessibilityHidden(true) // [a11y #36] decorative; the slider names the value
+            Slider(value: Binding(
+                get: { Double(pacer.wpm) },
+                set: { setWpm(Int($0), flash: false) }
+            ), in: 100...1000, step: 10)
+            .accessibilityLabel("Speed") // [a11y #36]
+            .accessibilityValue("\(pacer.wpm) words per minute")
+            .accessibilityHint("Reading speed in words per minute") // [a11y #36]
+            Image(systemName: "hare")
+                .accessibilityHidden(true) // [a11y #36]
+            Text("\(pacer.wpm) wpm").font(.caption.weight(.semibold)).monospacedDigit()
+                .frame(width: 72, alignment: .leading)
+                .accessibilityHidden(true) // [a11y #36] slider value announces it
+            // [a11y #36] Touch-only duplicate of the slider above;
+            // hidden from VoiceOver so speed is one adjustable element.
+            Stepper("", value: Binding(get: { pacer.wpm }, set: { setWpm($0) }),
+                    in: 100...1000, step: 10)
                 .labelsHidden()
                 .accessibilityHidden(true)
-            }
-            .padding(.horizontal)
-            Text(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "")
-                .font(.caption2).foregroundStyle(.secondary)
         }
-        .padding(.vertical, 10)
-        .padding(.horizontal, 8)
-        .background(.ultraThinMaterial)
-        // [a11y #36] §12: no slide under Reduce Motion, opacity only.
-        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+    }
+
+    /// Thin always-visible book-progress line at the very top edge.
+    private var readingProgressBar: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Rectangle().fill(Color.primary.opacity(0.08))
+                Rectangle().fill(Color.accentColor)
+                    .frame(width: proxy.size.width * bookProgress)
+            }
+        }
+        .frame(height: 3)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     // MARK: - Indexed search (#24 hook, SPEC §5/§7.1 step 6)
@@ -705,6 +849,14 @@ struct ReaderView: View {
         searchIndex = nil // chapters changed: reload/rebuild lazily on next search (#24)
         chapters = cache.chapters
         chapterTitles = cache.chapterTitles
+        var offsets: [Int] = []
+        var runningTotal = 0
+        for chapter in cache.chapters {
+            offsets.append(runningTotal)
+            runningTotal += chapter.count
+        }
+        chapterStartOffsets = offsets
+        totalWordCount = runningTotal
         footnotes = cache.footnotes
         tableRefs = cache.tableRefs
         imagePlacements = cache.imagePlacements
