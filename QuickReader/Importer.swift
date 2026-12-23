@@ -453,7 +453,7 @@ public actor BookImporter {
             tokenCacheFileName: prepared.tokenCacheFileName,
             directory: directory
         )
-<        try? FileManager.default.removeItem(
+        try? FileManager.default.removeItem(
             at: directory.appendingPathComponent(prepared.searchIndexFileName)
         )
     }
@@ -476,7 +476,7 @@ public actor BookImporter {
         var removed: [String] = []
         for name in entries where !referencedFileNames.contains(name) {
             let lower = name.lowercased()
-<            guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf")
+            guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf")
                 || lower.hasSuffix(".txt") || lower.hasSuffix(".md")
                 || lower.hasSuffix(".markdown") || lower.hasSuffix(".html")
                 || lower.hasSuffix(".htm") || lower.hasSuffix(".tokens.json")

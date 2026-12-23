@@ -379,7 +379,7 @@ struct ImporterRebuildTests {
         #expect(rebuilt.fileHash == prepared.fileHash)
         #expect(rebuilt.wordCount == prepared.wordCount)
         #expect(TokenCacheStore.load(fileName: rebuilt.tokenCacheFileName, directory: dir) != nil)
-<        // No duplicate source copy was written by the rebuild. (The
+        // No duplicate source copy was written by the rebuild. (The
         // #24 search-index files beside each cache are intentional and
         // regenerable, §9 — excluded from the source/cache count, but
         // there is exactly one per prepare/rebuild.)
