@@ -4,6 +4,7 @@ import RsvpEngine
 import SwiftData
 import SwiftUI
 import UIKit
+import WidgetKit // --- Resume Widget (#17) delimited import ---
 
 // Reader (SPEC §3 segmented RSVP ⇄ Full Page ⇄ Teleprompter, one shared
 // (chapter, token) position §4.2; §4.4 controls; §4.5 Peek; §4.6 session
@@ -82,6 +83,8 @@ struct ReaderView: View {
     @State private var pacer = SessionPacer(wpm: 450)
     @State private var frameDuration: Double = 60.0 / 450
     @State private var showsTitleCard = false
+    // #20 remainder (§5): chapter-end table card awaiting its dwell+advance.
+    @State private var pendingEndTableCard: TokenCacheFile.TableMarker?
     @State private var showsPeek = false
     @State private var showsControls = true
     @State private var speedFlash: String?
@@ -97,6 +100,10 @@ struct ReaderView: View {
     /// so the pause path flushes it and `advanceFrame` schedules periodic
     /// writes through the same writer.
     @State private var positionFileWriter = BatchedPositionWriter(store: PositionFileStore())
+    // --- Resume Widget (#17) delimited: one-shot exact position from a
+    // widget tap, consumed by the first apply(cache:) below. ---
+    @State private var resumePositionOverride: BookPosition?
+    // --- End Resume Widget (#17) delimited block ---
     @State private var playingSecondsAtLastPeriodicSave: Double = 0
     @State private var wordsThisSession = 0
     // [stats #32] Reading-stats recorder (SPEC §8/§9): turns the two counters
@@ -109,19 +116,26 @@ struct ReaderView: View {
     @State private var isFinished = false
     @State private var showsRecap = false
 
-    init(book: Book) {
+    // --- Resume Widget (#17) delimited init parameters: a widget tap
+    // (quickreader://resume) passes the exact linked position/mode;
+    // every existing caller keeps the book-position/last-mode default. ---
+    init(book: Book, resumePosition: BookPosition? = nil, resumeModeRaw: String? = nil) {
         self.book = book
-        _position = State(initialValue: book.bookPosition)
+        _resumePositionOverride = State(initialValue: resumePosition)
+        // --- End Resume Widget (#17) delimited block ---
+        _position = State(initialValue: resumePosition ?? book.bookPosition)
         // §11 default mode applies until a "last mode" exists; after any
         // session the §3 resume rule (last mode) takes precedence — once.
         let storedMode = UserDefaults.standard.string(forKey: "lastReaderMode")
             ?? UserDefaults.standard.string(forKey: "defaultReadingMode")
             ?? "rsvp"
         // [a11y #36] §12: RTL books open in Full Page (RSVP RTL is v2);
-        // the Book Sheet + import notice say so in plain language.
+        // --- Resume Widget (#17): linked mode beats stored (non-RTL). ---
+        let linkedMode = resumeModeRaw.map { ReaderMode(storageValue: $0) }
         let initialMode = BookLanguagePolicy.isRTLLanguage(book.language)
-            ? ReaderMode.fullPage : ReaderMode(storageValue: storedMode)
+            ? ReaderMode.fullPage : (linkedMode ?? ReaderMode(storageValue: storedMode))
         _mode = State(initialValue: initialMode)
+        // --- End Resume Widget (#17) delimited block ---
     }
 
     // MARK: Derived
@@ -192,6 +206,11 @@ struct ReaderView: View {
     }
     private var peekModel: SentencePeekModel? {
         SentencePeekModel.peek(in: currentChapterTokens, around: position.tokenIndex)
+    }
+    // #20 remainder (§5): table insertion at the current token, else the
+    // chapter-end table whose dwell is pending (see `advanceFrame`).
+    private var currentTableMarker: TokenCacheFile.TableMarker? {
+        pendingEndTableCard ?? RsvpTableCardPolicy.marker(at: position, in: tableRefs)
     }
     private var stripStyle: RsvpStripStyle {
         let palette = ThemePalette.palette(for: effectiveStripTheme)
@@ -501,6 +520,11 @@ struct ReaderView: View {
             titleCardDurationSeconds: titleCardDuration,
             reduceMotionEnabled: reduceMotion, // [a11y #36] §12
             showsTitleCard: showsTitleCard,
+            // #20 remainder (§5): strip shows the tappable table card while
+            // playback is at an insertion point; tap switches like double-tap.
+            tableCardCaption: currentTableMarker.map { $0.caption ?? "" },
+            tableCardID: currentTableMarker.map(RsvpTableCardPolicy.cardID(for:)) ?? "",
+            onTableCardTap: { openTableCard() },
             onAdvance: { advanceFrame() },
             onTapPlayPause: { togglePlay() },
             onDoubleTap: {
@@ -684,6 +708,15 @@ struct ReaderView: View {
         ) {
             position = restored
         }
+        // --- Resume Widget (#17) delimited block: a widget tap's exact
+        // position wins over the §9-resolved position, exactly once.
+        // Consuming it here means a later apply() (OCR rebuild) cannot
+        // resurrect it; normalization below still clamps it in-book. ---
+        if let resumePositionOverride {
+            position = resumePositionOverride
+            self.resumePositionOverride = nil
+        }
+        // --- End Resume Widget (#17) delimited block ---
         let normalized = cursorAt(position).position
         position = normalized
         firstVisibleToken = normalized.tokenIndex
@@ -765,6 +798,9 @@ struct ReaderView: View {
 
     private func setPosition(_ newPosition: BookPosition) {
         guard !chapters.isEmpty else { position = newPosition; return }
+        // #20 remainder: any explicit move cancels a pending chapter-end
+        // table dwell (`advanceFrame` clears it itself before setPosition).
+        pendingEndTableCard = nil
         let normalized = cursorAt(newPosition).position
         let old = position
         position = normalized
@@ -778,6 +814,12 @@ struct ReaderView: View {
 
     private func advanceFrame() {
         let usedDuration = frameDuration
+        // #20 remainder (§5): a pending chapter-end table card has dwelled
+        // (the strip gates onAdvance until its hold expires); consume it
+        // and fall through to exactly one normal advance — the card never
+        // moves position itself, so no word is double-skipped.
+        let consumedEndTableCard = pendingEndTableCard != nil
+        pendingEndTableCard = nil
         // §5/#21 line-step: inside a verse/code block with the per-book
         // "line" choice, one frame moves to the next line start (and
         // past the last line exits the block) instead of one word.
@@ -795,6 +837,14 @@ struct ReaderView: View {
                 setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: last.end))
                 return
             }
+        }
+        // #20 remainder (§5): last token of a chapter with a table inserted
+        // at its end — dwell the card here instead of advancing; the next
+        // advanceFrame (after the strip's hold) clears it above and moves on.
+        if !consumedEndTableCard,
+           let endMarker = RsvpTableCardPolicy.endOfChapterMarker(at: position, chapterTokenCount: currentChapterTokens.count, in: tableRefs) {
+            pendingEndTableCard = endMarker
+            return
         }
         var cursor = cursorAt(position)
         let oldChapter = position.chapterIndex
@@ -850,6 +900,18 @@ struct ReaderView: View {
         var cursor = cursorAt(position)
         let moved = delta > 0 ? cursor.goToNextChapter() : cursor.goToPreviousChapter()
         if moved { setPosition(cursor.position) }
+    }
+
+    /// #20 remainder (§5): the strip's table card opens Full Page at the
+    /// table via the same mode switch as double-tap (highlight + mode).
+    /// Chapter-end markers highlight the chapter's last token (positions
+    /// clamp there; the table block follows it in Full Page).
+    private func openTableCard() {
+        guard let marker = currentTableMarker else { return }
+        pendingEndTableCard = nil
+        let lastToken = max(0, currentChapterTokens.count - 1)
+        highlightToken = min(max(marker.tokenIndex, 0), lastToken)
+        mode = .fullPage
     }
 
     private func togglePlay() {
@@ -964,6 +1026,29 @@ struct ReaderView: View {
         lastBookID = book.id.uuidString
         lastReaderMode = mode.rawValue
         returnedToLibrary = false
+        // --- Resume Widget delimited block (#17, SPEC §4.6): publish the
+        // small last-book snapshot to the App Group store the widget
+        // reads. Best-effort (SwiftData + position file above remain
+        // the truth); timeline reload only at pause/background ends —
+        // periodic mid-playback saves update the snapshot silently. ---
+        let widgetChapterTitle = chapterTitles.indices.contains(position.chapterIndex)
+            ? chapterTitles[position.chapterIndex] : nil
+        let widgetCurrentWord = chapters.indices.contains(position.chapterIndex)
+            && chapters[position.chapterIndex].indices.contains(position.tokenIndex)
+            ? chapters[position.chapterIndex][position.tokenIndex].text : nil
+        _ = ResumeSnapshotStore.save(ResumeSnapshot(
+            bookID: book.id,
+            bookTitle: book.title,
+            author: book.author,
+            chapterIndex: position.chapterIndex,
+            chapterTitle: widgetChapterTitle,
+            tokenIndex: position.tokenIndex,
+            currentWord: widgetCurrentWord,
+            progressFraction: book.progressFraction,
+            modeRaw: mode.rawValue
+        ), to: ResumeSnapshotStore.sharedDefaults())
+        if !isPlaying { WidgetCenter.shared.reloadAllTimelines() }
+        // --- End Resume Widget delimited block (#17) ---
     }
 
     /// Write the current position through the batched crash-safe file
