@@ -52,13 +52,17 @@ Paragraph breaks: vertical gap >1.6× median line height, a short
 
 ## Known limitations
 
-- **No outline in test fixtures.** CoreGraphics exposes no practical API
-  to *write* PDF outline items, so generated fixtures cannot carry an
-  outline. The outline path is implemented (flatten → boundaries → chapter
-  token streams, heading flag on lines matching the chapter title) but the
-  fixture suite asserts the **fallback**: 1 chapter + `pageList`. Real
-  outlined PDFs (SPEC §13 fixtures 2 and 4 style) exercise the other path;
-  coordinator should add a real-file check when those fixtures land.
+- **Outline fixtures are hand-written, not drawn.** CoreGraphics exposes
+  no practical API to *write* PDF outline items, so outline coverage comes
+  from hand-written PDF bytes generated in code (the
+  `testHandWrittenOutlinePDFReflowsToOutlineChapters` fixture: nested
+  outline, untitled preface chapter, same-page duplicate dropped
+  first-wins) plus the env-guarded `LOCAL_TURING_PDF` real-file check
+  (issue #42; skips without a local copy, never committed). Real hosted
+  copies measured 2026-12-22: no freely hosted Turing/Chalmers copy
+  combines a text layer with a semantic section outline — the JSTOR
+  Turing mirror's outline is per-page over scanned images (Path B),
+  while born-digital copies have no outline (1 fallback chapter).
 - Emphasis (bold/italic) is best-effort from PDFKit selection font names;
   the majority font per line decides. OCR lines are never bold/italic.
 - Footnotes are not separated from the stream (`footnotes` stays empty):
@@ -76,7 +80,8 @@ Paragraph breaks: vertical gap >1.6× median line height, a short
 
 ## Tests
 
-`swift test` — 14 tests, all generate their PDFs/images at test time
+`swift test` — 18 tests (one env-guarded skip without `LOCAL_TURING_PDF`),
+all generate their PDFs/images at test time
 (no real or copyrighted PDFs in the repo):
 
 - Born-digital 3-page fixture (SPEC §13 fixture 2/4 shape): classification,
@@ -95,6 +100,11 @@ Paragraph breaks: vertical gap >1.6× median line height, a short
   throws the dedicated `passwordProtected` error from
   classify/ingest/reflow. PDF results carry no footnotes and no Book
   Sheet string mentions them.
+- Hand-written outline PDF (issue #42): real `/Outlines` tree in generated
+  bytes; untitled preface + nested + closing chapters with exact token
+  counts, same-page duplicate bookmark dropped, known-sentence position.
+  Env-guarded real-Turing check (`TuringLocalFixtureTests`): skips in CI;
+  with `LOCAL_TURING_PDF` set asserts honest ingest on a local copy.
 - Vision OCR on a rendered text image asserts a known word (skips with an
   explanation if Vision is unavailable in the host); `makeReadable` on a
   blank scanned PDF asserts the OCR-badged empty result. Note: the first

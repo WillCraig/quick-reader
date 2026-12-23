@@ -104,6 +104,35 @@ final class ManifestTests: XCTestCase {
         XCTAssertEqual(millKnown.tokenIndex, 1)
         XCTAssertTrue(millKnown.text.hasPrefix("The author of this essay"))
 
+        // Measured 2026-12-22 with PdfIngestion on locally supplied
+        // copies (issue #42, debug Mac; counts only, files never
+        // committed — see manifest notes for the exact copies):
+        // Turing (UMBC born-digital, 22pp): reflow, 11,768 tokens,
+        // 0.40 s, opening sentence at chapter 0 token 23.
+        let turing = try XCTUnwrap(manifest.fixture(id: "turing-computing-machinery"))
+        let turingRange = try XCTUnwrap(turing.expectedWordCountRange)
+        XCTAssertTrue(
+            turingRange[0] <= 11_768 && 11_768 <= turingRange[1],
+            "Turing range \(turingRange) must contain measured 11768 (±1%)"
+        )
+        let turingKnown = try XCTUnwrap(turing.knownSentence)
+        XCTAssertEqual(turingKnown.chapterIndex, 0)
+        XCTAssertEqual(turingKnown.tokenIndex, 23)
+        XCTAssertTrue(turingKnown.text.hasPrefix("I propose to consider"))
+
+        // Chalmers (Gwern-hosted 2016 reprint, 54pp): reflow,
+        // 26,381 tokens, 1.30 s, first body sentence at token 10.
+        let chalmers = try XCTUnwrap(manifest.fixture(id: "chalmers-singularity-pdf"))
+        let chalmersRange = try XCTUnwrap(chalmers.expectedWordCountRange)
+        XCTAssertTrue(
+            chalmersRange[0] <= 26_381 && 26_381 <= chalmersRange[1],
+            "Chalmers range \(chalmersRange) must contain measured 26381 (±1%)"
+        )
+        let chalmersKnown = try XCTUnwrap(chalmers.knownSentence)
+        XCTAssertEqual(chalmersKnown.chapterIndex, 0)
+        XCTAssertEqual(chalmersKnown.tokenIndex, 10)
+        XCTAssertTrue(chalmersKnown.text.hasPrefix("What happens when machines"))
+
         for id in ["turing-computing-machinery", "vinge-singularity-html", "chalmers-singularity-pdf"] {
             let entry = try XCTUnwrap(manifest.fixture(id: id), id)
             XCTAssertFalse(entry.generatedAtTestTime, id)
