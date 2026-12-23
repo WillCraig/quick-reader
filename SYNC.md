@@ -10,8 +10,10 @@ a pure §9 position-conflict resolver, and a crash-safe local position file.
 - **Entitlements:** [`QuickReader/QuickReader.entitlements`](QuickReader/QuickReader.entitlements)
   declares that container under
   `com.apple.developer.icloud-container-identifiers`, enables the `CloudKit`
-  iCloud service, and sets `aps-environment` to `development`. It is wired via
-  `CODE_SIGN_ENTITLEMENTS` in `project.yml`.
+  and `CloudDocuments` iCloud services (the latter for book source files in
+  iCloud Drive, issue #33 — `project.yml` already wires this file via
+  `CODE_SIGN_ENTITLEMENTS`, no `project.yml` change needed), and sets
+  `aps-environment` to `development`.
 - **Code side:** `ModelContainerFactory` builds
   `ModelConfiguration(schema:…, cloudKitDatabase: .automatic)` — `.automatic`
   resolves the container identifier from the entitlements above.
@@ -60,15 +62,77 @@ library, positions, highlights, settings.
 
 **Does not sync:**
 
-- **Book files** (original EPUB/PDF) and **token caches** — by design (§9)
-  they live as files, not records: book files in the app's iCloud Drive
-  container when iCloud is on (both devices can open the book), token caches
-  in the local container and **regenerable per device** (rebuilt if missing,
-  excluded from sync). The iCloud *Drive* container/entitlement for book
-  files is ingestion workstream territory and is not added here; only the
-  CloudKit database container above is declared.
+- **Book source files** (original EPUB/PDF) — in the app's iCloud Drive
+  container (`Documents/Books` in the same container as CloudKit) when
+  iCloud is on, so both devices can open the book (§9); local container
+  when the gate is off / per-book local-only / iCloud unavailable. Wired by
+  issue #33 — see “Book files in iCloud Drive” below.
+- **Token caches** — **never sync**, by design (§9): always the local
+  container, **regenerable per device** (rebuilt from the canonical source
+  by `BookImporter.rebuild` if missing, excluded from sync).
 - **Position file** (below) — a per-device crash-recovery copy; the synced
   `PositionRecord` is the cross-device truth.
+
+## Book files in iCloud Drive (issue #33, SPEC §9/§11)
+
+`BookFileStore` (`QuickReader/Sync/BookFileStore.swift`) is the single
+resolver for where book files live. The *decision* is pure
+(`BookStoragePolicy.decide(iCloudEnabled:isLocalOnlyForBook:ubiquityAvailable:)`);
+only `BookFileStore.makeDefault` touches ubiquity APIs
+(`ubiquityIdentityToken` + `url(forUbiquityContainerIdentifier:)` with the
+same `SyncContainerPlan.cloudKitContainerIdentifier`, into
+`Documents/Books`). Inputs, in precedence order:
+
+1. **Global §11 gate off** (`iCloudEnabled` UserDefaults key — the same key
+   `SyncContainerPlan` reads; `SettingsView`'s toggle is another slice's
+   file and is currently disabled in the scaffold) → local.
+2. **Per-book local-only** (§11 “local-only books”) → local. The flag lives
+   in `BookLocalOnlyStore` (UserDefaults key `localOnlyBookIDs`, by book
+   UUID) and gates this device's writes/reads via
+   `TokenCacheStore.sourceURL`. ⚠️ Coordinator note: it is *device-local*
+   until a synced per-book field lands on `Book`/`BookSettings` (shared-file
+   territory outside #33's ownership); the resolver takes it as a plain
+   input, so wiring that field later is a one-line call-site change.
+3. **Ubiquity unavailable** (signed out, unprovisioned, directory
+   uncreatable) → local fallback; books keep working.
+4. Otherwise → iCloud Drive.
+
+Token caches ignore all of the above: always the legacy local directory
+(Application Support/QuickReaderBooks — byte-for-byte the pre-#33
+`containerDirectory()` path, so existing installs find caches in place).
+New imports write the source to the resolved location and the cache
+locally (`BookImporter.prepare(url:directory:)`; an explicit `directory:`
+keeps the legacy both-files-there behavior for tests/previews).
+
+- **Second-device flow (§9):** the synced `Book` record names the source
+  file; on the other device the source is found in the ubiquity container
+  while the token cache is absent by design → Reader's existing miss path
+  calls `BookImporter.rebuild`, which now preserves the canonical
+  `sourceFileName` (previously it wrote a duplicate source under a new
+  UUID name that nothing referenced) and writes a fresh local cache.
+  Source files are immutable after import, so there is no content conflict
+  to resolve; caches are regenerable, so there is nothing to merge.
+- **Download-on-demand:** a ubiquity file that arrives as a placeholder
+  (`.<name>.icloud`) resolves to its real URL with state `.notDownloaded`;
+  `ensureDownloaded` kicks `startDownloadingUbiquitousItem` and polls
+  (60 s bound inside `rebuild`/`makeReadable`), then proceeds. On timeout
+  or when the file is nowhere on this device, callers get a plain-language
+  `ImporterError.unreadable` (“isn't on this device yet…”), never a parse
+  attempt against placeholder bytes.
+- **Migration (existing installs):** `migrateSourceIfNeeded` copies a
+  legacy local source into `Documents/Books` when policy says it belongs
+  there — size-verified, never overwriting an existing synced copy, and
+  **never deleting the local original** (it is the only copy until the
+  synced leg is confirmed on a second device, #40). `rebuild` triggers it
+  opportunistically (best-effort; failure changes nothing).
+- **Storage used (§11 Data):** `BookFileStore.diskUsageBytes(sourceFileNames:tokenCacheFileNames:)`
+  sums each physical source (either location) + local cache once;
+  placeholders/missing count 0. The Settings UI figure itself is the
+  settings slice's file.
+- **Simulator caveat:** none of this verifies real ubiquity sync — the
+  simulator has no iCloud account. Compile + local-path behavior are
+  unit-tested (`QuickReaderTests/BookFileStoreTests.swift`); the
+  two-device sync leg is issue #40 after install.
 
 ## Position conflict rule (SPEC §9)
 
@@ -163,8 +227,13 @@ the book file (§9) regardless.
 - `GlobalSettings` sync vs the launch gate: the gate reads `UserDefaults`
   pre-container; reconciling the synced record with the key (single source
   of truth) belongs with whoever wires the Settings UI toggle live.
-- iCloud Drive book-file storage (§9) is not wired here (ingestion owns book
-  files); `Book.sourceFileName`/`tokenCacheFileName` already anticipate it.
+- iCloud Drive book-file storage (§9) is wired by issue #33
+  (`BookFileStore`, above) including local fallback, per-book/global
+  local-only gating, placeholder download-on-demand, and copy-only
+  migration. Real ubiquity sync is **not** simulator-verifiable; the
+  signed-device two-device leg is issue #40.
+- Per-book local-only flag is device-local (`BookLocalOnlyStore`) until a
+  synced model field exists — see the coordinator note above.
 
 ## Tests
 
@@ -173,4 +242,9 @@ equal-position metadata, ties, symmetry, NaN), `PositionFileStore`
 round-trip/corrupt/truncated/foreign-book/invalid/overwrite-no-temp-litter/
 stray-temp/remove, `BatchedPositionWriter` flush/debounce/cancel, and the
 container plan + factory fallback (injected builders — no CloudKit needed).
+`QuickReaderTests/BookFileStoreTests.swift` (issue #33): storage policy
+truth table (gate precedence, cache-always-local), per-book registry,
+location resolution, placeholder/download classification, migration
+(copy-never-delete, gated), `makeDefault` gating, `diskUsageBytes`, and
+prepare→cache-loss→rebuild round-trip with a generated minimal EPUB.
 Run via the scheme described in `README.md`.
