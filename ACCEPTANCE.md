@@ -6,8 +6,9 @@ criteria), §4.5 (Sentence Peek). Issue #7.
 **Honest headline:** this workstream delivers the acceptance *harness* and a
 legally clean, generated/benched corpus — it does **not** make §17 fully
 green. Generated-fixture legs are automated and passing; real-file legs are
-measured where public-domain (Mill) or honestly blocked (real outlined
-Chalmers PDF, real scans); device legs (kill/relaunch timing, strip window,
+measured where public-domain (Mill, generated scan-like fixture 5) or
+honestly blocked (real outlined Chalmers PDF, real-world degraded scans);
+device legs (kill/relaunch timing, strip window,
 cross-device sync, proxy log) remain manual/blocked as itemised below.
 Nothing copyrighted is committed anywhere in this workstream.
 
@@ -37,10 +38,10 @@ scripts/run_all_tests.sh            # all suites, teed logs, PASS/FAIL summary
 |---|---:|---|
 | `Packages/RsvpEngine` | 101 | Tokenizer/Pacing/ORP.orpIndex/Chunker/RsvpCursor/SessionPacer units |
 | `Packages/EpubKit` | 9 | EPUB3/2 parsing, footnotes, tables, index, partial import |
-| `Packages/PdfIngestion` | 10 | PDF reflow/Path B/OCR, headers, columns, emphasis |
+| `Packages/PdfIngestion` | 17 | PDF reflow/Path B/OCR, headers, columns, emphasis, fixture-5 OCR quality (env-guarded; skips without `QR_SCANNED_FIXTURE_PDF`) |
 | `Packages/Acceptance` | 21 | This harness (below) |
 | App (`QuickReaderTests`) | 3 | SwiftData/token-contract smoke tests on simulator |
-| **Total** | **144** | |
+| **Total** | **151** | |
 
 Acceptance suite (`Packages/Acceptance/Tests/AcceptanceTests/`):
 
@@ -67,7 +68,7 @@ entries to the in-code generators so the JSON can never silently drift.
 | 2 | Turing, *Computing Machinery and Intelligence* (PDF) | public (local only) | Generated Turing-like stand-in (`PdfAcceptanceTests`): reflow, headers/footers/page-numbers stripped, 120/120 words. Real outline chapters: manual (generated PDFs cannot carry outlines). |
 | 3 | Vinge, *The Coming Technological Singularity* (HTML) | public (URL only) | **Blocked** on v1.1 HTML import (§7.3/§16); line-rejoin logic specified only. |
 | 4 | Chalmers, *The Singularity: A Philosophical Analysis* (PDF) | public (local only) | **Blocked** on supplying a local copy to measure its outline chapters. |
-| 5 | Scanned-page PDF | generated | Automated: blank-PDF Path B classification in `PdfAcceptanceTests` + full Path B/OCR-badging in `PdfIngestionTests`. OCR quality on a real scan: manual. |
+| 5 | Scanned-page PDF | generated | **Measured** 2026-12-22: locally generated image-only PDF (`scripts/generate_scanned_fixture.swift`; original prose rendered to page images, JPEG-re-encoded, embedded with no text layer — written outside the repo, never committed) → Path B ("Scanned · 3 pages — page view, OCR not run"), page render OK, `makeReadable` OCR word recall/precision **409/410 words (99.8%)**, per-page confidences 1.0, badge "OCR · 3 pages → 1 chapter" (`PdfIngestionTests.testLocalScannedFixtureOCRQuality`, env-guarded by `QR_SCANNED_FIXTURE_PDF` + ground-truth sidecar; skips cleanly without the local file). Blank-PDF Path B classification also covered in `PdfAcceptanceTests`. Real-world degraded scans + the on-device leg remain manual. |
 | 6 | 500+ page novel EPUB, footnotes + images | generated | Automated exactly: 520-page synthetic novel, 26 chapters, 52,053 tokens, 26 footnotes with **0** marker words in the stream, cover + per-chapter images, known sentence at ch. 0 token 2. |
 
 ## §17 Acceptance Criteria — verbatim checklist, with status
@@ -133,12 +134,21 @@ entries to the in-code generators so the JSON can never silently drift.
    after, and the word never changes. No automated leg exists (no UI in
    these packages by design).
 7. **Scanned PDF imports as Path B, OCR … badge shown** — *Automated
-   classification/badge; real-scan OCR quality manual.* Automated:
-   `PdfIngestionTests` (blank PDF → Path B, page render, `makeReadable`
-   OCR-badged result) and `PdfAcceptanceTests.testScannedStylePDFClassifiesAsPageMode`.
-   Manual: supply a real scanned PDF, confirm Path B + "page view, OCR not
-   run" on the Book Sheet, tap *Make readable*, confirm a readable stream
-   and the OCR badge.
+   classification/badge; OCR quality measured on a generated scan-like
+   fixture (2026-12-22), real-world scan + device leg still manual.*
+   Automated: `PdfIngestionTests` (blank PDF → Path B, page render,
+   `makeReadable` OCR-badged result) and
+   `PdfAcceptanceTests.testScannedStylePDFClassifiesAsPageMode`.
+   Measured: a locally generated image-only PDF
+   (`scripts/generate_scanned_fixture.swift`, written outside the repo)
+   classifies Path B, renders, and OCRs via `makeReadable` at 409/410
+   word recall/precision (99.8%, confidences 1.0, `isOCR` badge
+   "OCR · 3 pages → 1 chapter") —
+   `PdfIngestionTests.testLocalScannedFixtureOCRQuality`, env-guarded
+   by `QR_SCANNED_FIXTURE_PDF`. Manual remains: supply a real (degraded)
+   scanned PDF on device, confirm Path B + "page view, OCR not run" on
+   the Book Sheet, tap *Make readable*, confirm a readable stream and
+   the OCR badge.
 8. **No network traffic … except iCloud (verified by proxy log)** —
    *Manual; by-construction partial.* The engine/ingestion packages import
    no networking APIs at all (grep of `Packages/*/Sources` for
@@ -179,6 +189,12 @@ never as the device budget met.
 - **Generated PDFs cannot carry outlines** (CoreGraphics limitation), so
   outline→chapter detection on real PDFs (fixtures 2/4) has no automated
   leg until a locally supplied outlined file is measured.
+- **Fixture 5 OCR measured on a generated scan-like PDF** (issue #43,
+  2026-12-22): clean ~216-dpi-style pages with JPEG artifacts OCR at
+  99.8% word recall/precision (409/410). That is a ceiling for clean
+  scans, not a claim about degraded real-world scans (skew, bleed-
+  through, low contrast, handwriting) — those remain the manual device
+  leg in checklist #7.
 - **`SentenceWindow` is an acceptance helper**, not shipped Peek UI: it
   pins the §4.5 extraction contract (per-chapter, headings excluded,
   paragraph starts begin sentences) for the app to adopt or replace.
