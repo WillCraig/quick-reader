@@ -467,8 +467,12 @@ struct TokenCacheBackcompatTests {
 
 @Suite("Selected-font measurement (§10, #30)")
 struct SelectedFontMeasurementTests {
+    // Short tokens: at the widths below SF fits more words per line
+    // than Monospaced (whose advance + space is wider), so the mono
+    // measurements must wrap to strictly more lines. (Long words at
+    // narrow widths wrap one-per-line in BOTH fonts and tie.)
     private func words(_ count: Int) -> [Token] {
-        (0..<count).map { token("measure\($0 % 7)", $0) }
+        (0..<count).map { token("aa", $0) }
     }
 
     @Test("Paragraph height follows the selected font (mono wraps taller than SF)")
@@ -505,7 +509,8 @@ struct SelectedFontMeasurementTests {
 
     @Test("Table cell height follows the selected font")
     func tableFontSensitivity() {
-        let rows = [["alpha beta gamma delta epsilon zeta", "one two three four five six seven"]]
+        let cell = (0..<24).map { _ in "aa" }.joined(separator: " ")
+        let rows = [[cell, cell]]
         let sf = BlockMeasurer.tableHeight(rows: rows, width: 240, fontSize: 17, fontName: "SF Pro")
         let mono = BlockMeasurer.tableHeight(rows: rows, width: 240, fontSize: 17, fontName: "Monospaced")
         #expect(mono > sf)
