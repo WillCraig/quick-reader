@@ -225,7 +225,7 @@ public actor BookImporter {
                 fileHash: hash, sourceFileName: sourceName, tokenCacheFileName: cacheName,
                 warnings: book.warnings
             )
-        case .pdf:
+        case "pdf":
             let result: PdfIngestResult
             do { result = try PdfIngestor.ingest(pdf: data) }
             catch let error as PdfIngestionError {
