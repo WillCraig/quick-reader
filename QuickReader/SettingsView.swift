@@ -233,6 +233,8 @@ struct SettingsView: View {
                 dataAlertMessage = "Delete-all is not wired up in the scaffold."
                 showsDataAlert = true
             }
+            // [stats #32] Reading stats page entry point (SPEC §8).
+            NavigationLink("Reading Stats") { ReadingStatsView() }
         }
     }
 }
