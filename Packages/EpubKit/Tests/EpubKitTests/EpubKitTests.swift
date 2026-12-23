@@ -119,6 +119,41 @@ final class EpubKitTests: XCTestCase {
         XCTAssertEqual(book.search(""), [])
     }
 
+    // MARK: - Chunked spine (Gutenberg EPUB 3 shape)
+
+    /// One spine file chunking three logical chapters (the Gutenberg
+    /// Ebookmaker shape): chapters must come from nav TOC fragments,
+    /// Gutenberg boilerplate must not be tokenised, and a nested
+    /// subtitle entry must not become its own chapter.
+    func testChunkedSpineSplitsAtNavFragmentsAndSkipsBoilerplate() throws {
+        let book = try EpubParser.parse(data: makeChunkedEPUB3Fixture(), fileName: "chunked.epub")
+
+        XCTAssertEqual(book.chapters.count, 3)
+        XCTAssertEqual(book.chapters.map(\.title), ["Title Page", "Chapter One", "Chapter Two"])
+        XCTAssertEqual(book.chapters.map(\.tokens.count), [6, 9, 5])
+
+        // Boilerplate never reaches the token stream.
+        let allText = book.chapters.flatMap(\.tokens).map(\.text).joined(separator: " ")
+        XCTAssertFalse(allText.contains("Licensejunk"), allText)
+
+        // Renumbering is logical-chapter-relative (§4.2).
+        let chapterOne = book.chapters[1]
+        XCTAssertEqual(chapterOne.tokens[0].text, "Chapter")
+        XCTAssertEqual(chapterOne.tokens[0].chapterIndex, 1)
+        XCTAssertEqual(chapterOne.tokens[0].tokenIndex, 0)
+        XCTAssertEqual(chapterOne.tokens[0].characterOffset, 0)
+        XCTAssertEqual(book.chapters[2].tokens.map(\.text), ["Chapter", "Two", "Zeta", "eta", "theta."])
+
+        // Footnote anchored inside the second logical chapter.
+        XCTAssertEqual(book.footnotes.count, 1)
+        XCTAssertEqual(book.footnotes[0].chapterIndex, 1)
+        XCTAssertEqual(book.footnotes[0].tokenIndex, 7)
+
+        // TOC mapping: chapters at their cuts, nested subtitle in its
+        // containing chapter.
+        XCTAssertEqual(book.toc.map { $0.chapterIndex }, [0, 1, 1, 2])
+    }
+
     func testDeflatedEPUBParsesTheSame() throws {
         // Real-world EPUBs DEFLATE their XHTML; Compression raw-deflate
         // entries must round-trip through the ZIP reader.
@@ -575,6 +610,56 @@ final class EpubKitTests: XCTestCase {
             ("cover.xhtml", Data(cover.utf8), false),
             ("chapter1.xhtml", Data(chapter1.utf8), false),
             ("chapter2.xhtml", Data(chapter2.utf8), false),
+        ])
+    }
+
+    /// Single spine file chunking three logical chapters behind nav
+    /// fragments, with a Gutenberg boilerplate header block and a
+    /// nested (depth-1) subtitle entry inside Chapter One.
+    private func makeChunkedEPUB3Fixture() -> Data {
+        let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="book-id">urn:uuid:chunked-1</dc:identifier><dc:title>Chunked Book</dc:title><dc:creator xmlns:opf="http://www.idpf.org/2007/opf" opf:role="aut">Ann Scribe</dc:creator><dc:language>en</dc:language></metadata>
+        <manifest>
+        <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="chunk" href="chunk.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="chunk"/></spine>
+        </package>
+        """
+        let nav = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body>
+        <nav epub:type="toc"><ol>
+        <li><a href="chunk.xhtml#ch0">Title Page</a></li>
+        <li><a href="chunk.xhtml#ch1">Chapter One</a><ol><li><a href="chunk.xhtml#ch1sub">A Subtitle</a></li></ol></li>
+        <li><a href="chunk.xhtml#ch2">Chapter Two</a></li>
+        </ol></nav>
+        </body></html>
+        """
+        let chunk = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chunked Book</title></head><body>
+        <header id="pg-header"><p>Licensejunk boilerplate words</p></header>
+        <h1 id="ch0">Title Page</h1>
+        <p>Front matter words here.</p>
+        <h1 id="ch1">Chapter One</h1>
+        <h2 id="ch1sub">A Subtitle</h2>
+        <p>Alpha beta gamma.<a epub:type="noteref" href="#fn1">[1]</a></p>
+        <aside epub:type="footnote" id="fn1"><p>Footnote text here.<a epub:type="backlink" href="#ch1">↩</a></p></aside>
+        <p>Delta epsilon.</p>
+        <h1 id="ch2">Chapter Two</h1>
+        <p>Zeta eta theta.</p>
+        </body></html>
+        """
+        return makeZip(files: [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("OEBPS/content.opf", Data(opf.utf8), false),
+            ("OEBPS/nav.xhtml", Data(nav.utf8), false),
+            ("OEBPS/chunk.xhtml", Data(chunk.utf8), false),
         ])
     }
 

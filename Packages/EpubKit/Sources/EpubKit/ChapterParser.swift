@@ -42,6 +42,21 @@ struct VerseCollected: Sendable {
     var lines: [(start: Int, end: Int)]
 }
 
+/// Project Gutenberg Ebookmaker boilerplate blocks (the license header
+/// and footer): elements carrying `id="pg-header"` / `id="pg-footer"` or
+/// a `pg-boilerplate` class. Their text (license terms, "START/END OF THE
+/// PROJECT GUTENBERG EBOOK" banners, release metadata) is not book
+/// content, so the walk and the heading fallback both skip them.
+enum GutenbergBoilerplate {
+    static func isElement(_ element: XMLElement) -> Bool {
+        let id = element.attribute("id")
+        if id == "pg-header" || id == "pg-footer" { return true }
+        return element.tokens(attribute: "class").contains {
+            $0.lowercased().contains("pg-boilerplate")
+        }
+    }
+}
+
 struct ChapterWalkResult: Sendable {
     var tokens: [Token]
     var text: String
@@ -445,6 +460,14 @@ final class ChapterWalker {
             "template", "title", "rt",
         ]
         if skippedTags.contains(tag) || tag == "nav" { return }
+        // Project Gutenberg boilerplate (license header/footer blocks
+        // produced by Ebookmaker): not book text, never RSVP'd.
+        if GutenbergBoilerplate.isElement(element) { return }
+        // In-body contents listings (Gutenberg's `class="toc"` link
+        // paragraphs): a table of contents printed inside the text
+        // must not be read aloud as prose.
+        if element.tokens(attribute: "class").contains(where: { $0.lowercased() == "toc" }),
+           element.firstDescendant(where: { $0.name == "a" }) != nil { return }
         if isHidden(element) { return }
 
         var childEnvironment = environment
@@ -752,6 +775,7 @@ extension ChapterWalker {
             "iframe", "object", "form", "noscript", "template",
         ]
         if skipped.contains(element.name) { return nil }
+        if GutenbergBoilerplate.isElement(element) { return nil }
         if !FootnoteHeuristics.isNotesContainer(element),
            FootnoteHeuristics.isFootnoteDefinition(element, inNotesSection: inNotesSection) {
             return nil

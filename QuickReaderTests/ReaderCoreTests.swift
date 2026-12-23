@@ -32,6 +32,20 @@ struct ORPAnchorTests {
         }
     }
 
+    @Test("Pixel snapping lands on the display grid so glyphs never resample")
+    func pixelSnapping() {
+        // @3x: values snap to thirds; already-snapped values are stable.
+        #expect(ORPGeometry.pixelSnapped(10.0, scale: 3) == 10.0)
+        #expect(abs(ORPGeometry.pixelSnapped(10.2, scale: 3) - 31.0 / 3.0) < 0.001)
+        #expect(abs(ORPGeometry.pixelSnapped(10.4, scale: 3) - 31.0 / 3.0) < 0.001)
+        #expect(abs(ORPGeometry.pixelSnapped(10.6, scale: 3) - 32.0 / 3.0) < 0.001)
+        // Degenerate scale passes the value through untouched.
+        #expect(ORPGeometry.pixelSnapped(10.2, scale: 0) == 10.2)
+        // Snapped ORP origins stay within half a pixel of the anchor.
+        let anchor = ORPGeometry.pixelSnapped(ORPGeometry.anchorX(width: 390), scale: 3)
+        #expect(abs(anchor - ORPGeometry.anchorX(width: 390)) <= 1.0 / 6.0 + 0.001)
+    }
+
     @Test("Long words scale down around the anchor, short words never shrink")
     func fitScale() {
         #expect(ORPGeometry.fitScale(wordWidth: 100, availableWidth: 200) == 1)
