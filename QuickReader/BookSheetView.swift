@@ -119,13 +119,20 @@ struct BookSheetView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach((book.chapters ?? []).sorted { $0.chapterIndex < $1.chapterIndex }, id: \.id) { chapter in
-                        HStack {
-                            Text(chapter.title).lineLimit(1)
-                            Spacer()
-                            Text("\(chapter.tokenCount.formatted()) words")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        // Steering: tap a chapter to open the reader at its
+                        // first token (same saved-position jump as #28 rows).
+                        Button {
+                            navigate(to: BookPosition(chapterIndex: chapter.chapterIndex, tokenIndex: 0))
+                        } label: {
+                            HStack {
+                                Text(chapter.title).lineLimit(1)
+                                Spacer()
+                                Text("\(chapter.tokenCount.formatted()) words")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                        .buttonStyle(.plain)
                     }
                 }
             }
