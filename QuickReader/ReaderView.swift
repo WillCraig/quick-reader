@@ -4,6 +4,7 @@ import RsvpEngine
 import SwiftData
 import SwiftUI
 import UIKit
+import WidgetKit // --- Resume Widget (#17) delimited import ---
 
 // Reader (SPEC §3 segmented RSVP ⇄ Full Page ⇄ Teleprompter, one shared
 // (chapter, token) position §4.2; §4.4 controls; §4.5 Peek; §4.6 session
@@ -97,6 +98,10 @@ struct ReaderView: View {
     /// so the pause path flushes it and `advanceFrame` schedules periodic
     /// writes through the same writer.
     @State private var positionFileWriter = BatchedPositionWriter(store: PositionFileStore())
+    // --- Resume Widget (#17) delimited: one-shot exact position from a
+    // widget tap, consumed by the first apply(cache:) below. ---
+    @State private var resumePositionOverride: BookPosition?
+    // --- End Resume Widget (#17) delimited block ---
     @State private var playingSecondsAtLastPeriodicSave: Double = 0
     @State private var wordsThisSession = 0
     // [stats #32] Reading-stats recorder (SPEC §8/§9): turns the two counters
@@ -109,19 +114,26 @@ struct ReaderView: View {
     @State private var isFinished = false
     @State private var showsRecap = false
 
-    init(book: Book) {
+    // --- Resume Widget (#17) delimited init parameters: a widget tap
+    // (quickreader://resume) passes the exact linked position/mode;
+    // every existing caller keeps the book-position/last-mode default. ---
+    init(book: Book, resumePosition: BookPosition? = nil, resumeModeRaw: String? = nil) {
         self.book = book
-        _position = State(initialValue: book.bookPosition)
+        _resumePositionOverride = State(initialValue: resumePosition)
+        // --- End Resume Widget (#17) delimited block ---
+        _position = State(initialValue: resumePosition ?? book.bookPosition)
         // §11 default mode applies until a "last mode" exists; after any
         // session the §3 resume rule (last mode) takes precedence — once.
         let storedMode = UserDefaults.standard.string(forKey: "lastReaderMode")
             ?? UserDefaults.standard.string(forKey: "defaultReadingMode")
             ?? "rsvp"
         // [a11y #36] §12: RTL books open in Full Page (RSVP RTL is v2);
-        // the Book Sheet + import notice say so in plain language.
+        // --- Resume Widget (#17): linked mode beats stored (non-RTL). ---
+        let linkedMode = resumeModeRaw.map { ReaderMode(storageValue: $0) }
         let initialMode = BookLanguagePolicy.isRTLLanguage(book.language)
-            ? ReaderMode.fullPage : ReaderMode(storageValue: storedMode)
+            ? ReaderMode.fullPage : (linkedMode ?? ReaderMode(storageValue: storedMode))
         _mode = State(initialValue: initialMode)
+        // --- End Resume Widget (#17) delimited block ---
     }
 
     // MARK: Derived
@@ -684,6 +696,15 @@ struct ReaderView: View {
         ) {
             position = restored
         }
+        // --- Resume Widget (#17) delimited block: a widget tap's exact
+        // position wins over the §9-resolved position, exactly once.
+        // Consuming it here means a later apply() (OCR rebuild) cannot
+        // resurrect it; normalization below still clamps it in-book. ---
+        if let resumePositionOverride {
+            position = resumePositionOverride
+            self.resumePositionOverride = nil
+        }
+        // --- End Resume Widget (#17) delimited block ---
         let normalized = cursorAt(position).position
         position = normalized
         firstVisibleToken = normalized.tokenIndex
@@ -964,6 +985,29 @@ struct ReaderView: View {
         lastBookID = book.id.uuidString
         lastReaderMode = mode.rawValue
         returnedToLibrary = false
+        // --- Resume Widget delimited block (#17, SPEC §4.6): publish the
+        // small last-book snapshot to the App Group store the widget
+        // reads. Best-effort (SwiftData + position file above remain
+        // the truth); timeline reload only at pause/background ends —
+        // periodic mid-playback saves update the snapshot silently. ---
+        let widgetChapterTitle = chapterTitles.indices.contains(position.chapterIndex)
+            ? chapterTitles[position.chapterIndex] : nil
+        let widgetCurrentWord = chapters.indices.contains(position.chapterIndex)
+            && chapters[position.chapterIndex].indices.contains(position.tokenIndex)
+            ? chapters[position.chapterIndex][position.tokenIndex].text : nil
+        _ = ResumeSnapshotStore.save(ResumeSnapshot(
+            bookID: book.id,
+            bookTitle: book.title,
+            author: book.author,
+            chapterIndex: position.chapterIndex,
+            chapterTitle: widgetChapterTitle,
+            tokenIndex: position.tokenIndex,
+            currentWord: widgetCurrentWord,
+            progressFraction: book.progressFraction,
+            modeRaw: mode.rawValue
+        ), to: ResumeSnapshotStore.sharedDefaults())
+        if !isPlaying { WidgetCenter.shared.reloadAllTimelines() }
+        // --- End Resume Widget delimited block (#17) ---
     }
 
     /// Write the current position through the batched crash-safe file
