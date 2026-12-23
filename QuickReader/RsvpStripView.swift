@@ -386,6 +386,8 @@ struct RsvpStripView: UIViewRepresentable {
     var chapterTitle: String?
     var isPlaying: Bool
     var frameDurationSeconds: Double
+    /// §11 title-card duration; was hardcoded to 1.2 s in `apply` (audit #35).
+    var titleCardDurationSeconds: Double = 1.2
     var showsTitleCard: Bool
     var onAdvance: () -> Void
     var onTapPlayPause: () -> Void
@@ -426,7 +428,13 @@ struct RsvpStripView: UIViewRepresentable {
     }
 
     private func apply(to view: RsvpStripUIView) {
-        let changed = view.currentText != currentText || view.style != style || view.isPlaying != isPlaying || view.showsTitleCard != showsTitleCard
+        // Frame/title-card duration changes also reset the deadline, so a
+        // pacing or title-card edit lands on the current word, not the next
+        // one (§11 live effect; audit #35).
+        let changed = view.currentText != currentText || view.style != style || view.isPlaying != isPlaying
+            || view.showsTitleCard != showsTitleCard
+            || view.frameDurationSeconds != frameDurationSeconds
+            || view.titleCardDurationSeconds != titleCardDurationSeconds
         view.style = style
         view.currentText = currentText
         view.currentORPIndex = currentORPIndex
@@ -435,7 +443,7 @@ struct RsvpStripView: UIViewRepresentable {
         view.chapterTitle = chapterTitle
         view.isPlaying = isPlaying
         view.frameDurationSeconds = frameDurationSeconds
-        view.titleCardDurationSeconds = 1.2
+        view.titleCardDurationSeconds = titleCardDurationSeconds
         view.showsTitleCard = showsTitleCard
         if changed || !isPlaying { view.applyFrame() }
     }

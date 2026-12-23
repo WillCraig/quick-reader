@@ -236,4 +236,62 @@ final class PacingTests: XCTestCase {
         XCTAssertEqual(Pacing.durationMs(for: token("plain"), wpm: 10, config: config), 600, accuracy: 1e-9)
         XCTAssertEqual(Pacing.durationMs(for: token("plain"), wpm: 99_999, config: config), 60, accuracy: 1e-9)
     }
+
+    // MARK: - RUN 2 #23: changed config alters SessionPacer durations as the table predicts
+
+    func testSessionPacerHonorsChangedSentenceAndCommaMultipliers() {
+        // Base at 300 wpm = 200 ms/word, ramp off. Spec defaults: sentence
+        // end 2.0× = 400 ms, comma 1.5× = 300 ms.
+        var pacer = SessionPacer(wpm: 300, config: noRamp)
+        XCTAssertEqual(pacer.duration(for: token("word.", punctuation: .sentenceEnd)), 400, accuracy: 1e-9)
+        XCTAssertEqual(pacer.duration(for: token("word,", punctuation: .comma)), 300, accuracy: 1e-9)
+
+        // The exact edits the Advanced Pacing sheet makes (§4.3/§11):
+        // sentence end 3.0×, comma 1.0× — durations follow the new table.
+        pacer.config.sentenceEndMultiplier = 3.0
+        pacer.config.commaMultiplier = 1.0
+        XCTAssertEqual(pacer.duration(for: token("word.", punctuation: .sentenceEnd)), 600, accuracy: 1e-9)
+        XCTAssertEqual(pacer.duration(for: token("word,", punctuation: .comma)), 200, accuracy: 1e-9)
+    }
+
+    func testSessionPacerHonorsChangedParagraphBlankBeatAndLengthTier() {
+        var config = noRamp
+        config.paragraphEndMultiplier = 1.0
+        config.paragraphBlankBeatMs = 500
+        config.length13PlusMultiplier = 2.0
+        var pacer = SessionPacer(wpm: 300, config: config)
+        // Paragraph end: 200 ms × 1.0 + 500 ms blank beat (§4.3 row + beat).
+        XCTAssertEqual(pacer.duration(for: token("word.", punctuation: .paragraphEnd)), 700, accuracy: 1e-9)
+        // 13-char word under the raised length tier: 200 × 2.0.
+        XCTAssertEqual(pacer.duration(for: token("abcdefghijklm")), 400, accuracy: 1e-9)
+    }
+
+    func testSessionPacerSmartOffIgnoresChangedMultipliers() {
+        var config = PacingConfig(smartPacing: false, rampInEnabled: false)
+        config.sentenceEndMultiplier = 9.0
+        config.paragraphBlankBeatMs = 900
+        var pacer = SessionPacer(wpm: 300, config: config)
+        XCTAssertEqual(pacer.duration(for: token("word.", punctuation: .paragraphEnd)), 200, accuracy: 1e-9)
+    }
+
+    func testPacingConfigCodableRoundTripPreservesEveryField() throws {
+        // Per-book overrides + the GlobalSettings mirror persist the config
+        // as JSON (PacingSettings.encode/decode, #23/#29) — losslessness is
+        // the contract those stores rely on.
+        var custom = PacingConfig(smartPacing: false, rampInEnabled: false)
+        custom.length9To12Multiplier = 1.1
+        custom.length13PlusMultiplier = 1.9
+        custom.commaMultiplier = 0.7
+        custom.semicolonColonMultiplier = 1.8
+        custom.sentenceEndMultiplier = 3.25
+        custom.paragraphEndMultiplier = 2.75
+        custom.numberMultiplier = 2.2
+        custom.allCapsMultiplier = 0.9
+        custom.paragraphFirstMultiplier = 1.05
+        custom.urlEmailMultiplier = 2.5
+        custom.paragraphBlankBeatMs = 375
+        let data = try JSONEncoder().encode(custom)
+        let decoded = try JSONDecoder().decode(PacingConfig.self, from: data)
+        XCTAssertEqual(decoded, custom)
+    }
 }

@@ -1,10 +1,14 @@
+import RsvpEngine
+import SwiftData
 import SwiftUI
 
-/// Global Settings skeleton (SPEC §11), grouped RSVP / Reading / Appearance /
-/// Library / Data. Trivial controls bind to @AppStorage; the synced
-/// GlobalSettings SwiftData record (SPEC §9) is wired up by workstream F.
-/// Every setting must eventually take effect live — no restart (§11).
+/// Global Settings (SPEC §11), grouped RSVP / Reading / Appearance /
+/// Library / Data. Controls bind to @AppStorage (UserDefaults, the live
+/// per-device source ReaderView reads); the pacing values additionally
+/// mirror onto the synced GlobalSettings record (§9, see PacingSettings).
+/// Every setting takes effect live — no restart (§11).
 struct SettingsView: View {
+    @Environment(\.modelContext) private var modelContext
     // RSVP
     @AppStorage("defaultWPM") private var defaultWPM = 450
     @AppStorage("perBookSpeedMemory") private var perBookSpeedMemory = true
@@ -66,6 +70,14 @@ struct SettingsView: View {
         } message: {
             Text(dataAlertMessage)
         }
+        // Toggle edits here (vs. the Advanced sheet's sliders) also mirror
+        // to the synced GlobalSettings record (§9/§23).
+        .onChange(of: smartPacing) { _, _ in syncPacingMirror() }
+        .onChange(of: rampIn) { _, _ in syncPacingMirror() }
+    }
+
+    private func syncPacingMirror() {
+        PacingSettings.mirrorToGlobalSettings(PacingSettings.globalConfig(), context: modelContext)
     }
 
     // MARK: Sections (§11 RSTP)
@@ -237,39 +249,100 @@ struct SettingsView: View {
     }
 }
 
-/// Advanced pacing sheet stub (SPEC §4.3): Smart Pacing multipliers, each
-/// individually adjustable in the RSVP workstream (E), with a Reset.
+/// Advanced Pacing sheet (SPEC §4.3, §11; #23): every multiplier in
+/// `PacingConfig` is individually adjustable, with Smart Pacing + ramp-in
+/// toggles and a Reset to the exact spec defaults. The global instance
+/// below binds the `pacing.*` @AppStorage keys (via `PacingSettings`) and
+/// mirrors each save to the synced `GlobalSettings` record; edits reach
+/// `SessionPacer` on the next frame computation in ReaderView — live, no
+/// restart (§11).
 struct AdvancedPacingView: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
 
-    private static let rows: [(condition: String, multiplier: String)] = [
-        ("Normal word", "1.0×"),
-        ("Word length 9–12 chars", "1.2×"),
-        ("Word length 13+ chars", "1.4×"),
-        ("Comma, semicolon, colon", "1.5×"),
-        ("End of sentence (. ! ?)", "2.0×"),
-        ("End of paragraph", "2.5× + blank beat"),
-        ("Number token", "1.5×"),
-        ("All-caps / acronym (3+ caps)", "1.3×"),
-        ("Paragraph's first word", "1.2×"),
-    ]
+    @AppStorage(PacingSettings.smartPacingKey) private var smartPacing = true
+    @AppStorage(PacingSettings.rampInKey) private var rampIn = true
+    @AppStorage(PacingSettings.length9To12Key) private var length9To12 = 1.2
+    @AppStorage(PacingSettings.length13PlusKey) private var length13Plus = 1.4
+    @AppStorage(PacingSettings.commaKey) private var comma = 1.5
+    @AppStorage(PacingSettings.semicolonColonKey) private var semicolonColon = 1.5
+    @AppStorage(PacingSettings.sentenceEndKey) private var sentenceEnd = 2.0
+    @AppStorage(PacingSettings.paragraphEndKey) private var paragraphEnd = 2.5
+    @AppStorage(PacingSettings.numberKey) private var number = 1.5
+    @AppStorage(PacingSettings.allCapsKey) private var allCaps = 1.3
+    @AppStorage(PacingSettings.paragraphFirstKey) private var paragraphFirst = 1.2
+    @AppStorage(PacingSettings.urlEmailKey) private var urlEmail = 1.5
+    @AppStorage(PacingSettings.paragraphBlankBeatKey) private var blankBeatMs = 250.0
+
+    private var configBinding: Binding<PacingConfig> {
+        Binding(
+            get: {
+                PacingConfig(
+                    smartPacing: smartPacing,
+                    rampInEnabled: rampIn,
+                    length9To12Multiplier: length9To12,
+                    length13PlusMultiplier: length13Plus,
+                    commaMultiplier: comma,
+                    semicolonColonMultiplier: semicolonColon,
+                    sentenceEndMultiplier: sentenceEnd,
+                    paragraphEndMultiplier: paragraphEnd,
+                    numberMultiplier: number,
+                    allCapsMultiplier: allCaps,
+                    paragraphFirstMultiplier: paragraphFirst,
+                    urlEmailMultiplier: urlEmail,
+                    paragraphBlankBeatMs: blankBeatMs
+                )
+            },
+            set: { newValue in
+                PacingSettings.saveGlobal(newValue)
+                PacingSettings.mirrorToGlobalSettings(newValue, context: modelContext)
+            }
+        )
+    }
+
+    var body: some View {
+        PacingEditorView(config: configBinding)
+    }
+}
+
+/// Shared §4.3 editor used by the global sheet above and by the per-book
+/// sheet (#29, binding a book's JSON override). `onReset` defaults to
+/// writing the spec defaults through the same binding.
+struct PacingEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var config: PacingConfig
+    var onReset: (() -> Void)?
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Smart Pacing multipliers (§4.3)") {
-                    ForEach(Array(Self.rows.enumerated()), id: \.offset) { _, row in
-                        HStack {
-                            Text(row.condition)
-                            Spacer()
-                            Text(row.multiplier).foregroundStyle(.secondary)
-                        }
-                    }
+                Section("Smart Pacing (§4.3)") {
+                    Toggle("Smart Pacing", isOn: $config.smartPacing)
+                    Toggle("Ramp-in (first 10 words, §4.3)", isOn: $config.rampInEnabled)
+                    Text("Smart Pacing off = metronome-constant speed; ramp-in still applies on its own toggle (§11).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+
+                Section("Multipliers") {
+                    multiplierRow("Word length 9–12 chars", $config.length9To12Multiplier, specDefault: 1.2)
+                    multiplierRow("Word length 13+ chars", $config.length13PlusMultiplier, specDefault: 1.4)
+                    multiplierRow("Comma", $config.commaMultiplier, specDefault: 1.5)
+                    multiplierRow("Semicolon / colon", $config.semicolonColonMultiplier, specDefault: 1.5)
+                    multiplierRow("End of sentence (. ! ?)", $config.sentenceEndMultiplier, specDefault: 2.0)
+                    multiplierRow("End of paragraph", $config.paragraphEndMultiplier, specDefault: 2.5)
+                    multiplierRow("Number token", $config.numberMultiplier, specDefault: 1.5)
+                    multiplierRow("All-caps / acronym (3+ caps)", $config.allCapsMultiplier, specDefault: 1.3)
+                    multiplierRow("Paragraph's first word", $config.paragraphFirstMultiplier, specDefault: 1.2)
+                    multiplierRow("URL / email token", $config.urlEmailMultiplier, specDefault: 1.5)
+                    blankBeatRow
+                }
+                .disabled(!config.smartPacing)
+
                 Section {
-                    Button("Reset pacing to defaults", role: .destructive) {}
-                        .disabled(true)
-                    Text("Per-multiplier editing lands with the RSVP engine (workstream E).")
+                    Button("Reset pacing to spec defaults") {
+                        if let onReset { onReset() } else { config = PacingConfig() }
+                    }
+                    Text("Spec defaults are the §4.3 table (blank beat 250 ms). Reset applies immediately, no restart (§11).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -281,6 +354,38 @@ struct AdvancedPacingView: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+    }
+
+    private func multiplierRow(_ title: String, _ value: Binding<Double>, specDefault: Double) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text("\(value.wrappedValue, specifier: "%.2f")×")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Slider(value: value, in: 0...4, step: 0.05)
+            Text("Spec default \(specDefault, specifier: "%.1f")×")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private var blankBeatRow: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text("Paragraph blank beat")
+                Spacer()
+                Text("\(Int(config.paragraphBlankBeatMs)) ms")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Slider(value: $config.paragraphBlankBeatMs, in: 0...1000, step: 25)
+            Text("Spec default 250 ms — brief blank pause after a paragraph-end word (§4.3).")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
         }
     }
 }

@@ -92,8 +92,15 @@ struct ReaderView: View {
     // MARK: Derived
 
     private var chunkSize: Int { Chunker.normalizedChunkSize(chunkSizeSetting) }
+    /// Effective §4.3 config (§23/#29): the book's pacing override JSON when
+    /// set, else the persisted global config (`PacingSettings`). Rebuilt on
+    /// every access and `computeDuration` re-reads it per frame, so pacing
+    /// edits from Settings apply live to `SessionPacer` — no restart (§11).
     private var pacingConfig: PacingConfig {
-        PacingConfig(smartPacing: smartPacing, rampInEnabled: rampIn)
+        PacingSettings.effectiveConfig(
+            global: PacingSettings.globalConfig(),
+            perBookJSON: book.settings?.pacingConfigJSON
+        )
     }
     private var currentChapterTokens: [Token] {
         chapters.indices.contains(position.chapterIndex) ? chapters[position.chapterIndex] : []
@@ -206,6 +213,10 @@ struct ReaderView: View {
             if playing { scheduleControlsAutoHide() }
             else { showsControls = true; savePosition() }
         }
+        // §11 live effect: a pacing toggle change re-times the current frame
+        // immediately (multiplier edits are re-read per frame in computeDuration).
+        .onChange(of: smartPacing) { _, _ in frameDuration = computeDuration(at: position) }
+        .onChange(of: rampIn) { _, _ in frameDuration = computeDuration(at: position) }
         .onChange(of: mode) { old, new in
             lastReaderMode = new.rawValue
             if new == .fullPage && old == .rsvp {
@@ -350,6 +361,7 @@ struct ReaderView: View {
             chapterTitle: chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "Chapter \(position.chapterIndex + 1)",
             isPlaying: isPlaying && !showsPeek,
             frameDurationSeconds: frameDuration,
+            titleCardDurationSeconds: titleCardDuration,
             showsTitleCard: showsTitleCard,
             onAdvance: { advanceFrame() },
             onTapPlayPause: { togglePlay() },

@@ -231,6 +231,12 @@ public final class BookSettings {
     public var pageThemeRaw: String?
     public var stripThemeRaw: String?
     public var pageFontSize: Double?
+    // ADDITIVE RUN 2 (§29, settings-pacing branch): strip font size and the
+    // per-book pacing override. Both optional and nil = global default,
+    // so the SwiftData migration is additive-only on existing stores.
+    // `pacingConfigJSON` is a JSON-encoded `PacingConfig` (RsvpEngine).
+    public var stripFontSize: Double?
+    public var pacingConfigJSON: String?
 
     public init() {}
 }
@@ -260,6 +266,12 @@ public final class GlobalSettings {
     public var finishedThreshold: Double = 0.98
     public var duplicateBehaviorRaw: String = "ask"
     public var iCloudEnabled: Bool = false
+    // ADDITIVE RUN 2 (§23, settings-pacing branch): JSON mirror of the
+    // §4.3 `PacingConfig` so the advanced pacing values ride the synced
+    // GlobalSettings record (SPEC §9/§11). Optional = never mirrored yet.
+    // @AppStorage (PacingSettings) remains this device's live source; see
+    // SYNC.md's known limit on inbound record-to-key reconciliation.
+    public var pacingConfigJSON: String?
 
     public init() {}
 }
