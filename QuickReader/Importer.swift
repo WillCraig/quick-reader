@@ -57,6 +57,11 @@ public struct PreparedBook: Sendable {
     public var tokenCacheFileName: String
 
     public var wordCount: Int { chapters.reduce(0) { $0 + $1.tokens.count } }
+    /// Persisted full-text index file beside the token cache (#24, §9).
+    /// Derived from `tokenCacheFileName`, never stored separately.
+    public var searchIndexFileName: String {
+        FullTextIndexStore.fileName(forTokenCacheFileName: tokenCacheFileName)
+    }
     public func tokenCache() -> TokenCacheFile {
         TokenCacheFile(
             chapters: chapters.map(\.tokens),
@@ -153,6 +158,10 @@ public actor BookImporter {
             throw ImporterError.unsupported("“\(url.lastPathComponent)” isn't an EPUB or PDF Quick Reader can open. Supported: .epub and .pdf files.")
         }
         try writeCache(prepared.tokenCache(), name: cacheName, directory: directory)
+        // #24: persist the full-text index beside the token cache (§9).
+        // Regenerable — a failed write must not lose the import; search
+        // rebuilds lazily from the token cache when the file is absent.
+        try? persistSearchIndex(for: prepared, directory: directory)
         return prepared
     }
 
@@ -167,6 +176,7 @@ public actor BookImporter {
                                      fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent)
         prepared.isOCR = true
         try writeCache(prepared.tokenCache(), name: prepared.tokenCacheFileName, directory: directory)
+        try? persistSearchIndex(for: prepared, directory: directory) // #24, as in prepare()
         return prepared
     }
 
@@ -181,6 +191,33 @@ public actor BookImporter {
     private func writeCache(_ cache: TokenCacheFile, name: String, directory: URL) throws {
         let data = try JSONEncoder().encode(cache)
         try data.write(to: directory.appendingPathComponent(name), options: [.atomic])
+    }
+
+    // MARK: - Persisted full-text index (#24, SPEC §7.1 step 6, §5, §9)
+
+    /// Builds the inverted index from the prepared chapters and writes it
+    /// beside the token cache. Runs on this actor (off the main thread)
+    /// during import — one linear pass over tokens already in hand.
+    /// Page-mode PDFs have no token stream yet, so nothing is written;
+    /// search reports that honestly until OCR runs (§7.2).
+    public func persistSearchIndex(for prepared: PreparedBook, directory: URL = BookImporter.containerDirectory()) throws {
+        guard !prepared.isPdfPageMode, !prepared.chapters.isEmpty else { return }
+        let index = FullTextIndex(tokenChapters: prepared.chapters.map(\.tokens))
+        try FullTextIndexStore.save(index, tokenCount: prepared.wordCount,
+                                    chapterCount: prepared.chapters.count,
+                                    tokenCacheFileName: prepared.tokenCacheFileName, in: directory)
+    }
+
+    /// Loads the persisted index beside a token cache, or nil when it is
+    /// missing/stale (the caller rebuilds from the token stream — §9).
+    public static func loadSearchIndex(tokenCacheFileName: String?, directory: URL = BookImporter.containerDirectory()) -> FullTextIndex? {
+        guard let tokenCacheFileName else { return nil }
+        return FullTextIndexStore.loadIndex(tokenCacheFileName: tokenCacheFileName, in: directory)
+    }
+
+    /// The index file name that sits beside `tokenCacheFileName` (§9).
+    public static func searchIndexFileName(forTokenCacheFileName name: String) -> String {
+        FullTextIndexStore.fileName(forTokenCacheFileName: name)
     }
 
     private static func prepared(fromReflow r: PdfReflowResult, hash: String, sourceName: String, cacheName: String, fallbackTitle: String) -> PreparedBook {
