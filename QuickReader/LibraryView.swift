@@ -14,12 +14,43 @@ struct LibraryView: View {
     @State private var showsImporter = false
     @State private var isImporting = false
     @State private var importError: String?
-    @State private var pendingDuplicate: PendingDuplicate?
+    /// Files waiting to enter the import pipeline (fileImporter,
+    /// Open-in via `incomingURLs`, drag-and-drop). Drained one file at a
+    /// time by `runImportQueue` (§7.4, #26/#34).
+    @State private var importQueue: [URL] = []
+    /// The single prompt currently on screen — partial-import (§12) or
+    /// duplicate (§7.4). The import loop suspends on a continuation until
+    /// the user answers, so prompts queue strictly one at a time: no
+    /// sleep-and-hope race, no lost files, no stacked alerts (#34).
+    @State private var pendingPrompt: PendingImportPrompt?
+    @State private var promptBox = PromptContinuationBox()
+    @State private var isDropTargeted = false
+    /// Batch duplicate planning state (§7.4): `batchPlanner.existing`
+    /// stays parallel to `batchKnownBooks` (index i in one is index i in
+    /// the other) for the duration of a batch.
+    @State private var batchPlanner = ImportBatchPlanner(existing: [])
+    @State private var batchKnownBooks: [Book] = []
+    /// URLs handed in from "Open in Quick Reader" (Mail/Files/AirDrop,
+    /// §7.4) via RootView's onOpenURL. Consumed on appear/change.
+    @Binding var incomingURLs: [URL] = .constant([])
 
-    private struct PendingDuplicate {
+    private struct PendingImportPrompt {
+        var kind: Kind
         var prepared: PreparedBook
-        var existing: Book
-        var sameHash: Bool
+
+        enum Kind {
+            /// Some chapters parsed, some were skipped (§12).
+            case partial
+            /// Hash or title/author matches an existing book (§7.4).
+            case duplicate(existing: Book, existingIndex: Int, sameHash: Bool)
+        }
+    }
+
+    enum PromptDecision {
+        case replace
+        case keepBoth
+        case cancel
+        case importWhatParsed
     }
 
     private var importContentTypes: [UTType] {
@@ -89,6 +120,19 @@ struct LibraryView: View {
         ) { result in
             handleImportResult(result)
         }
+        .onAppear {
+            purgeOrphanedBookFiles()
+            consumeIncomingURLs()
+        }
+        .onChange(of: incomingURLs) {
+            consumeIncomingURLs()
+        }
+        // Drag-and-drop onto Library (§7.4, iPad): file URLs from Files
+        // or another app enter the same import queue as the picker.
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
+            handleDrop(providers)
+        }
+        .background(isDropTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
         .alert("Import problem", isPresented: Binding(
             get: { importError != nil },
             set: { if !$0 { importError = nil } }
@@ -98,73 +142,198 @@ struct LibraryView: View {
             Text(importError ?? "")
         }
         .alert(
-            "Duplicate book",
+            promptAlertTitle,
             isPresented: Binding(
-                get: { pendingDuplicate != nil },
-                set: { if !$0 { pendingDuplicate = nil } }
+                get: { pendingPrompt != nil },
+                set: { if !$0 { resolvePrompt(.cancel) } }
             ),
-            presenting: pendingDuplicate
-        ) { pending in
-            Button("Replace (keep my place if the stream matches)") {
-                BookInserter.insert(pending.prepared, into: modelContext, replacing: pending.existing)
-                pendingDuplicate = nil
+            presenting: pendingPrompt
+        ) { prompt in
+            switch prompt.kind {
+            case .partial:
+                Button("Import what parsed") { resolvePrompt(.importWhatParsed) }
+                Button("Cancel", role: .cancel) { resolvePrompt(.cancel) }
+            case .duplicate:
+                Button("Replace (keep my place if the stream matches)") { resolvePrompt(.replace) }
+                Button("Keep both") { resolvePrompt(.keepBoth) }
+                Button("Cancel", role: .cancel) { resolvePrompt(.cancel) }
             }
-            Button("Keep both") {
-                BookInserter.insert(pending.prepared, into: modelContext)
-                pendingDuplicate = nil
-            }
-            Button("Cancel", role: .cancel) { pendingDuplicate = nil }
-        } message: { pending in
-            Text("\u{201C}\(pending.prepared.title)\u{201D} looks like a book you already have (\(pending.existing.title)). Replace it, keep both copies, or cancel (SPEC \u{00A7}7.4).")
+        } message: { prompt in
+            Text(promptMessage(prompt))
         }
     }
 
-    /// Import flow (§7.1/§7.2/§7.4): prepare on the background actor, then
-    /// duplicate-check (hash, then title/author), then insert on main.
+    private var promptAlertTitle: String {
+        switch pendingPrompt?.kind {
+        case .partial: "Part of this book could be read"
+        case .duplicate: "Duplicate book"
+        case nil: "Import"
+        }
+    }
+
+    private func promptMessage(_ prompt: PendingImportPrompt) -> String {
+        switch prompt.kind {
+        case .partial:
+            let problems = prompt.prepared.warnings.joined(separator: " ")
+            return "\u{201C}\(prompt.prepared.title)\u{201D} was only partly readable. \(problems) Import what parsed (\(prompt.prepared.chapters.count) chapter\(prompt.prepared.chapters.count == 1 ? "" : "s")), or cancel? (SPEC \u{00A7}12)"
+        case .duplicate(let existing, _, _):
+            return "\u{201C}\(prompt.prepared.title)\u{201D} looks like a book you already have (\(existing.title)). Replace it, keep both copies, or cancel (SPEC \u{00A7}7.4)."
+        }
+    }
+
+    /// Import flow (§7.1/§7.2/§7.4): prepare on the background actor,
+    /// offer a partial import when chapters were skipped (§12), then
+    /// duplicate-check (hash, then title/author) against the evolving
+    /// batch, then insert on main. Every file is processed exactly once;
+    /// failures are collected and reported together at the end instead
+    /// of overwriting each other.
     private func handleImportResult(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let error):
             importError = error.localizedDescription
         case .success(let urls):
-            guard !urls.isEmpty else { return }
-            isImporting = true
-            Task {
-                defer { isImporting = false }
-                for url in urls {
-                    do {
-                        let prepared = try await BookImporter().prepare(url: url)
-                        let identities = books.map {
-                            ExistingBookIdentity(hash: $0.fileHash, title: $0.title, author: $0.author)
-                        }
-                        switch DuplicateDetector.decide(
-                            existing: identities,
-                            candidateHash: prepared.fileHash,
-                            candidateTitle: prepared.title,
-                            candidateAuthor: prepared.author
-                        ) {
-                        case .none:
-                            BookInserter.insert(prepared, into: modelContext)
-                        case .duplicate(let index, let sameHash):
-                            // Surface one duplicate at a time; remaining files in
-                            // a multi-select still import after this resolves is
-                            // out of scope for this pass — the alert choice applies
-                            // to this file, then the loop continues.
-                            if books.indices.contains(index) {
-                                pendingDuplicate = PendingDuplicate(prepared: prepared, existing: books[index], sameHash: sameHash)
-                                // Give the user a moment with the alert; if they
-                                // cancel, the prepared files are simply orphaned
-                                // in the container (regenerable, §9).
-                                try? await Task.sleep(for: .seconds(0.5))
-                            } else {
-                                BookInserter.insert(prepared, into: modelContext)
-                            }
-                        }
-                    } catch {
-                        importError = error.localizedDescription
-                    }
+            beginImport(urls: urls)
+        }
+    }
+
+    /// Queues URLs (any route) and starts the drain loop if idle.
+    /// Safe to call while a batch is running: URLs append to the queue
+    /// and the running loop picks them up.
+    @MainActor
+    private func beginImport(urls: [URL]) {
+        let bookURLs = ImportRouteURLs.bookURLs(from: urls)
+        guard !bookURLs.isEmpty else { return }
+        importQueue.append(contentsOf: bookURLs)
+        guard !isImporting else { return }
+        isImporting = true
+        batchKnownBooks = books
+        batchPlanner = ImportBatchPlanner(existing: books.map {
+            ExistingBookIdentity(hash: $0.fileHash, title: $0.title, author: $0.author)
+        })
+        Task { @MainActor in
+            await runImportQueue()
+        }
+    }
+
+    @MainActor
+    private func runImportQueue() async {
+        var errors: [String] = []
+        while !importQueue.isEmpty {
+            let url = importQueue.removeFirst()
+            let prepared: PreparedBook
+            do {
+                prepared = try await BookImporter().prepare(url: url)
+            } catch {
+                // One bad file never loses the rest of the batch (§12).
+                errors.append(error.localizedDescription)
+                continue
+            }
+
+            if prepared.isPartialImport {
+                let decision = await askPrompt(kind: .partial, prepared: prepared)
+                guard decision == .importWhatParsed else {
+                    await BookImporter().discard(prepared)
+                    continue
+                }
+            }
+
+            let candidate = ImportCandidateIdentity(prepared: prepared)
+            let decision = batchPlanner.decision(for: candidate)
+            switch decision {
+            case .none:
+                let book = BookInserter.insert(prepared, into: modelContext)
+                batchPlanner.commit(candidate: candidate, decision: decision, choice: .keepBoth)
+                batchKnownBooks.append(book)
+            case .duplicate(let index, let sameHash):
+                guard batchKnownBooks.indices.contains(index) else {
+                    // Planner/library drift (should not happen): import as
+                    // new rather than lose the file.
+                    let book = BookInserter.insert(prepared, into: modelContext)
+                    batchPlanner.commit(candidate: candidate, decision: decision, choice: .keepBoth)
+                    batchKnownBooks.append(book)
+                    continue
+                }
+                let existing = batchKnownBooks[index]
+                let choice = await askPrompt(
+                    kind: .duplicate(existing: existing, existingIndex: index, sameHash: sameHash),
+                    prepared: prepared
+                )
+                switch choice {
+                case .replace:
+                    let book = BookInserter.insert(prepared, into: modelContext, replacing: existing)
+                    batchPlanner.commit(candidate: candidate, decision: decision, choice: .replace)
+                    batchKnownBooks[index] = book
+                case .keepBoth:
+                    let book = BookInserter.insert(prepared, into: modelContext)
+                    batchPlanner.commit(candidate: candidate, decision: decision, choice: .keepBoth)
+                    batchKnownBooks.append(book)
+                case .cancel, .importWhatParsed:
+                    await BookImporter().discard(prepared)
                 }
             }
         }
+        isImporting = false
+        if !errors.isEmpty {
+            importError = errors.joined(separator: "\n\n")
+        }
+    }
+
+    /// Shows one prompt and suspends the import loop until the user
+    /// answers — prompts for a multi-file batch resolve strictly
+    /// sequentially, in file order, with no timing hacks (#34).
+    @MainActor
+    private func askPrompt(kind: PendingImportPrompt.Kind, prepared: PreparedBook) async -> PromptDecision {
+        await withCheckedContinuation { (continuation: CheckedContinuation<PromptDecision, Never>) in
+            pendingPrompt = PendingImportPrompt(kind: kind, prepared: prepared)
+            promptBox.continuation = continuation
+        }
+    }
+
+    @MainActor
+    private func resolvePrompt(_ decision: PromptDecision) {
+        let continuation = promptBox.continuation
+        promptBox.continuation = nil
+        pendingPrompt = nil
+        continuation?.resume(returning: decision)
+    }
+
+    /// "Open in Quick Reader" URLs forwarded by RootView (§7.4).
+    @MainActor
+    private func consumeIncomingURLs() {
+        guard !incomingURLs.isEmpty else { return }
+        let urls = incomingURLs
+        incomingURLs = []
+        beginImport(urls: urls)
+    }
+
+    /// Drag-and-drop (§7.4): resolve each provider to a file URL, then
+    /// queue the books. Returns true when a drop was accepted at all.
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in providers {
+                if let url = await provider.droppedFileURL() {
+                    urls.append(url)
+                }
+            }
+            isDropTargeted = false
+            guard !urls.isEmpty else { return }
+            beginImport(urls: urls)
+        }
+        return true
+    }
+
+    /// Sweeps container files no Book record references (orphans from
+    /// crashes/cancelled imports, §12). Never runs mid-import, when a
+    /// prepared-but-not-yet-inserted file would look unreferenced.
+    @MainActor
+    private func purgeOrphanedBookFiles() {
+        guard !isImporting, pendingPrompt == nil else { return }
+        let referenced = Set(books.flatMap { book in
+            [book.sourceFileName, book.tokenCacheFileName].compactMap { $0 }
+        })
+        _ = BookImporter.purgeOrphanedFiles(referencedFileNames: referenced)
     }
 
     private var content: some View {
@@ -339,3 +508,21 @@ private func previewContainer() -> ModelContainer {
     .modelContainer(previewContainer())
 }
 #endif
+
+/// Holds the import loop's suspended prompt continuation so alert
+/// buttons (on the main actor) can resume it exactly once (§7.4, #34).
+@MainActor
+private final class PromptContinuationBox {
+    var continuation: CheckedContinuation<LibraryView.PromptDecision, Never>?
+}
+
+private extension NSItemProvider {
+    /// Resolves a dropped file provider to its file URL, if it has one.
+    func droppedFileURL() async -> URL? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
+            loadObject(ofClass: URL.self) { object, _ in
+                continuation.resume(returning: object as? URL)
+            }
+        }
+    }
+}

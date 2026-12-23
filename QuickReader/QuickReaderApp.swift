@@ -42,6 +42,11 @@ private struct RootView: View {
     @Query(sort: \Book.lastReadAt, order: .reverse) private var books: [Book]
     @AppStorage("lastBookID") private var lastBookID = ""
     @AppStorage("returnedToLibrary") private var returnedToLibrary = true
+    /// EPUB/PDF files handed to us by "Open in Quick Reader" (Mail /
+    /// Files / AirDrop, SPEC §7.4 #26), forwarded to LibraryView which
+    /// owns the import queue. Held here so a file that arrives while
+    /// the strip/reader is showing imports once Library appears.
+    @State private var pendingIncomingURLs: [URL] = []
 
     private var lastBook: Book? {
         if !lastBookID.isEmpty, let uuid = UUID(uuidString: lastBookID),
@@ -75,9 +80,18 @@ private struct RootView: View {
                 }
             } else {
                 NavigationStack {
-                    LibraryView()
+                    LibraryView(incomingURLs: $pendingIncomingURLs)
                 }
             }
+        }
+        // "Open in Quick Reader" from Mail/Files/AirDrop (§7.4, #26):
+        // CFBundleDocumentTypes in project.yml routes those files here.
+        // Switch to Library so the import (and any duplicate prompt)
+        // is visible; multiple files queue in arrival order.
+        .onOpenURL { url in
+            guard ImportRouteURLs.isBookURL(url) else { return }
+            pendingIncomingURLs.append(url)
+            returnedToLibrary = true
         }
     }
 }
