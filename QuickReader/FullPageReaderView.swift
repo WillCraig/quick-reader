@@ -224,23 +224,25 @@ public enum BlockPaginator {
 
     /// Splits blocks taller than one page into page-sized fragments
     /// (paragraphs/headings by tokens, verse by lines, tables by row
-    /// groups) so no page ever needs mid-word surgery (§5).
-    public static func fragment(_ blocks: [ContentBlock], width: Double, fontSize: Double, pageHeight: Double) -> [ContentBlock] {
+    /// groups) so no page ever needs mid-word surgery (§5). All
+    /// measuring uses the selected §10 font (`fontName`, #30) so pages
+    /// break where the rendered text actually wraps.
+    public static func fragment(_ blocks: [ContentBlock], width: Double, fontSize: Double, pageHeight: Double, fontName: String = "SF Pro") -> [ContentBlock] {
         var out: [ContentBlock] = []
         for block in blocks {
-            let height = BlockMeasurer.height(of: block, width: width, fontSize: fontSize, maxHeight: pageHeight)
+            let height = BlockMeasurer.height(of: block, width: width, fontSize: fontSize, maxHeight: pageHeight, fontName: fontName)
             guard height > pageHeight else { out.append(block); continue }
             switch block.kind {
             case .heading(let tokens):
-                out.append(contentsOf: fragmentText(tokens, isHeading: true, block: block, width: width, fontSize: fontSize, pageHeight: pageHeight))
+                out.append(contentsOf: fragmentText(tokens, isHeading: true, block: block, width: width, fontSize: fontSize, pageHeight: pageHeight, fontName: fontName))
             case .paragraph(let tokens):
-                out.append(contentsOf: fragmentText(tokens, isHeading: false, block: block, width: width, fontSize: fontSize, pageHeight: pageHeight))
+                out.append(contentsOf: fragmentText(tokens, isHeading: false, block: block, width: width, fontSize: fontSize, pageHeight: pageHeight, fontName: fontName))
             case .verse(let kind, let lines):
                 var start = 0
                 while start < lines.count {
                     var end = start + 1
                     while end < lines.count {
-                        let h = BlockMeasurer.height(of: ContentBlock(kind: .verse(kind: kind, lines: Array(lines[start...end])), tokenRange: block.tokenRange), width: width, fontSize: fontSize, maxHeight: .infinity)
+                        let h = BlockMeasurer.height(of: ContentBlock(kind: .verse(kind: kind, lines: Array(lines[start...end])), tokenRange: block.tokenRange), width: width, fontSize: fontSize, maxHeight: .infinity, fontName: fontName)
                         if h > pageHeight { break }
                         end += 1
                     }
@@ -256,7 +258,7 @@ public enum BlockPaginator {
                 while start < rows.count {
                     var end = start + 1
                     while end < rows.count {
-                        let h = BlockMeasurer.tableHeight(rows: Array(rows[start...end]), width: width, fontSize: fontSize)
+                        let h = BlockMeasurer.tableHeight(rows: Array(rows[start...end]), width: width, fontSize: fontSize, fontName: fontName)
                         if h > pageHeight { break }
                         end += 1
                     }
@@ -272,7 +274,7 @@ public enum BlockPaginator {
         return out
     }
 
-    private static func fragmentText(_ tokens: [Token], isHeading: Bool, block: ContentBlock, width: Double, fontSize: Double, pageHeight: Double) -> [ContentBlock] {
+    private static func fragmentText(_ tokens: [Token], isHeading: Bool, block: ContentBlock, width: Double, fontSize: Double, pageHeight: Double, fontName: String) -> [ContentBlock] {
         var out: [ContentBlock] = []
         var start = 0
         while start < tokens.count {
@@ -280,7 +282,7 @@ public enum BlockPaginator {
             while end < tokens.count {
                 let slice = Array(tokens[start...end])
                 let probe = ContentBlock(kind: isHeading ? .heading(slice) : .paragraph(slice), tokenRange: block.tokenRange)
-                if BlockMeasurer.height(of: probe, width: width, fontSize: fontSize, maxHeight: .infinity) > pageHeight { break }
+                if BlockMeasurer.height(of: probe, width: width, fontSize: fontSize, maxHeight: .infinity, fontName: fontName) > pageHeight { break }
                 end += 1
             }
             let slice = Array(tokens[start..<end])
@@ -297,8 +299,10 @@ public enum BlockPaginator {
 // MARK: - Block measurement (pagination heights)
 
 /// UIKit text measurement mirroring the SwiftUI render metrics
-/// (font size, 0.35 line spacing, 0.7 paragraph spacing, 20pt side
-/// insets handled by the caller's content width).
+/// (selected §10 font via `qrFont`, 0.35 line spacing, 0.7 paragraph
+/// spacing, 20pt side insets handled by the caller's content width).
+/// `fontName` defaults to "SF Pro" so pre-#30 call sites/tests keep
+/// compiling; production paging always passes the selected font (#30).
 enum BlockMeasurer {
     static let blockSpacing: Double = 14
 
@@ -321,18 +325,18 @@ enum BlockMeasurer {
         return ceil(rect.height)
     }
 
-    static func height(of block: ContentBlock, width: Double, fontSize: Double, maxHeight: Double) -> Double {
+    static func height(of block: ContentBlock, width: Double, fontSize: Double, maxHeight: Double, fontName: String = "SF Pro") -> Double {
         switch block.kind {
         case .heading(let tokens):
-            let font = UIFont.systemFont(ofSize: fontSize * 1.4, weight: .bold)
+            let font = qrFont(name: fontName, size: CGFloat(fontSize * 1.4), weight: .bold)
             return textHeight(tokens.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize * 1.4)
         case .paragraph(let tokens):
-            let font = UIFont.systemFont(ofSize: fontSize)
+            let font = qrFont(name: fontName, size: CGFloat(fontSize), weight: .regular)
             return textHeight(tokens.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize)
         case .verse(let kind, let lines):
             let font: UIFont = kind == "code"
                 ? UIFont.monospacedSystemFont(ofSize: fontSize * 0.9, weight: .regular)
-                : UIFont.systemFont(ofSize: fontSize)
+                : qrFont(name: fontName, size: CGFloat(fontSize), weight: .regular)
             var total = 0.0
             for line in lines {
                 total += textHeight(line.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize)
@@ -343,7 +347,7 @@ enum BlockMeasurer {
         case .table(let marker):
             let range = block.tableRowRange ?? 0..<marker.rows.count
             let rows = Array(marker.rows[range])
-            return tableHeight(rows: rows, width: width, fontSize: fontSize) + (marker.caption == nil ? 0 : fontSize * 1.6)
+            return tableHeight(rows: rows, width: width, fontSize: fontSize, fontName: fontName) + (marker.caption == nil ? 0 : fontSize * 1.6)
         }
     }
 
@@ -356,11 +360,11 @@ enum BlockMeasurer {
         return min(fitted, cap)
     }
 
-    static func tableHeight(rows: [[String]], width: Double, fontSize: Double) -> Double {
+    static func tableHeight(rows: [[String]], width: Double, fontSize: Double, fontName: String = "SF Pro") -> Double {
         guard !rows.isEmpty else { return fontSize * 2 }
         let columns = max(1, rows.map(\.count).max() ?? 1)
         let cellWidth = max(110, width / Double(columns)) - 12
-        let cellFont = UIFont.systemFont(ofSize: 13)
+        let cellFont = qrFont(name: fontName, size: 13, weight: .regular)
         var total = 0.0
         for row in rows {
             var rowHeight = 0.0
@@ -472,9 +476,19 @@ struct FlowLayout: Layout {
 private struct BlockContentView: View {
     var block: ContentBlock
     var fontSize: CGFloat
-    /// §10 page font (RUN 2 graft): applied to heading/paragraph/verse text.
+    /// §10 page font: applied to heading/paragraph/verse/table text and
+    /// (via BlockMeasurer in BlockPaginator) to pagination measurement.
     var fontName: String = "SF Pro"
     var textColorHex: String = ""
+
+    /// Theme text color (§10/#31) for every block element — tokens,
+    /// footnote daggers, captions, table cells. Empty hex (previews
+    /// only; ReaderView always passes the palette) falls back to the
+    /// dynamic label color.
+    private var themeTextColor: Color {
+        Color(uiColor(hex: textColorHex, fallback: .label))
+    }
+    private var themeSecondaryColor: Color { themeTextColor.opacity(0.65) }
     var highlightToken: Int?
     /// tokenIndex -> footnote text († segments).
     var footnoteByToken: [Int: String]
@@ -520,7 +534,7 @@ private struct BlockContentView: View {
                 HStack(spacing: 0) {
                     Text(token.text)
                         .font(tokenFont(base: font, token: token))
-                        .foregroundStyle(textColorHex.isEmpty ? Color.primary : Color(uiColor(hex: textColorHex, fallback: .label)))
+                        .foregroundStyle(themeTextColor)
                         .background(token.tokenIndex == highlightToken
                                     ? Color.yellow.opacity(0.45) : Color.clear)
                         .fixedSize(horizontal: true, vertical: false)
@@ -534,7 +548,7 @@ private struct BlockContentView: View {
                     if let note = footnoteByToken[token.tokenIndex] {
                         Text("†")
                             .font(font)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(themeSecondaryColor)
                             .fixedSize(horizontal: true, vertical: false)
                             .onTapGesture { onFootnote(note) }
                             .accessibilityLabel("Footnote") // [a11y #36]
@@ -565,15 +579,15 @@ private struct BlockContentView: View {
                     Text(placement.altText ?? "Image unavailable")
                         .font(.caption)
                 }
-                .foregroundStyle(.secondary)
+                .foregroundStyle(themeSecondaryColor)
                 .frame(maxWidth: .infinity, minHeight: 90)
-                .background(Color(uiColor: .secondarySystemBackground))
+                .background(themeTextColor.opacity(0.08))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
             if let alt = placement.altText, !alt.isEmpty, placement.data != nil {
                 Text(alt)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(themeSecondaryColor)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -585,10 +599,12 @@ private struct BlockContentView: View {
         let rows = Array(marker.rows[range])
         VStack(alignment: .leading, spacing: 6) {
             if let caption = marker.caption, !caption.isEmpty {
-                Text(caption).font(.system(size: fontSize * 0.85, weight: .semibold))
+                Text(caption)
+                    .font(Font(qrFont(name: fontName, size: fontSize * 0.85, weight: .semibold)))
+                    .foregroundStyle(themeTextColor)
             }
             if rows.isEmpty {
-                Text("[Table — no readable rows]").font(.caption).foregroundStyle(.secondary)
+                Text("[Table — no readable rows]").font(.caption).foregroundStyle(themeSecondaryColor)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
@@ -597,11 +613,12 @@ private struct BlockContentView: View {
                             GridRow {
                                 ForEach(rows[rowIndex].indices, id: \.self) { cellIndex in
                                     Text(rows[rowIndex][cellIndex])
-                                        .font(.system(size: 13, weight: isHeader ? .semibold : .regular))
+                                        .font(Font(qrFont(name: fontName, size: 13, weight: isHeader ? .semibold : .regular)))
+                                        .foregroundStyle(themeTextColor)
                                         .frame(minWidth: 110, alignment: .leading)
                                         .padding(6)
-                                        .background(isHeader ? Color(uiColor: .secondarySystemBackground) : Color.clear)
-                                        .border(Color.secondary.opacity(0.35), width: 0.5)
+                                        .background(isHeader ? themeTextColor.opacity(0.08) : Color.clear)
+                                        .border(themeTextColor.opacity(0.35), width: 0.5)
                                 }
                             }
                         }
@@ -642,13 +659,17 @@ struct FullPageReaderView: View {
     var chapterTitles: [String]
     var chapterIndex: Int
     var fontSize: CGFloat
-    /// §10/§11 page font + theme (RUN 2 merge graft from #57): consumed by
-    /// BlockContentView text + background. Pagination measurement still
-    /// uses system-font metrics (BlockMeasurer) — custom-font paging
-    /// precision is Wave-2 #30/#31 work.
+    /// §10/§11 page font + theme (#30/#31): BlockContentView rendering,
+    /// BlockMeasurer/BlockPaginator pagination measurement, and the page
+    /// background all consume these — changing font/theme re-paginates
+    /// (layout signature below includes fontName).
     var fontName: String = "SF Pro"
     var backgroundHex: String = ""
     var textColorHex: String = ""
+    /// §10 in-app brightness (#31): device-specific, not synced (§11),
+    /// so plain @AppStorage local defaults — never the system brightness.
+    @AppStorage("fullPageBrightness") private var fullPageBrightness = InAppBrightness.default
+    @State private var showsBrightness = false
     var isPaginated: Bool
     var highlightToken: Int?
     var onPositionChange: (Int) -> Void // tokenIndex within chapter
@@ -703,6 +724,15 @@ struct FullPageReaderView: View {
                     }
                 }
             }
+            // §10 in-app brightness (#31): dim overlay over the reading
+            // surface only (toolbar/panels stay readable); system
+            // brightness is never touched. Not in the layout signature —
+            // dimming must not re-paginate.
+            .overlay {
+                Color.black
+                    .opacity(InAppBrightness.overlayOpacity(forBrightness: fullPageBrightness))
+                    .allowsHitTesting(false)
+            }
             .task(id: signature) {
                 guard isPaginated else { return }
                 let measured = await measurePages(width: width, height: height)
@@ -736,6 +766,7 @@ struct FullPageReaderView: View {
                 }
             }
         }
+        if showsBrightness { brightnessPanel }
         if showsSearch { searchPanel }
         }
         .toolbar {
@@ -745,6 +776,8 @@ struct FullPageReaderView: View {
                 Button { showsSearch.toggle() } label: { Label("Search", systemImage: "magnifyingglass") }
                     .accessibilityHint("Search this book's text") // [a11y #36]
                     .accessibilityValue(showsSearch ? "Search panel open" : "Search panel closed") // [a11y #36]
+                Button { showsBrightness.toggle() } label: { Label("Brightness", systemImage: "sun.max") }
+                    .accessibilityLabel("Brightness")
                 Spacer()
                 if isPaginated, !pages.isEmpty {
                     Button { if currentPage > 0 { currentPage -= 1 } } label: {
@@ -800,17 +833,19 @@ struct FullPageReaderView: View {
         }
     }
 
-    /// Off-main measurement + fragmentation + greedy paging (§18).
+    /// Off-main measurement + fragmentation + greedy paging (§18), all
+    /// in the selected §10 font (#30).
     private func measurePages(width: Double, height: Double) async -> ([ContentBlock], [Range<Int>]) {
         let blocks: [ContentBlock] = content.blocks
         let fontSizeValue: Double = Double(fontSize)
         let pageHeight: Double = Double(height)
         let contentWidth: Double = width
+        let selectedFont = fontName
         return await Task.detached(priority: .utility) { () -> ([ContentBlock], [Range<Int>]) in
             let fragments: [ContentBlock] = BlockPaginator.fragment(
-                blocks, width: contentWidth, fontSize: fontSizeValue, pageHeight: pageHeight)
+                blocks, width: contentWidth, fontSize: fontSizeValue, pageHeight: pageHeight, fontName: selectedFont)
             let heights: [Double] = fragments.map { block in
-                BlockMeasurer.height(of: block, width: contentWidth, fontSize: fontSizeValue, maxHeight: pageHeight)
+                BlockMeasurer.height(of: block, width: contentWidth, fontSize: fontSizeValue, maxHeight: pageHeight, fontName: selectedFont)
             }
             let pages: [Range<Int>] = BlockPaginator.pages(
                 blockHeights: heights, pageHeight: pageHeight, spacing: BlockMeasurer.blockSpacing)
@@ -837,7 +872,9 @@ struct FullPageReaderView: View {
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
-        .background(Color(uiColor: .systemBackground))
+        // §10 theme background (#31): paginated pages must not fall back
+        // to the system background behind light/dark/other themes.
+        .background(backgroundHex.isEmpty ? Color.clear : Color(uiColor(hex: backgroundHex, fallback: .systemBackground)))
     }
 
     // MARK: Continuous scroll (§5 alternative per book)
@@ -949,6 +986,26 @@ struct FullPageReaderView: View {
     }
 
     // MARK: TOC + search (§5)
+
+    /// §10 in-app brightness panel (#31): local @AppStorage value,
+    /// clamped by `InAppBrightness`; affects the dim overlay only.
+    private var brightnessPanel: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "sun.min")
+            Slider(value: Binding(
+                get: { fullPageBrightness },
+                set: { fullPageBrightness = InAppBrightness.clamped($0) }
+            ), in: InAppBrightness.minimum...InAppBrightness.maximum, step: 0.05)
+                .accessibilityLabel("Brightness")
+                .accessibilityValue("\(Int(InAppBrightness.clamped(fullPageBrightness) * 100))%")
+            Image(systemName: "sun.max")
+            Text("\(Int(InAppBrightness.clamped(fullPageBrightness) * 100))%")
+                .font(.caption).foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .padding()
+        .background(Color(uiColor: .secondarySystemBackground))
+    }
 
     private var tocSheet: some View {
         NavigationStack {
