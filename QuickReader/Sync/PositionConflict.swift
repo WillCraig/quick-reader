@@ -15,19 +15,13 @@ import RsvpEngine
 //  a. Further + newer + session ≥ 30 s  -> further position wins (rule path).
 //  b. Further + older (nearer is newer) -> newer timestamp wins, i.e. nearer,
 //     regardless of either session length (fallback path).
-//  c. Further + newer + session < 30 s  -> "otherwise newest timestamp wins",
-//     and the newest entry *is* the further one, so further wins via the
-//     fallback path. This is the literal reading of the sentence.
-//
-// Ambiguity flagged for the coordinator (see SYNC.md): under the literal
-// reading (c) the ≥ 30 s clause never changes the outcome — whenever the
-// further entry is newer it wins anyway as "newest", and whenever it is not
-// newer it loses anyway. The alternative reading gives the clause teeth:
-// "further wins only if newer AND ≥ 30 s; otherwise the nearer entry wins",
-// which would flip case (c) to nearer (a short session that jumped far
-// ahead is treated like the accidental open §9 wants to guard against).
-// The code below keeps the two paths distinct (`reason`) so flipping (c)
-// later is a one-line change in `resolve` plus its pinned test.
+//  c'. Further + newer + session < 30 s -> nearer (existing) position wins,
+//     even though the further entry has the newest timestamp. This is the
+//     decided reading (SPEC §9 case (c′), issue #16): it gives the ≥ 30 s
+//     clause teeth — a short session that jumped far ahead is treated like
+//     the accidental open §9 wants to guard against — whereas the former
+//     literal reading (c) let the further entry win via the fallback anyway,
+//     so the clause never changed the outcome.
 
 /// One side's copy of a book position, with the metadata §9 needs.
 public struct PositionSnapshot: Codable, Equatable, Sendable {
@@ -55,9 +49,12 @@ public enum PositionSide: String, Codable, Sendable {
 public enum PositionResolutionReason: String, Codable, Sendable {
     /// Further position, strictly newer timestamp, session ≥ 30 s (SPEC §9 main clause).
     case furtherNewerAndSessionAtLeast30Seconds
+    /// Case (c′) (SPEC §9 clarified, issue #16): further position is strictly
+    /// newer but its session played < 30 s, so the nearer (existing) position
+    /// wins despite the further entry's newer timestamp.
+    case nearerWinsFurtherNewerButSessionUnder30Seconds
     /// "Otherwise newest timestamp wins" (§9 fallback). Covers equal-position
-    /// metadata resolution and case (c) above, where the fallback winner is
-    /// the further position despite a < 30 s session.
+    /// metadata resolution and case (b) above, where the further entry is older.
     case newestTimestampWins
     /// Positions and timestamps both equal: prefer the further position so a
     /// same-instant write does not move the reader backwards.
@@ -141,9 +138,18 @@ public enum PositionConflictResolver {
             return resolution(winner: furtherSide, reason: .furtherNewerAndSessionAtLeast30Seconds)
         }
 
-        // §9 fallback: newest timestamp wins. Note case (c): further + newer
-        // + < 30 s lands here and still returns the further entry, because
-        // it is the newest. See the ambiguity note at the top of this file.
+        // Case (c′) (SPEC §9 clarified, issue #16): further + strictly newer
+        // but session < 30 s (the main clause above failed) -> nearer wins,
+        // even though the further entry has the newest timestamp.
+        if further.updatedAt > nearer.updatedAt {
+            return resolution(
+                winner: nearerSide,
+                reason: .nearerWinsFurtherNewerButSessionUnder30Seconds
+            )
+        }
+
+        // §9 fallback: newest timestamp wins (case (b): further is older,
+        // so this returns the nearer entry).
         if further.updatedAt != nearer.updatedAt {
             return resolution(
                 winner: further.updatedAt > nearer.updatedAt ? furtherSide : nearerSide,

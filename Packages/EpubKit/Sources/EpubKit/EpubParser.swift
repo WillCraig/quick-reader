@@ -19,6 +19,14 @@ public enum EpubParser {
     public static func parse(data: Data, fileName: String = "book.epub") throws -> EpubBook {
         guard !data.isEmpty else { throw EpubError.emptyFile(file: fileName) }
         let archive = try ZipArchive(data: data, fileName: fileName)
+
+        // --- DRM (SPEC §1 non-goal) ---------------------------------------
+        // A DRM EPUB carries META-INF/encryption.xml (Adobe/Mobisystems
+        // lock its chapters, so without this check it would only fail
+        // later as "no chapters parsed"). Name the real problem up front.
+        if Self.isDRMProtected(archive: archive) {
+            throw EpubError.drmProtected(file: fileName)
+        }
         var warnings: [String] = []
 
         // --- container + OPF ------------------------------------------
@@ -79,6 +87,10 @@ public enum EpubParser {
         }
         var spineDocuments: [SpineDocument] = []
         for (spineIndex, spineItem) in opf.spine.enumerated() {
+            // Non-linear spine items (linear="no") are auxiliary pages —
+            // cover, title page, in-book TOC — outside the reading order.
+            // They are never chapters, however much text they carry.
+            guard spineItem.linear else { continue }
             guard let item = opf.manifestById[spineItem.idref] else {
                 warnings.append("A spine entry (\(spineItem.idref)) has no matching file in the manifest and was skipped.")
                 continue
@@ -184,13 +196,31 @@ public enum EpubParser {
             let title = titleByHref[document.href]
                 ?? document.headingTitle
                 ?? "Chapter \(retainedIndex + 1)"
+            let count = tokens.count
+            let placements = document.result.images.map {
+                ImagePlacement(chapterIndex: retainedIndex,
+                               tokenIndex: min($0.tokenIndex, count),
+                               href: $0.href, altText: $0.altText)
+            }
+            let verses = document.result.verseBlocks.compactMap { block -> VerseBlockRef? in
+                let lines = block.lines.compactMap { line -> VerseLineSpan? in
+                    let start = min(line.start, count), end = min(line.end, count)
+                    return end > start ? VerseLineSpan(startToken: start, endToken: end) : nil
+                }
+                guard !lines.isEmpty else { return nil }
+                return VerseBlockRef(chapterIndex: retainedIndex,
+                                     startTokenIndex: min(block.startTokenIndex, count),
+                                     kind: block.kind, lines: lines)
+            }
             chapters.append(EpubChapter(
                 index: retainedIndex,
                 title: title,
                 href: document.href,
                 tokens: tokens,
                 text: document.result.text,
-                imageHrefs: document.result.imageHrefs))
+                imageHrefs: document.result.imageHrefs,
+                imagePlacements: placements,
+                verseBlocks: verses))
         }
 
         // --- footnotes: anchor definitions at their references ------------
@@ -250,7 +280,24 @@ public enum EpubParser {
         for document in walked {
             for table in document.result.tables {
                 let mapped = mapPosition(spineIndex: table.spineIndex, tokenIndex: table.tokenIndex)
-                tableRefs.append(TableRef(chapterIndex: mapped.chapterIndex, tokenIndex: mapped.tokenIndex))
+                tableRefs.append(TableRef(chapterIndex: mapped.chapterIndex, tokenIndex: mapped.tokenIndex,
+                                          rows: table.rows, caption: table.caption))
+            }
+        }
+
+        // --- placed image bytes (issue #19) -------------------------------
+        // Only hrefs referenced from retained chapter bodies are loaded;
+        // the rest of the manifest stays metadata-only (§7.1 step 5).
+        var imageDataByHref: [String: Data] = [:]
+        var warnedHrefs: Set<String> = []
+        for chapter in chapters {
+            for placement in chapter.imagePlacements where imageDataByHref[placement.href] == nil && !warnedHrefs.contains(placement.href) {
+                do {
+                    imageDataByHref[placement.href] = try archive.data(forBookPath: placement.href)
+                } catch let error as EpubError {
+                    warnings.append(error.message + " That image will show its caption instead.")
+                    warnedHrefs.insert(placement.href)
+                }
             }
         }
 
@@ -276,7 +323,8 @@ public enum EpubParser {
             images: images,
             coverData: coverData,
             toc: toc,
-            warnings: warnings)
+            warnings: warnings,
+            imageDataByHref: imageDataByHref)
     }
 
     /// Parses an EPUB file at `url`. Read failures are plain-language
@@ -289,6 +337,17 @@ public enum EpubParser {
             throw EpubError.unreadableFile(path: url.path, detail: error.localizedDescription)
         }
         return try parse(data: data, fileName: url.lastPathComponent.isEmpty ? "book.epub" : url.lastPathComponent)
+    }
+
+    /// True when the archive declares encrypted (DRM) content: an
+    /// `encryption.xml` entry under `META-INF/` (case-insensitive; zip
+    /// entry names vary by producer).
+    private static func isDRMProtected(archive: ZipArchive) -> Bool {
+        archive.entryNames.contains { name in
+            let lowered = name.lowercased()
+            return lowered == "meta-inf/encryption.xml"
+                || (lowered.hasPrefix("meta-inf/") && lowered.hasSuffix("/encryption.xml"))
+        }
     }
 
     /// Spine items that are chapter documents (XHTML/HTML/XML). Image and
