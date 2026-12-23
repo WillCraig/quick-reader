@@ -443,17 +443,19 @@ struct ImporterFailureTests {
 
         _ = try write(Data("x".utf8), named: "kept.epub", in: dir)
         _ = try write(Data("x".utf8), named: "kept.epub.tokens.json", in: dir)
+        _ = try write(Data("x".utf8), named: "kept.epub.searchindex.json", in: dir)
         _ = try write(Data("x".utf8), named: "orphan.pdf", in: dir)
         _ = try write(Data("x".utf8), named: "orphan.epub.tokens.json", in: dir)
+        _ = try write(Data("x".utf8), named: "orphan.searchindex.json", in: dir)
         _ = try write(Data("x".utf8), named: "orphan.txt", in: dir)
         _ = try write(Data("x".utf8), named: "unrelated.xyz", in: dir)
 
         let removed = BookImporter.purgeOrphanedFiles(
-            referencedFileNames: ["kept.epub", "kept.epub.tokens.json"],
+            referencedFileNames: ["kept.epub", "kept.epub.tokens.json", "kept.epub.searchindex.json"],
             directory: dir
         )
-        #expect(removed == ["orphan.epub.tokens.json", "orphan.pdf", "orphan.txt"])
-        #expect(directoryContents(dir).sorted() == ["kept.epub", "kept.epub.tokens.json", "unrelated.xyz"])
+        #expect(removed == ["orphan.epub.tokens.json", "orphan.pdf", "orphan.searchindex.json", "orphan.txt"])
+        #expect(directoryContents(dir).sorted() == ["kept.epub", "kept.epub.searchindex.json", "kept.epub.tokens.json", "unrelated.xyz"])
     }
 
     // MARK: minimal EPUB fixture (STORE zip, built in code)

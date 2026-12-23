@@ -425,7 +425,13 @@ public actor BookImporter {
         if sniffsAsPDF(data) { return "pdf" }
         if sniffsAsEPUB(data) { return "epub" }
         if let format = TextBookFormat.fromExtension(lower) {
-            return format == .markdown && lower == "markdown" ? "markdown" : format.canonicalExtension
+            // Keep the arrived spelling for Markdown (md vs markdown);
+            // htm canonicalises to html.
+            switch format {
+            case .markdown: return lower == "markdown" ? "markdown" : "md"
+            case .txt: return "txt"
+            case .html: return "html"
+            }
         }
         return TextBookParser.sniffFormat(data: data)?.canonicalExtension
     }
@@ -439,6 +445,10 @@ public actor BookImporter {
             tokenCacheFileName: prepared.tokenCacheFileName,
             directory: directory
         )
+        // The persisted full-text index (§9) sits beside the cache;
+        // a declined import must not litter it either.
+        try? FileManager.default.removeItem(
+            at: directory.appendingPathComponent(prepared.searchIndexFileName))
     }
 
     public static func removeFiles(sourceFileName: String?, tokenCacheFileName: String?, directory: URL) {
@@ -462,7 +472,8 @@ public actor BookImporter {
             guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf")
                 || lower.hasSuffix(".txt") || lower.hasSuffix(".md")
                 || lower.hasSuffix(".markdown") || lower.hasSuffix(".html")
-                || lower.hasSuffix(".htm") || lower.hasSuffix(".tokens.json") else { continue }
+                || lower.hasSuffix(".htm") || lower.hasSuffix(".tokens.json")
+                || lower.hasSuffix(".searchindex.json") else { continue }
             if (try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))) != nil {
                 removed.append(name)
             }

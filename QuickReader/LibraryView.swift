@@ -378,8 +378,14 @@ struct LibraryView: View {
     @MainActor
     private func purgeOrphanedBookFiles() {
         guard !isImporting, pendingPrompt == nil else { return }
-        let referenced = Set(books.flatMap { book in
-            [book.sourceFileName, book.tokenCacheFileName].compactMap { $0 }
+        let referenced = Set(books.flatMap { book -> [String] in
+            var names = [book.sourceFileName, book.tokenCacheFileName].compactMap { $0 }
+            // Live books' persisted search indexes (§9) are referenced
+            // too, or the orphan sweep would delete them.
+            if let cacheName = book.tokenCacheFileName {
+                names.append(BookImporter.searchIndexFileName(forTokenCacheFileName: cacheName))
+            }
+            return names
         })
         _ = BookImporter.purgeOrphanedFiles(referencedFileNames: referenced)
     }
