@@ -1,11 +1,322 @@
+import CoreGraphics
 import RsvpEngine
 import SwiftUI
 import UIKit
 
-// Teleprompter (SPEC §6): continuous smooth scroll, current line anchored,
-// speed in wpm using the same pacing average (no per-word pauses), tap =
-// pause. Position shared approximately (§6) via scroll fraction ->
-// character offset -> token lookup.
+// Teleprompter (SPEC §6): continuous smooth scroll, current token anchored at
+// anchor height, tap = pause, same position model as RSVP/Full Page (§4.2).
+//
+// Sync model (issue #25): the playhead is a fractional *token* position in
+// the shared BookPosition(chapterIndex, tokenIndex) stream — never a scroll
+// fraction. Each token has a "flow Y": its layout line's top plus its
+// intra-line progress (glyph X / line width × line height). Flow Y is
+// strictly increasing across tokens (including within a line), so
+// token -> anchored scroll offset -> token at anchor is an exact round trip
+// for every token, and a manual scrub derives the exact token from the
+// anchor point. Scroll positions are derived from the playhead, never the
+// other way round during playback/pause/entry.
+//
+// Pacing (§4.3 via SessionPacer, §6 "minus per-word pauses"): playback
+// timing comes from TeleprompterPacer, which wraps the shared SessionPacer
+// (same wpm snapping, ramp-in/resume ramp, smart multipliers) but drops the
+// paragraph blank beat and scrolls continuously between token anchors
+// instead of dwelling word-by-word. There is no private timer formula.
+//
+// ReaderView contract (unchanged, ReaderView.swift not edited here):
+//   - `startTokenIndex` is the shared position.tokenIndex captured when
+//     entering teleprompter mode (teleStartToken); the view is `.id`-keyed
+//     by chapter+start, so entry recreates it anchored on that exact token.
+//   - `onPositionApprox` is the shared-position callback (ReaderView's
+//     setPosition normalizes via RsvpCursor). It is now exact, not
+//     approximate, despite the legacy name kept for call-site compatibility.
+//     `onPositionChange` is an optional preferred alias for future wiring.
+//   - `wpm` is ReaderView's pacer.wpm (already snapped, live via its
+//     controls). Smart-pacing/ramp toggles are read from the same
+//     @AppStorage keys ReaderView uses unless `pacingConfig` is injected.
+
+// MARK: - Pure sync logic (§4.2/§6)
+
+/// Mapping between token indexes and vertical scroll offsets at the anchor.
+/// All functions are pure over a `tokenFlowY` array parallel to the chapter
+/// tokens (see flowY(lineY:glyphX:lineHeight:containerWidth:topPadding:)).
+public enum TeleprompterSync {
+    /// Anchor height as a fraction of viewport height (§6 "current line
+    /// kept at anchor height"; upper-third prompt line).
+    public static let anchorFraction: CGFloat = 0.35
+
+    public static func anchorY(viewportHeight: CGFloat, anchorFraction: CGFloat = TeleprompterSync.anchorFraction) -> CGFloat {
+        max(0, viewportHeight * anchorFraction)
+    }
+
+    /// Content padding above the first line so token 0 can sit at the anchor.
+    public static func topPadding(viewportHeight: CGFloat, anchorFraction: CGFloat = TeleprompterSync.anchorFraction) -> CGFloat {
+        anchorY(viewportHeight: viewportHeight, anchorFraction: anchorFraction)
+    }
+
+    /// Content padding below the last line so the last token can reach the
+    /// anchor (plus one line of slack so the anchored offset is never
+    /// clamped short of the last token's flow Y).
+    public static func bottomPadding(viewportHeight: CGFloat, lineHeight: CGFloat, anchorFraction: CGFloat = TeleprompterSync.anchorFraction) -> CGFloat {
+        max(0, viewportHeight - anchorY(viewportHeight: viewportHeight, anchorFraction: anchorFraction)) + max(0, lineHeight)
+    }
+
+    public static func maxOffsetY(contentHeight: CGFloat, viewportHeight: CGFloat) -> CGFloat {
+        max(0, contentHeight - viewportHeight)
+    }
+
+    /// Flow Y for one token from its layout line: line top + intra-line
+    /// progress. Strictly increasing in token order for real laid-out text:
+    /// within a line glyph X increases; across lines the next line top is a
+    /// full line height below, past any intra-line fraction (< 1.0).
+    public static func flowY(lineY: CGFloat, glyphX: CGFloat, lineHeight: CGFloat, containerWidth: CGFloat, topPadding: CGFloat) -> CGFloat {
+        let fraction = containerWidth > 0 ? min(max(glyphX / containerWidth, 0), 1) : 0
+        return topPadding + lineY + fraction * max(0, lineHeight)
+    }
+
+    /// Scroll offset that places `tokenIndex`'s flow Y exactly at the anchor,
+    /// clamped to the scrollable range. With top/bottom padding as above,
+    /// no token clamps short of its anchor position.
+    public static func anchoredOffsetY(
+        forToken tokenIndex: Int,
+        tokenFlowY: [CGFloat],
+        viewportHeight: CGFloat,
+        contentHeight: CGFloat,
+        anchorFraction: CGFloat = TeleprompterSync.anchorFraction
+    ) -> CGFloat {
+        guard !tokenFlowY.isEmpty else { return 0 }
+        let clamped = min(max(tokenIndex, 0), tokenFlowY.count - 1)
+        let desired = tokenFlowY[clamped] - anchorY(viewportHeight: viewportHeight, anchorFraction: anchorFraction)
+        return min(max(desired, 0), maxOffsetY(contentHeight: contentHeight, viewportHeight: viewportHeight))
+    }
+
+    /// Scroll offset for a fractional token playhead (linear interpolation
+    /// between neighbouring token flow Ys), clamped like anchoredOffsetY.
+    public static func offsetY(
+        forPlayhead playhead: Double,
+        tokenFlowY: [CGFloat],
+        viewportHeight: CGFloat,
+        contentHeight: CGFloat,
+        anchorFraction: CGFloat = TeleprompterSync.anchorFraction
+    ) -> CGFloat {
+        guard !tokenFlowY.isEmpty else { return 0 }
+        let last = tokenFlowY.count - 1
+        let clampedPlayhead = min(max(playhead, 0), Double(last))
+        let floorIndex = min(Int(clampedPlayhead.rounded(.down)), last)
+        let y: CGFloat
+        if floorIndex >= last {
+            y = tokenFlowY[last]
+        } else {
+            let fraction = CGFloat(clampedPlayhead - Double(floorIndex))
+            y = tokenFlowY[floorIndex] + fraction * (tokenFlowY[floorIndex + 1] - tokenFlowY[floorIndex])
+        }
+        let desired = y - anchorY(viewportHeight: viewportHeight, anchorFraction: anchorFraction)
+        return min(max(desired, 0), maxOffsetY(contentHeight: contentHeight, viewportHeight: viewportHeight))
+    }
+
+    /// Token at an absolute anchor-point Y in content coordinates: the last
+    /// token whose flow Y is at or above the point. This is the exact
+    /// inverse of anchoredOffsetY (for offsets produced by it) and the
+    /// deterministic scrub rule for arbitrary offsets.
+    public static func tokenIndex(atAnchorContentY anchorContentY: CGFloat, tokenFlowY: [CGFloat]) -> Int? {
+        guard !tokenFlowY.isEmpty else { return nil }
+        if anchorContentY <= tokenFlowY[0] { return 0 }
+        var low = 0
+        var high = tokenFlowY.count - 1
+        var answer = 0
+        while low <= high {
+            let mid = (low + high) / 2
+            if tokenFlowY[mid] <= anchorContentY {
+                answer = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return answer
+    }
+
+    /// Token index for a fractional playhead (floor, clamped).
+    public static func tokenIndex(forPlayhead playhead: Double, tokenCount: Int) -> Int? {
+        guard tokenCount > 0 else { return nil }
+        return min(max(Int(playhead.rounded(.down)), 0), tokenCount - 1)
+    }
+}
+
+// MARK: - Pacing (§4.3 SessionPacer, minus blank beat per §6)
+
+/// Teleprompter timing on top of the shared SessionPacer: identical wpm
+/// snapping, ramp-in/resume ramp, and smart-pacing multipliers (§4.3), but
+/// each token's duration excludes the paragraph blank beat (§6: same pacing
+/// model minus per-word pauses — scroll flows continuously). Consuming a
+/// duration advances the SessionPacer counter exactly once per token, same
+/// as RSVP.
+public struct TeleprompterPacer: Sendable {
+    public private(set) var pacer: SessionPacer
+    private var lastConsumedSessionIndex: Int?
+    private var lastConsumedRampLength: Int?
+
+    public init(wpm: Int, config: PacingConfig = PacingConfig()) {
+        pacer = SessionPacer(wpm: Pacing.snappedWpm(wpm), config: config)
+    }
+
+    public var wpm: Int { pacer.wpm }
+    public var config: PacingConfig { pacer.config }
+
+    /// Seconds to traverse `token` at the anchor (word duration only).
+    public mutating func consumeWordDurationSeconds(for token: Token) -> Double {
+        lastConsumedSessionIndex = pacer.sessionIndex
+        lastConsumedRampLength = pacer.rampLength
+        let durationMs = pacer.duration(for: token) - Pacing.blankBeatMs(for: token, config: pacer.config)
+        return max(0.0001, durationMs / 1000.0)
+    }
+
+    /// Word duration without consuming: the upcoming token by default, or
+    /// the last consumed token (for rescaling mid-token on a live rate
+    /// change) when `useLastConsumed` is true.
+    public func peekWordDurationSeconds(
+        for token: Token,
+        useLastConsumed: Bool = false,
+        wpm overrideWpm: Int? = nil,
+        config overrideConfig: PacingConfig? = nil
+    ) -> Double {
+        let sessionIndex = (useLastConsumed ? lastConsumedSessionIndex : nil) ?? pacer.sessionIndex
+        let rampLength = (useLastConsumed ? lastConsumedRampLength : nil) ?? pacer.rampLength
+        let ms = Pacing.wordDurationMs(
+            for: token,
+            wpm: overrideWpm ?? pacer.wpm,
+            config: overrideConfig ?? pacer.config,
+            sessionIndex: sessionIndex,
+            rampLength: rampLength
+        )
+        return max(0.0001, ms / 1000.0)
+    }
+
+    public mutating func setRate(wpm: Int, config: PacingConfig) {
+        pacer.wpm = Pacing.snappedWpm(wpm)
+        pacer.config = config
+    }
+
+    /// Resume-from-pause: 5-word re-ramp (§4.3).
+    public mutating func resume() { pacer.resume() }
+
+    /// Fresh session start: 10-word ramp-in (§4.3).
+    public mutating func restart() { pacer.restart() }
+}
+
+// MARK: - Playback playhead (fractional token position)
+
+/// Drives the fractional token playhead from real elapsed time using
+/// TeleprompterPacer durations, one consumed duration per token entered.
+/// `currentTokenIndex` is the exact shared position token at any moment;
+/// the fractional part interpolates the scroll offset between token anchors.
+public struct TeleprompterPlayback: Sendable {
+    public private(set) var tokens: [Token]
+    public private(set) var currentTokenIndex: Int
+    public private(set) var isAtEnd: Bool
+    private var pacer: TeleprompterPacer
+    private var elapsedInCurrentToken: Double = 0
+    private var currentDuration: Double?
+
+    public init(tokens: [Token], startTokenIndex: Int, pacer: TeleprompterPacer) {
+        self.tokens = tokens
+        self.pacer = pacer
+        currentTokenIndex = tokens.isEmpty ? 0 : min(max(startTokenIndex, 0), tokens.count - 1)
+        isAtEnd = tokens.isEmpty
+    }
+
+    public var wpm: Int { pacer.wpm }
+    public var config: PacingConfig { pacer.config }
+
+    /// Fractional token position, clamped for offset interpolation.
+    public var playhead: Double {
+        guard !tokens.isEmpty else { return 0 }
+        return min(Double(currentTokenIndex) + progressInCurrentToken, Double(tokens.count - 1))
+    }
+
+    public var progressInCurrentToken: Double {
+        guard let currentDuration, currentDuration > 0 else { return 0 }
+        return min(max(elapsedInCurrentToken / currentDuration, 0), 1)
+    }
+
+    private mutating func durationForCurrentToken() -> Double {
+        if let currentDuration { return currentDuration }
+        guard tokens.indices.contains(currentTokenIndex) else { return 0.0001 }
+        let duration = pacer.consumeWordDurationSeconds(for: tokens[currentTokenIndex])
+        currentDuration = duration
+        return duration
+    }
+
+    /// Advances by `dt` seconds. Returns the token landed on if a token
+    /// boundary was crossed during this advance (last one crossed), else nil.
+    @discardableResult
+    public mutating func advance(bySeconds dt: Double) -> Int? {
+        guard !tokens.isEmpty, !isAtEnd, dt > 0 else { return nil }
+        elapsedInCurrentToken += dt
+        var landed: Int?
+        while elapsedInCurrentToken >= durationForCurrentToken() {
+            if currentTokenIndex >= tokens.count - 1 {
+                isAtEnd = true
+                elapsedInCurrentToken = currentDuration ?? elapsedInCurrentToken
+                landed = currentTokenIndex
+                break
+            }
+            elapsedInCurrentToken -= currentDuration ?? 0
+            currentTokenIndex += 1
+            currentDuration = nil
+            landed = currentTokenIndex
+        }
+        return landed
+    }
+
+    /// Jumps the playhead to an exact token (entry anchor, external jump, or
+    /// manual-scrub derivation). Does not reset the pacer counter; a
+    /// following play transition applies the §4.3 resume ramp.
+    public mutating func seek(to tokenIndex: Int) {
+        guard !tokens.isEmpty else { return }
+        currentTokenIndex = min(max(tokenIndex, 0), tokens.count - 1)
+        elapsedInCurrentToken = 0
+        currentDuration = nil
+        isAtEnd = false
+    }
+
+    /// Pause -> play: restart the current token under the resume ramp (§4.3).
+    public mutating func resume() {
+        pacer.resume()
+        elapsedInCurrentToken = 0
+        currentDuration = nil
+        if !tokens.isEmpty { isAtEnd = false }
+    }
+
+    /// Fresh-session restart of the pacer counter (current token kept).
+    public mutating func restart() {
+        pacer.restart()
+        elapsedInCurrentToken = 0
+        currentDuration = nil
+        if !tokens.isEmpty { isAtEnd = false }
+    }
+
+    /// Live speed/config change (§4.3 "playback never stutters on change"):
+    /// preserves the fraction of the current token already traversed and
+    /// rescales its remaining time at the new rate.
+    public mutating func updateRate(wpm: Int, config: PacingConfig) {
+        let newWpm = Pacing.snappedWpm(wpm)
+        guard newWpm != pacer.wpm || config != pacer.config else { return }
+        if let duration = currentDuration, duration > 0,
+           tokens.indices.contains(currentTokenIndex) {
+            let fraction = elapsedInCurrentToken / duration
+            let newDuration = pacer.peekWordDurationSeconds(
+                for: tokens[currentTokenIndex], useLastConsumed: true, wpm: newWpm, config: config
+            )
+            pacer.setRate(wpm: newWpm, config: config)
+            currentDuration = newDuration
+            elapsedInCurrentToken = fraction * newDuration
+        } else {
+            pacer.setRate(wpm: newWpm, config: config)
+        }
+    }
+}
+
+// MARK: - SwiftUI view
 
 struct TeleprompterView: View {
     var tokens: [Token]
@@ -13,21 +324,52 @@ struct TeleprompterView: View {
     var startTokenIndex: Int
     var wpm: Int
     var fontSize: CGFloat
+    /// Shared-position callback (now exact; legacy name kept for the
+    /// ReaderView call site). ReaderView normalizes via RsvpCursor.
     var onPositionApprox: (BookPosition) -> Void
+    /// Optional injected pacing config; nil reads the same @AppStorage
+    /// smartPacing/rampIn keys ReaderView uses. Additive, defaulted so the
+    /// existing ReaderView call site compiles unchanged.
+    var pacingConfig: PacingConfig? = nil
+    /// Optional preferred exact-position callback; when set it supersedes
+    /// `onPositionApprox`. Additive/defaulted for call-site compatibility.
+    var onPositionChange: ((BookPosition) -> Void)? = nil
+
+    @AppStorage("smartPacing") private var smartPacing = true
+    @AppStorage("rampIn") private var rampIn = true
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var isPlaying = false
+    @State private var currentTokenIndex = 0
+
+    private var effectiveConfig: PacingConfig {
+        pacingConfig ?? PacingConfig(smartPacing: smartPacing, rampInEnabled: rampIn)
+    }
+
+    private func reportPosition(token: Int) {
+        let position = BookPosition(chapterIndex: chapterIndex, tokenIndex: token)
+        if let onPositionChange {
+            onPositionChange(position)
+        } else {
+            onPositionApprox(position)
+        }
+    }
 
     var body: some View {
         TeleprompterScrollView(
             tokens: tokens,
+            chapterIndex: chapterIndex,
             startTokenIndex: startTokenIndex,
             wpm: wpm,
             fontSize: fontSize,
+            pacingConfig: effectiveConfig,
             isPlaying: isPlaying,
-            onTapPause: { isPlaying.toggle() },
-            onPositionApproxToken: { token in
-                onPositionApprox(BookPosition(chapterIndex: chapterIndex, tokenIndex: token))
-            }
+            onTokenChange: { token in
+                currentTokenIndex = token
+                reportPosition(token: token)
+            },
+            onTogglePause: { isPlaying.toggle() },
+            onPause: { isPlaying = false }
         )
         .overlay(alignment: .top) {
             HStack {
@@ -36,146 +378,435 @@ struct TeleprompterView: View {
                     .padding(.horizontal, 10).padding(.vertical, 5)
                     .background(.ultraThinMaterial, in: Capsule())
                 Spacer()
+                if !tokens.isEmpty {
+                    Text("word \(currentTokenIndex + 1)").font(.caption).foregroundStyle(.secondary)
+                }
                 Text("\(wpm) wpm").font(.caption).foregroundStyle(.secondary)
             }
             .padding()
         }
-        .onAppear { isPlaying = true }
-        .onDisappear { notifyPosition() }
+        .onAppear {
+            currentTokenIndex = tokens.isEmpty ? 0 : min(max(startTokenIndex, 0), tokens.count - 1)
+            isPlaying = true
+        }
+        .onDisappear {
+            // Exact current playhead token — never the stale entry token.
+            reportPosition(token: currentTokenIndex)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // §4.6: backgrounding pauses and the exact position is already
+            // reported per-token; report once more for the fractional token.
+            if phase != .active { isPlaying = false }
+        }
+        .onChange(of: startTokenIndex) { _, newValue in
+            // External jump while on screen (ReaderView normally recreates
+            // via .id, so this is belt-and-braces): adopt the exact token.
+            currentTokenIndex = tokens.isEmpty ? 0 : min(max(newValue, 0), tokens.count - 1)
+        }
+    }
+}
+
+// MARK: - UIKit host (TextKit 1 layout for exact per-token line geometry)
+
+/// Scroll view that reports bounds-size changes so the coordinator can
+/// re-layout text and re-anchor the playhead (rotation/resize, §2).
+private final class TeleprompterScrollViewUIKit: UIScrollView {
+    var onLayout: ((CGSize) -> Void)?
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?(bounds.size)
+    }
+}
+
+/// Draws laid-out glyphs directly from the coordinator's text storage so
+/// token line geometry (`NSLayoutManager` line fragments) is the rendered
+/// geometry — no second, possibly divergent, text system.
+private final class TeleprompterTextView: UIView {
+    let textStorage = NSTextStorage()
+    let layoutManager = NSLayoutManager()
+    let textContainer = NSTextContainer(size: .zero)
+    /// Drawing origin of the text container inside this view's bounds.
+    var textOrigin: CGPoint = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        textContainer.lineFragmentPadding = 0
+        layoutManager.addTextContainer(textContainer)
+        textStorage.addLayoutManager(layoutManager)
+        backgroundColor = .clear
+        isOpaque = false
+        contentMode = .redraw
     }
 
-    private func notifyPosition() {
-        onPositionApprox(BookPosition(chapterIndex: chapterIndex, tokenIndex: startTokenIndex))
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ rect: CGRect) {
+        let visible = CGRect(
+            x: rect.minX - textOrigin.x,
+            y: rect.minY - textOrigin.y,
+            width: rect.width,
+            height: rect.height
+        )
+        let glyphRange = layoutManager.glyphRange(forBoundingRect: visible, in: textContainer)
+        layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: textOrigin)
     }
 }
 
 private struct TeleprompterScrollView: UIViewRepresentable {
     var tokens: [Token]
+    var chapterIndex: Int
     var startTokenIndex: Int
     var wpm: Int
     var fontSize: CGFloat
+    var pacingConfig: PacingConfig
     var isPlaying: Bool
-    var onTapPause: () -> Void
-    var onPositionApproxToken: (Int) -> Void
+    var onTokenChange: (Int) -> Void
+    var onTogglePause: () -> Void
+    var onPause: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
-    func makeUIView(context: Context) -> UIScrollView {
-        let scroll = UIScrollView()
+    func makeUIView(context: Context) -> TeleprompterScrollViewUIKit {
+        let scroll = TeleprompterScrollViewUIKit()
         scroll.showsVerticalScrollIndicator = false
-        let label = UILabel()
-        label.numberOfLines = 0
-        label.tag = 1001
-        scroll.addSubview(label)
-        context.coordinator.label = label
-        context.coordinator.scrollView = scroll
+        scroll.backgroundColor = .systemBackground
+        let textView = TeleprompterTextView()
+        scroll.addSubview(textView)
         scroll.delegate = context.coordinator
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        tap.cancelsTouchesInView = false
         scroll.addGestureRecognizer(tap)
-        apply(to: scroll, label: label, coordinator: context.coordinator)
+        context.coordinator.scrollView = scroll
+        context.coordinator.textView = textView
+        scroll.onLayout = { [weak scroll] size in
+            guard let scroll else { return }
+            (scroll.delegate as? Coordinator)?.layout(viewportSize: size)
+        }
+        apply(to: scroll, coordinator: context.coordinator)
         return scroll
     }
 
-    static func dismantleUIView(_ scroll: UIScrollView, coordinator: Coordinator) {
+    static func dismantleUIView(_ scroll: TeleprompterScrollViewUIKit, coordinator: Coordinator) {
+        // Stop the driver only: TeleprompterView.onDisappear reports the
+        // exact playhead token (kept current per-token in @State), and
+        // reporting state changes from dismantle would race SwiftUI teardown.
         coordinator.stopDriver()
     }
 
-    func updateUIView(_ scroll: UIScrollView, context: Context) {
+    func updateUIView(_ scroll: TeleprompterScrollViewUIKit, context: Context) {
         context.coordinator.parent = self
-        guard let label = scroll.viewWithTag(1001) as? UILabel else { return }
-        apply(to: scroll, label: label, coordinator: context.coordinator)
+        apply(to: scroll, coordinator: context.coordinator)
     }
 
-    private func apply(to scroll: UIScrollView, label: UILabel, coordinator: Coordinator) {
+    private func apply(to scroll: TeleprompterScrollViewUIKit, coordinator: Coordinator) {
         let built = ChapterTextBuilder.build(tokens: tokens)
-        let signature = "\(built.text.hashValue)|\(Int(fontSize))|\(tokens.count)"
+        let signature = "\(built.text.hashValue)|\(fontSize)|\(tokens.count)|\(chapterIndex)"
         if coordinator.signature != signature {
             coordinator.signature = signature
             coordinator.built = built
-            let font = UIFont.systemFont(ofSize: fontSize)
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = fontSize * 0.3
-            paragraph.paragraphSpacing = fontSize * 0.6
-            let attributed = NSMutableAttributedString(string: built.text)
-            attributed.addAttribute(.font, value: font, range: NSRange(location: 0, length: (built.text as NSString).length))
-            attributed.addAttribute(.foregroundColor, value: UIColor.label, range: NSRange(location: 0, length: (built.text as NSString).length))
-            attributed.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: (built.text as NSString).length))
-            label.attributedText = attributed
-            label.backgroundColor = .systemBackground
-            scroll.backgroundColor = .systemBackground
-            // Scroll to start token approx after layout.
-            DispatchQueue.main.async {
-                let frac = built.ranges.isEmpty ? 0 : CGFloat(startTokenIndex) / CGFloat(max(1, built.ranges.count - 1))
-                let maxY = max(0, scroll.contentSize.height - scroll.bounds.height)
-                scroll.setContentOffset(CGPoint(x: 0, y: frac * maxY), animated: false)
+            coordinator.tokenNSRanges = Self.utf16TokenRanges(for: built)
+            coordinator.playback = TeleprompterPlayback(
+                tokens: tokens,
+                startTokenIndex: startTokenIndex,
+                pacer: TeleprompterPacer(wpm: wpm, config: pacingConfig)
+            )
+            coordinator.lastExternalStartToken = startTokenIndex
+            coordinator.lastReportedToken = nil
+            coordinator.hasStartedPlayback = false
+            rebuildAttributedText(coordinator: coordinator)
+            coordinator.invalidateLayout()
+            if scroll.bounds.width > 0 {
+                coordinator.layout(viewportSize: scroll.bounds.size)
             }
+        } else {
+            // Same chapter text: adopt an external start-token jump, and
+            // live rate changes, without disturbing the playhead otherwise.
+            if startTokenIndex != coordinator.lastExternalStartToken {
+                coordinator.lastExternalStartToken = startTokenIndex
+                coordinator.playback?.seek(to: startTokenIndex)
+                coordinator.anchorPlayhead(animated: false)
+                coordinator.reportCurrentToken()
+            }
+            coordinator.playback?.updateRate(wpm: wpm, config: pacingConfig)
         }
         coordinator.isPlaying = isPlaying
-        coordinator.wpm = wpm
-        coordinator.fontSize = fontSize
-        if isPlaying { coordinator.startDriver() } else { coordinator.stopDriver(); coordinator.reportPosition() }
+        if isPlaying {
+            if coordinator.wasPlaying != true, coordinator.hasStartedPlayback {
+                coordinator.playback?.resume()
+            }
+            coordinator.hasStartedPlayback = true
+            coordinator.wasPlaying = true
+            coordinator.startDriver()
+        } else {
+            coordinator.wasPlaying = false
+            coordinator.stopDriver()
+            coordinator.reportCurrentToken()
+        }
+    }
+
+    private func rebuildAttributedText(coordinator: Coordinator) {
+        guard let textView = coordinator.textView else { return }
+        let font = UIFont.systemFont(ofSize: fontSize)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = fontSize * 0.3
+        paragraph.paragraphSpacing = fontSize * 0.6
+        let text = coordinator.built?.text ?? ""
+        let attributed = NSMutableAttributedString(string: text)
+        let fullRange = NSRange(location: 0, length: (text as NSString).length)
+        if fullRange.length > 0 {
+            attributed.addAttribute(.font, value: font, range: fullRange)
+            attributed.addAttribute(.foregroundColor, value: UIColor.label, range: fullRange)
+            attributed.addAttribute(.paragraphStyle, value: paragraph, range: fullRange)
+        }
+        // Italic/bold/heading runs preserved for Full Page parity (§4.2).
+        if let built = coordinator.built {
+            let nsText = attributed.string as NSString
+            for (index, token) in tokens.enumerated() where index < built.ranges.count {
+                guard coordinator.tokenNSRanges.indices.contains(index) else { continue }
+                let range = coordinator.tokenNSRanges[index]
+                guard range.length > 0, range.location + range.length <= nsText.length else { continue }
+                if token.isItalic || token.isBold {
+                    var traits: UIFontDescriptor.SymbolicTraits = []
+                    if token.isBold { traits.insert(.traitBold) }
+                    if token.isItalic { traits.insert(.traitItalic) }
+                    if let descriptor = font.fontDescriptor.withSymbolicTraits(traits) {
+                        attributed.addAttribute(.font, value: UIFont(descriptor: descriptor, size: fontSize), range: range)
+                    }
+                }
+                if token.isHeading {
+                    attributed.addAttribute(.font, value: UIFont.systemFont(ofSize: fontSize * 1.4, weight: .bold), range: range)
+                }
+            }
+        }
+        let storage = textView.textStorage
+        storage.beginEditing()
+        storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: attributed)
+        storage.endEditing()
+    }
+
+    /// Character-range -> UTF-16 range conversion per token (built ranges
+    /// are Character offsets; NSLayoutManager glyphs are UTF-16 based).
+    static func utf16TokenRanges(for built: ChapterTextBuilder.Built) -> [NSRange] {
+        var charToUTF16: [Int] = []
+        charToUTF16.reserveCapacity(built.text.count + 1)
+        var utf16Offset = 0
+        charToUTF16.append(0)
+        for character in built.text {
+            utf16Offset += String(character).utf16.count
+            charToUTF16.append(utf16Offset)
+        }
+        return built.ranges.map { range in
+            let location = range.lowerBound <= charToUTF16.count - 1 ? charToUTF16[range.lowerBound] : utf16Offset
+            let endBound = min(range.upperBound, charToUTF16.count - 1)
+            let end = charToUTF16[endBound]
+            return NSRange(location: location, length: max(0, end - location))
+        }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
         var parent: TeleprompterScrollView
-        weak var label: UILabel?
-        weak var scrollView: UIScrollView?
+        weak var scrollView: TeleprompterScrollViewUIKit?
+        weak var textView: TeleprompterTextView?
         var built: ChapterTextBuilder.Built?
+        var tokenNSRanges: [NSRange] = []
         var signature: String?
+        var playback: TeleprompterPlayback?
+        var tokenFlowY: [CGFloat] = []
         var isPlaying = false
-        var wpm = 450
-        var fontSize: CGFloat = 24
+        var wasPlaying: Bool?
+        var hasStartedPlayback = false
+        var lastExternalStartToken = 0
+        var lastReportedToken: Int?
+        var viewportSize: CGSize = .zero
+        var contentHeight: CGFloat = 0
         private var link: CADisplayLink?
         private var lastTime: CFTimeInterval = 0
+        private var isProgrammaticScroll = false
+
+        private let horizontalPadding: CGFloat = 20
 
         init(parent: TeleprompterScrollView) { self.parent = parent }
+
+        // MARK: Layout
+
+        func invalidateLayout() {
+            lastViewportSizeForLayout = .zero
+        }
+
+        private var lastViewportSizeForLayout: CGSize = .zero
+
+        func layout(viewportSize: CGSize) {
+            guard viewportSize.width > 0, viewportSize.height > 0,
+                  let scrollView, let textView, playback != nil, built != nil
+            else { return }
+            guard viewportSize != lastViewportSizeForLayout else { return }
+            lastViewportSizeForLayout = viewportSize
+            self.viewportSize = viewportSize
+
+            let fontSize = parent.fontSize
+            let font = UIFont.systemFont(ofSize: fontSize)
+            let anchorY = TeleprompterSync.anchorY(viewportHeight: viewportSize.height)
+            let topPadding = TeleprompterSync.topPadding(viewportHeight: viewportSize.height)
+            let bottomPadding = TeleprompterSync.bottomPadding(
+                viewportHeight: viewportSize.height, lineHeight: font.lineHeight
+            )
+
+            let containerWidth = max(1, viewportSize.width - 2 * horizontalPadding)
+            textView.textContainer.size = CGSize(width: containerWidth, height: .greatestFiniteMagnitude)
+            textView.textOrigin = CGPoint(x: horizontalPadding, y: topPadding)
+            let storage = textView.textStorage
+            if storage.length > 0 {
+                textView.layoutManager.invalidateLayout(
+                    forCharacterRange: NSRange(location: 0, length: storage.length),
+                    actualCharacterRange: nil
+                )
+            }
+            let usedRect = textView.layoutManager.usedRect(for: textView.textContainer)
+            let newContentHeight = topPadding + usedRect.height + bottomPadding
+            contentHeight = newContentHeight
+            textView.frame = CGRect(x: 0, y: 0, width: viewportSize.width, height: newContentHeight)
+            scrollView.contentSize = CGSize(width: viewportSize.width, height: newContentHeight)
+
+            computeTokenFlowY(topPadding: topPadding, containerWidth: containerWidth)
+            textView.setNeedsDisplay()
+            anchorPlayhead(animated: false)
+        }
+
+        private func computeTokenFlowY(topPadding: CGFloat, containerWidth: CGFloat) {
+            guard let textView, built != nil else { tokenFlowY = []; return }
+            let layoutManager = textView.layoutManager
+            let glyphCount = layoutManager.numberOfGlyphs
+            guard glyphCount > 0, !tokenNSRanges.isEmpty else { tokenFlowY = []; return }
+            var flowY: [CGFloat] = []
+            flowY.reserveCapacity(tokenNSRanges.count)
+            for index in tokenNSRanges.indices {
+                let nsRange = tokenNSRanges[index]
+                // Empty/zero-length tokens (degenerate, should not occur in
+                // real streams) reuse the previous token's flow Y.
+                guard nsRange.length > 0, nsRange.location < glyphCount else {
+                    flowY.append(flowY.last ?? topPadding)
+                    continue
+                }
+                let glyphIndex = min(nsRange.location, glyphCount - 1)
+                let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+                let glyphPoint = layoutManager.location(forGlyphAt: glyphIndex)
+                flowY.append(TeleprompterSync.flowY(
+                    lineY: lineRect.minY,
+                    glyphX: glyphPoint.x,
+                    lineHeight: lineRect.height,
+                    containerWidth: containerWidth,
+                    topPadding: topPadding
+                ))
+            }
+            tokenFlowY = flowY
+        }
+
+        /// Places the current playhead token exactly at the anchor. Used on
+        /// entry, external jumps, resize, and font changes — preserving the
+        /// exact token across all of them (§2/§6).
+        func anchorPlayhead(animated: Bool) {
+            guard let scrollView, let playback, viewportSize.height > 0, !tokenFlowY.isEmpty else { return }
+            let offsetY = TeleprompterSync.offsetY(
+                forPlayhead: playback.playhead,
+                tokenFlowY: tokenFlowY,
+                viewportHeight: viewportSize.height,
+                contentHeight: contentHeight
+            )
+            isProgrammaticScroll = true
+            scrollView.setContentOffset(CGPoint(x: 0, y: offsetY), animated: animated)
+            isProgrammaticScroll = false
+        }
+
+        // MARK: Driver
 
         func startDriver() {
             guard link == nil else { return }
             lastTime = CACurrentMediaTime()
-            let l = CADisplayLink(target: self, selector: #selector(tick))
-            l.add(to: .main, forMode: .common)
-            link = l
+            let displayLink = CADisplayLink(target: self, selector: #selector(tick))
+            displayLink.add(to: .main, forMode: .common)
+            link = displayLink
         }
-        func stopDriver() { link?.invalidate(); link = nil }
+
+        func stopDriver() {
+            link?.invalidate()
+            link = nil
+        }
 
         @objc func tick() {
-            guard isPlaying, let scrollView else { return }
+            guard isPlaying, let scrollView, var playback = self.playback,
+                  !tokenFlowY.isEmpty, viewportSize.height > 0
+            else { return }
             let now = CACurrentMediaTime()
-            let dt = min(0.05, now - lastTime)
+            let dt = lastTime == 0 ? 0 : min(0.05, max(0, now - lastTime))
             lastTime = now
-            // Average pacer equivalent (§6): words/sec × avg word advance.
-            // Avg advance ≈ 0.58 × fontSize per character × ~6 chars/word.
-            let wordsPerSecond = Double(wpm) / 60.0
-            let pointsPerSecond = wordsPerSecond * Double(fontSize) * 0.58 * 6.0
-            var offset = scrollView.contentOffset
-            offset.y += CGFloat(pointsPerSecond * dt)
-            let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-            if offset.y >= maxY {
-                offset.y = maxY
+            if dt == 0 { return }
+            let landed = playback.advance(bySeconds: dt)
+            self.playback = playback
+            let offsetY = TeleprompterSync.offsetY(
+                forPlayhead: playback.playhead,
+                tokenFlowY: tokenFlowY,
+                viewportHeight: viewportSize.height,
+                contentHeight: contentHeight
+            )
+            isProgrammaticScroll = true
+            scrollView.contentOffset = CGPoint(x: 0, y: offsetY)
+            isProgrammaticScroll = false
+            if let landed { report(token: landed) }
+            if playback.isAtEnd {
                 stopDriver()
-                reportPosition()
-                return
+                report(token: playback.currentTokenIndex)
+                parent.onPause()
             }
-            scrollView.contentOffset = offset
         }
 
         @objc func handleTap() {
-            stopDriver()
-            reportPosition()
-            parent.onTapPause()
+            guard let scrollView, !scrollView.isDragging else { return }
+            reportCurrentToken()
+            parent.onTogglePause()
         }
 
-        func reportPosition() {
-            guard let scrollView, let built, !built.ranges.isEmpty else { return }
-            let maxY = max(1.0, scrollView.contentSize.height - scrollView.bounds.height)
-            let frac = Double(scrollView.contentOffset.y / maxY)
-            let charOffset = Int(frac * Double(built.text.count))
-            if let token = ChapterTextBuilder.tokenIndex(forCharacterOffset: charOffset, in: built) {
-                parent.onPositionApproxToken(token)
-            }
+        // MARK: Position reporting / scrubbing
+
+        func report(token: Int) {
+            guard lastReportedToken != token else { return }
+            lastReportedToken = token
+            parent.onTokenChange(token)
         }
 
-        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { reportPosition() }
+        func reportCurrentToken() {
+            guard let playback else { return }
+            report(token: playback.currentTokenIndex)
+        }
+
+        private func finishScrub() {
+            guard let scrollView, playback != nil, !tokenFlowY.isEmpty, viewportSize.height > 0 else { return }
+            let anchorContentY = scrollView.contentOffset.y
+                + TeleprompterSync.anchorY(viewportHeight: viewportSize.height)
+            guard let token = TeleprompterSync.tokenIndex(atAnchorContentY: anchorContentY, tokenFlowY: tokenFlowY) else { return }
+            playback?.seek(to: token)
+            report(token: token)
+        }
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            // Manual scrub takes over: pause auto-scroll (§6 scrub updates
+            // the shared position when the drag settles).
+            if isPlaying { parent.onPause() }
+        }
+
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            if !decelerate { finishScrub() }
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            finishScrub()
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            // Playback/programmatic offsets are derived from the playhead;
+            // only end-of-drag/end-of-deceleration derive a token (above),
+            // so user scrolling never fights the reported position.
+            _ = isProgrammaticScroll
+        }
     }
 }
