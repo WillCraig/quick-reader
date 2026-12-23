@@ -677,10 +677,11 @@ struct PositionRestoreWiringTests {
             == BookPosition(chapterIndex: 0, tokenIndex: 0))
         #expect(wild.clamped(toChapterTokenCounts: []) == nil)
 
-        // Through the restore path: an unclamped (99, 0) would beat the
-        // stored (2, 28) as "further"; clamped to (2, 29) it still wins
-        // (further + newer + >= 30 s) but at the real last token.
-        let file = filePayload(chapter: 99, token: 0, at: 100, sessionSeconds: 45)
+        // Through the restore path: an unclamped (99, 99_999) would beat
+        // the stored (2, 28) as "further" and restore one past the end of
+        // the book; clamped to (2, 29) it still wins (further + newer +
+        // >= 30 s) but at the real last token.
+        let file = filePayload(chapter: 99, token: 99_999, at: 100, sessionSeconds: 45)
         let stored = storedSnapshot(chapter: 2, token: 28, at: 0, sessionSeconds: 0)
         #expect(restore(stored: stored, file: file, counts: shortCounts)
             == BookPosition(chapterIndex: 2, tokenIndex: 29))
