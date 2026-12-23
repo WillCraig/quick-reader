@@ -65,9 +65,10 @@ public enum EpubParser {
         }
 
         // --- images + cover ---------------------------------------------
-        let images = opf.manifest
-            .filter { $0.mediaType.lowercased().hasPrefix("image/") }
-            .map { EpubImageRef(id: $0.id, href: $0.resolvedHref, mediaType: $0.mediaType) }
+        // Manifest references only here; alt text from chapter `<img>`
+        // placements is merged onto the refs below, once chapters exist
+        // (issue #27).
+        let images = Self.manifestImageRefs(from: opf)
 
         var coverData: Data?
         if let coverItem = opf.coverItem {
@@ -315,12 +316,30 @@ public enum EpubParser {
                 depth: entry.depth)
         }
 
+        // Alt text lives on `<img>` placements, not the manifest:
+        // surface the first placement alt per href on the manifest
+        // refs, so `EpubBook.images` is directly listable (issue #27).
+        var altByHref: [String: String] = [:]
+        for chapter in chapters {
+            for placement in chapter.imagePlacements where altByHref[placement.href] == nil {
+                if let alt = placement.altText, !alt.isEmpty {
+                    altByHref[placement.href] = alt
+                }
+            }
+        }
+        let imagesWithAlts = images.map { ref -> EpubImageRef in
+            guard ref.altText == nil, let alt = altByHref[ref.href] else { return ref }
+            var copy = ref
+            copy.altText = alt
+            return copy
+        }
+
         return EpubBook(
             metadata: opf.metadata,
             chapters: chapters,
             footnotes: footnotes,
             tableRefs: tableRefs,
-            images: images,
+            images: imagesWithAlts,
             coverData: coverData,
             toc: toc,
             warnings: warnings,
@@ -337,6 +356,95 @@ public enum EpubParser {
             throw EpubError.unreadableFile(path: url.path, detail: error.localizedDescription)
         }
         return try parse(data: data, fileName: url.lastPathComponent.isEmpty ? "book.epub" : url.lastPathComponent)
+    }
+
+    // MARK: - Lightweight image listing/bytes (issue #27, §7.5 cover picker)
+    //
+    // These read only `container.xml` + the OPF (plus the one requested
+    // image entry): no spine walk, no tokenisation, so listing a book's
+    // images for the cover picker never re-imports it. All failures are
+    // the same plain-language `EpubError`s as a full parse.
+
+    /// Manifest image references for an EPUB, without parsing chapters.
+    /// `altText` is nil (the manifest carries no alt text — see
+    /// `EpubBook.images` after a full parse); `isDeclaredCover` marks
+    /// the declared cover item.
+    public static func manifestImages(data: Data, fileName: String = "book.epub") throws -> [EpubImageRef] {
+        try imageArchive(data: data, fileName: fileName).images
+    }
+
+    /// Manifest image references for the EPUB at `url`; see
+    /// `manifestImages(data:fileName:)`.
+    public static func manifestImages(url: URL) throws -> [EpubImageRef] {
+        try imageArchive(url: url).images
+    }
+
+    /// Opens an EPUB's manifest images for repeated on-demand byte
+    /// reads (`EpubImageArchive.data(forHref:)`) from a single open —
+    /// use this for a picker grid instead of `imageData(data:href:)`
+    /// per cell.
+    public static func imageArchive(data: Data, fileName: String = "book.epub") throws -> EpubImageArchive {
+        let (archive, opf) = try loadOPF(data: data, fileName: fileName)
+        return EpubImageArchive(images: manifestImageRefs(from: opf), archive: archive)
+    }
+
+    /// Opens the EPUB at `url` for on-demand image bytes; see
+    /// `imageArchive(data:fileName:)`.
+    public static func imageArchive(url: URL) throws -> EpubImageArchive {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            throw EpubError.unreadableFile(path: url.path, detail: error.localizedDescription)
+        }
+        return try imageArchive(
+            data: data,
+            fileName: url.lastPathComponent.isEmpty ? "book.epub" : url.lastPathComponent)
+    }
+
+    /// Bytes of one manifest image by resolved href (as in
+    /// `EpubImageRef.href`), without parsing chapters. Throws
+    /// `EpubError.missingFile` when `href` is not a manifest image.
+    public static func imageData(data: Data, href: String, fileName: String = "book.epub") throws -> Data {
+        try imageArchive(data: data, fileName: fileName).data(forHref: href)
+    }
+
+    /// Bytes of one manifest image from the EPUB at `url`; see
+    /// `imageData(data:href:fileName:)`.
+    public static func imageData(url: URL, href: String) throws -> Data {
+        try imageArchive(url: url).data(forHref: href)
+    }
+
+    /// Container + OPF only — the shared front half of the lightweight
+    /// image APIs (and the same DRM stance as a full parse).
+    private static func loadOPF(data: Data, fileName: String) throws -> (archive: ZipArchive, opf: OPFDocument) {
+        guard !data.isEmpty else { throw EpubError.emptyFile(file: fileName) }
+        let archive = try ZipArchive(data: data, fileName: fileName)
+        if Self.isDRMProtected(archive: archive) {
+            throw EpubError.drmProtected(file: fileName)
+        }
+        let opfPath = try OPFParser.rootfilePath(in: archive, epubFileName: fileName)
+        guard archive.containsBookPath(opfPath) else {
+            throw EpubError.missingOPF(file: fileName, path: opfPath)
+        }
+        let opf = try OPFParser.parse(
+            data: try archive.data(forBookPath: opfPath),
+            opfPath: opfPath,
+            epubFileName: fileName)
+        return (archive, opf)
+    }
+
+    /// Manifest items whose media type is an image, as public refs
+    /// flagging the declared-cover item (no alt text at this stage).
+    private static func manifestImageRefs(from opf: OPFDocument) -> [EpubImageRef] {
+        let coverId = opf.coverItem?.id
+        return opf.manifest
+            .filter { $0.mediaType.lowercased().hasPrefix("image/") }
+            .map {
+                EpubImageRef(
+                    id: $0.id, href: $0.resolvedHref, mediaType: $0.mediaType,
+                    isDeclaredCover: coverId != nil && $0.id == coverId)
+            }
     }
 
     /// True when the archive declares encrypted (DRM) content: an

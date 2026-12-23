@@ -53,6 +53,47 @@ private struct RootView: View {
     /// the strip/reader is showing imports once Library appears.
     @State private var pendingIncomingURLs: [URL] = []
 
+    // --- Resume Widget (#17) delimited block: widget deep link (§4.6) ---
+    /// Exact-position resume request from a `quickreader://resume` tap,
+    /// handed to ReaderView as a one-shot initial position. Cleared by
+    /// the epoch task in `body` (and harmlessly redundant with the
+    /// SwiftData position update in `handleResumeLink`), so it can
+    /// never resurrect a stale position on a later open.
+    @State private var pendingResumeRequest: ResumeDeepLinkRequest?
+    @State private var pendingResumeEpoch = 0
+
+    private func resumePosition(for book: Book) -> BookPosition? {
+        guard let pendingResumeRequest,
+              pendingResumeRequest.bookID == book.id,
+              let resume = pendingResumeRequest.resumePosition else { return nil }
+        return BookPosition(chapterIndex: resume.chapterIndex, tokenIndex: resume.tokenIndex)
+    }
+
+    /// Widget tap (§3 resume rule): point the resume branch at the
+    /// linked book, persist the exact linked position as the book's
+    /// SwiftData position (so even the §9 restore resolver lands
+    /// there), and hand ReaderView the same position as a one-shot
+    /// override. A bare link (no book) just applies the §3 rule.
+    private func handleResumeLink(_ request: ResumeDeepLinkRequest) {
+        if let bookID = request.bookID {
+            lastBookID = bookID.uuidString
+            if let chapterIndex = request.chapterIndex,
+               let tokenIndex = request.tokenIndex,
+               let book = books.first(where: { $0.id == bookID }) {
+                let record = book.position ?? PositionRecord(chapterIndex: 0, tokenIndex: 0)
+                if book.position == nil { book.position = record }
+                record.chapterIndex = chapterIndex
+                record.tokenIndex = tokenIndex
+                record.updatedAt = Date()
+                try? modelContext.save()
+            }
+        }
+        returnedToLibrary = false
+        pendingResumeRequest = request
+        pendingResumeEpoch &+= 1
+    }
+    // --- End Resume Widget (#17) delimited block ---
+
     // --- Steering RUN 2 (#6) delimited block: strip-window "Make readable" ---
     @Environment(\.modelContext) private var modelContext
     @State private var isMakingReadableInStrip = false
@@ -94,7 +135,8 @@ private struct RootView: View {
             if proxy.size.height < 260 {
                 // Strip shape (§2): RSVP only, minimal chrome.
                 if let book = lastBook, !book.isPdfPageMode {
-                    ReaderView(book: book)
+                    // --- Resume Widget (#17) delimited: exact-position override ---
+                    ReaderView(book: book, resumePosition: resumePosition(for: book), resumeModeRaw: pendingResumeRequest?.modeRaw)
                 } else if let book = lastBook, book.isPdfPageMode {
                     // Steering RUN 2 (#6): only the page-mode branch gets OCR.
                     ReaderPlaceholderView(
@@ -112,7 +154,8 @@ private struct RootView: View {
                 // Resume rule (§3): relaunch returns to last book/mode unless
                 // the user explicitly went to Library last session.
                 NavigationStack {
-                    ReaderView(book: book)
+                    // --- Resume Widget (#17) delimited: exact-position override ---
+                    ReaderView(book: book, resumePosition: resumePosition(for: book), resumeModeRaw: pendingResumeRequest?.modeRaw)
                 }
             } else {
                 NavigationStack {
@@ -125,9 +168,28 @@ private struct RootView: View {
         // Switch to Library so the import (and any duplicate prompt)
         // is visible; multiple files queue in arrival order.
         .onOpenURL { url in
+            // --- Resume Widget (#17) delimited block: widget tap resumes
+            // the last book/word (§4.6). Checked first; file URLs never
+            // parse as resume links (ResumeDeepLink.parse), so the §7.4
+            // import handling below is unchanged. ---
+            if let request = ResumeDeepLink.parse(url) {
+                handleResumeLink(request)
+                return
+            }
+            // --- End Resume Widget (#17) delimited block ---
             guard ImportRouteURLs.isBookURL(url) else { return }
             pendingIncomingURLs.append(url)
             returnedToLibrary = true
         }
+        // --- Resume Widget (#17) delimited: expire the one-shot resume
+        // request shortly after a tap (ReaderView also consumes its
+        // copy on first load, and handleResumeLink already persisted
+        // the position, so expiry can never lose the place). ---
+        .task(id: pendingResumeEpoch) {
+            guard pendingResumeEpoch > 0, pendingResumeRequest != nil else { return }
+            try? await Task.sleep(for: .seconds(2.5))
+            pendingResumeRequest = nil
+        }
+        // --- End Resume Widget (#17) delimited block ---
     }
 }

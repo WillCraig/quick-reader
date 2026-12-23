@@ -4,6 +4,7 @@ import RsvpEngine
 import SwiftData
 import SwiftUI
 import UIKit
+import WidgetKit // --- Resume Widget (#17) delimited import ---
 
 // Reader (SPEC §3 segmented RSVP ⇄ Full Page ⇄ Teleprompter, one shared
 // (chapter, token) position §4.2; §4.4 controls; §4.5 Peek; §4.6 session
@@ -36,6 +37,7 @@ struct ReaderView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion // [a11y #36] §12
 
     // Settings (§11) via @AppStorage, same keys as SettingsView.
     @AppStorage("defaultWPM") private var defaultWPM = 450
@@ -81,6 +83,8 @@ struct ReaderView: View {
     @State private var pacer = SessionPacer(wpm: 450)
     @State private var frameDuration: Double = 60.0 / 450
     @State private var showsTitleCard = false
+    // #20 remainder (§5): chapter-end table card awaiting its dwell+advance.
+    @State private var pendingEndTableCard: TokenCacheFile.TableMarker?
     @State private var showsPeek = false
     @State private var showsControls = true
     @State private var speedFlash: String?
@@ -96,6 +100,10 @@ struct ReaderView: View {
     /// so the pause path flushes it and `advanceFrame` schedules periodic
     /// writes through the same writer.
     @State private var positionFileWriter = BatchedPositionWriter(store: PositionFileStore())
+    // --- Resume Widget (#17) delimited: one-shot exact position from a
+    // widget tap, consumed by the first apply(cache:) below. ---
+    @State private var resumePositionOverride: BookPosition?
+    // --- End Resume Widget (#17) delimited block ---
     @State private var playingSecondsAtLastPeriodicSave: Double = 0
     @State private var wordsThisSession = 0
     // [stats #32] Reading-stats recorder (SPEC §8/§9): turns the two counters
@@ -108,15 +116,26 @@ struct ReaderView: View {
     @State private var isFinished = false
     @State private var showsRecap = false
 
-    init(book: Book) {
+    // --- Resume Widget (#17) delimited init parameters: a widget tap
+    // (quickreader://resume) passes the exact linked position/mode;
+    // every existing caller keeps the book-position/last-mode default. ---
+    init(book: Book, resumePosition: BookPosition? = nil, resumeModeRaw: String? = nil) {
         self.book = book
-        _position = State(initialValue: book.bookPosition)
+        _resumePositionOverride = State(initialValue: resumePosition)
+        // --- End Resume Widget (#17) delimited block ---
+        _position = State(initialValue: resumePosition ?? book.bookPosition)
         // §11 default mode applies until a "last mode" exists; after any
         // session the §3 resume rule (last mode) takes precedence — once.
         let storedMode = UserDefaults.standard.string(forKey: "lastReaderMode")
             ?? UserDefaults.standard.string(forKey: "defaultReadingMode")
             ?? "rsvp"
-        _mode = State(initialValue: ReaderMode(storageValue: storedMode))
+        // [a11y #36] §12: RTL books open in Full Page (RSVP RTL is v2);
+        // --- Resume Widget (#17): linked mode beats stored (non-RTL). ---
+        let linkedMode = resumeModeRaw.map { ReaderMode(storageValue: $0) }
+        let initialMode = BookLanguagePolicy.isRTLLanguage(book.language)
+            ? ReaderMode.fullPage : (linkedMode ?? ReaderMode(storageValue: storedMode))
+        _mode = State(initialValue: initialMode)
+        // --- End Resume Widget (#17) delimited block ---
     }
 
     // MARK: Derived
@@ -187,6 +206,11 @@ struct ReaderView: View {
     }
     private var peekModel: SentencePeekModel? {
         SentencePeekModel.peek(in: currentChapterTokens, around: position.tokenIndex)
+    }
+    // #20 remainder (§5): table insertion at the current token, else the
+    // chapter-end table whose dwell is pending (see `advanceFrame`).
+    private var currentTableMarker: TokenCacheFile.TableMarker? {
+        pendingEndTableCard ?? RsvpTableCardPolicy.marker(at: position, in: tableRefs)
     }
     private var stripStyle: RsvpStripStyle {
         let palette = ThemePalette.palette(for: effectiveStripTheme)
@@ -387,10 +411,12 @@ struct ReaderView: View {
             Button { returnedToLibrary = true; savePosition(); dismiss() } label: {
                 Label("Library", systemImage: "chevron.left")
             }
+            .accessibilityHint("Back to your books") // [a11y #36]
             Picker("Mode", selection: $mode) {
                 ForEach(ReaderMode.allCases) { m in Text(m.label).tag(m) }
             }
             .pickerStyle(.segmented)
+            .accessibilityHint("Switch between RSVP, Full Page and Teleprompter") // [a11y #36]
             .frame(maxWidth: 340)
             Spacer()
             Text("\(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "")")
@@ -399,11 +425,14 @@ struct ReaderView: View {
                 Image(systemName: showsControls ? "eye.slash" : "eye")
             }
             .accessibilityLabel("Toggle controls")
+            .accessibilityHint(showsControls ? "Hides the playback controls" : "Shows the playback controls") // [a11y #36]
+            .accessibilityValue(showsControls ? "Controls shown" : "Controls hidden") // [a11y #36]
             // #24 hook: present search-in-book (see SearchInBookView.swift).
             Button { showsSearchInBook = true } label: {
                 Image(systemName: "magnifyingglass")
             }
             .accessibilityLabel("Search in Book")
+            .accessibilityHint("Search this book's text") // [a11y #36]
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
@@ -489,7 +518,13 @@ struct ReaderView: View {
             isPlaying: isPlaying && !showsPeek,
             frameDurationSeconds: frameDuration,
             titleCardDurationSeconds: titleCardDuration,
+            reduceMotionEnabled: reduceMotion, // [a11y #36] §12
             showsTitleCard: showsTitleCard,
+            // #20 remainder (§5): strip shows the tappable table card while
+            // playback is at an insertion point; tap switches like double-tap.
+            tableCardCaption: currentTableMarker.map { $0.caption ?? "" },
+            tableCardID: currentTableMarker.map(RsvpTableCardPolicy.cardID(for:)) ?? "",
+            onTableCardTap: { openTableCard() },
             onAdvance: { advanceFrame() },
             onTapPlayPause: { togglePlay() },
             onDoubleTap: {
@@ -527,30 +562,46 @@ struct ReaderView: View {
             HStack(spacing: 18) {
                 Button { move(byWords: -10) } label: { Image(systemName: "gobackward.10") }
                     .accessibilityLabel("Back 10 words")
+                    .accessibilityHint("Move back 10 words") // [a11y #36]
                 Button { togglePlay() } label: {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill").font(.title3)
                 }
                 .accessibilityLabel(isPlaying ? "Pause" : "Play")
+                .accessibilityHint(isPlaying ? "Pause RSVP playback" : "Play RSVP at \(pacer.wpm) words per minute") // [a11y #36]
                 Button { move(byWords: 10) } label: { Image(systemName: "goforward.10") }
                     .accessibilityLabel("Forward 10 words")
+                    .accessibilityHint("Move forward 10 words") // [a11y #36]
                 Button { jumpChapter(by: -1) } label: { Image(systemName: "backward.end.fill") }
                     .accessibilityLabel("Previous chapter")
+                    .accessibilityHint("Go to the start of the previous chapter") // [a11y #36]
                 Button { peekButtonTapped() } label: { Label("Peek", systemImage: "text.magnifyingglass") }
+                    .accessibilityLabel("Peek sentence") // [a11y #36]
+                    .accessibilityHint("Show the current sentence; tap a word to move there") // [a11y #36]
                 Button { jumpChapter(by: 1) } label: { Image(systemName: "forward.end.fill") }
                     .accessibilityLabel("Next chapter")
+                    .accessibilityHint("Go to the start of the next chapter") // [a11y #36]
             }
             HStack(spacing: 10) {
                 Image(systemName: "tortoise")
+                    .accessibilityHidden(true) // [a11y #36] decorative; the slider names the value
                 Slider(value: Binding(
                     get: { Double(pacer.wpm) },
                     set: { setWpm(Int($0), flash: false) }
                 ), in: 100...1000, step: 10)
+                .accessibilityLabel("Speed") // [a11y #36]
+                .accessibilityValue("\(pacer.wpm) words per minute")
+                .accessibilityHint("Reading speed in words per minute") // [a11y #36]
                 Image(systemName: "hare")
+                    .accessibilityHidden(true) // [a11y #36]
                 Text("\(pacer.wpm) wpm").font(.caption.weight(.semibold)).monospacedDigit()
                     .frame(width: 72, alignment: .leading)
+                    .accessibilityHidden(true) // [a11y #36] slider value announces it
+                // [a11y #36] Touch-only duplicate of the slider above;
+                // hidden from VoiceOver so speed is one adjustable element.
                 Stepper("", value: Binding(get: { pacer.wpm }, set: { setWpm($0) }),
                         in: 100...1000, step: 10)
                 .labelsHidden()
+                .accessibilityHidden(true)
             }
             .padding(.horizontal)
             Text(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "")
@@ -559,7 +610,8 @@ struct ReaderView: View {
         .padding(.vertical, 10)
         .padding(.horizontal, 8)
         .background(.ultraThinMaterial)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+        // [a11y #36] §12: no slide under Reduce Motion, opacity only.
+        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
     }
 
     // MARK: - Indexed search (#24 hook, SPEC §5/§7.1 step 6)
@@ -656,6 +708,15 @@ struct ReaderView: View {
         ) {
             position = restored
         }
+        // --- Resume Widget (#17) delimited block: a widget tap's exact
+        // position wins over the §9-resolved position, exactly once.
+        // Consuming it here means a later apply() (OCR rebuild) cannot
+        // resurrect it; normalization below still clamps it in-book. ---
+        if let resumePositionOverride {
+            position = resumePositionOverride
+            self.resumePositionOverride = nil
+        }
+        // --- End Resume Widget (#17) delimited block ---
         let normalized = cursorAt(position).position
         position = normalized
         firstVisibleToken = normalized.tokenIndex
@@ -737,6 +798,9 @@ struct ReaderView: View {
 
     private func setPosition(_ newPosition: BookPosition) {
         guard !chapters.isEmpty else { position = newPosition; return }
+        // #20 remainder: any explicit move cancels a pending chapter-end
+        // table dwell (`advanceFrame` clears it itself before setPosition).
+        pendingEndTableCard = nil
         let normalized = cursorAt(newPosition).position
         let old = position
         position = normalized
@@ -750,6 +814,12 @@ struct ReaderView: View {
 
     private func advanceFrame() {
         let usedDuration = frameDuration
+        // #20 remainder (§5): a pending chapter-end table card has dwelled
+        // (the strip gates onAdvance until its hold expires); consume it
+        // and fall through to exactly one normal advance — the card never
+        // moves position itself, so no word is double-skipped.
+        let consumedEndTableCard = pendingEndTableCard != nil
+        pendingEndTableCard = nil
         // §5/#21 line-step: inside a verse/code block with the per-book
         // "line" choice, one frame moves to the next line start (and
         // past the last line exits the block) instead of one word.
@@ -767,6 +837,14 @@ struct ReaderView: View {
                 setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: last.end))
                 return
             }
+        }
+        // #20 remainder (§5): last token of a chapter with a table inserted
+        // at its end — dwell the card here instead of advancing; the next
+        // advanceFrame (after the strip's hold) clears it above and moves on.
+        if !consumedEndTableCard,
+           let endMarker = RsvpTableCardPolicy.endOfChapterMarker(at: position, chapterTokenCount: currentChapterTokens.count, in: tableRefs) {
+            pendingEndTableCard = endMarker
+            return
         }
         var cursor = cursorAt(position)
         let oldChapter = position.chapterIndex
@@ -822,6 +900,18 @@ struct ReaderView: View {
         var cursor = cursorAt(position)
         let moved = delta > 0 ? cursor.goToNextChapter() : cursor.goToPreviousChapter()
         if moved { setPosition(cursor.position) }
+    }
+
+    /// #20 remainder (§5): the strip's table card opens Full Page at the
+    /// table via the same mode switch as double-tap (highlight + mode).
+    /// Chapter-end markers highlight the chapter's last token (positions
+    /// clamp there; the table block follows it in Full Page).
+    private func openTableCard() {
+        guard let marker = currentTableMarker else { return }
+        pendingEndTableCard = nil
+        let lastToken = max(0, currentChapterTokens.count - 1)
+        highlightToken = min(max(marker.tokenIndex, 0), lastToken)
+        mode = .fullPage
     }
 
     private func togglePlay() {
@@ -936,6 +1026,29 @@ struct ReaderView: View {
         lastBookID = book.id.uuidString
         lastReaderMode = mode.rawValue
         returnedToLibrary = false
+        // --- Resume Widget delimited block (#17, SPEC §4.6): publish the
+        // small last-book snapshot to the App Group store the widget
+        // reads. Best-effort (SwiftData + position file above remain
+        // the truth); timeline reload only at pause/background ends —
+        // periodic mid-playback saves update the snapshot silently. ---
+        let widgetChapterTitle = chapterTitles.indices.contains(position.chapterIndex)
+            ? chapterTitles[position.chapterIndex] : nil
+        let widgetCurrentWord = chapters.indices.contains(position.chapterIndex)
+            && chapters[position.chapterIndex].indices.contains(position.tokenIndex)
+            ? chapters[position.chapterIndex][position.tokenIndex].text : nil
+        _ = ResumeSnapshotStore.save(ResumeSnapshot(
+            bookID: book.id,
+            bookTitle: book.title,
+            author: book.author,
+            chapterIndex: position.chapterIndex,
+            chapterTitle: widgetChapterTitle,
+            tokenIndex: position.tokenIndex,
+            currentWord: widgetCurrentWord,
+            progressFraction: book.progressFraction,
+            modeRaw: mode.rawValue
+        ), to: ResumeSnapshotStore.sharedDefaults())
+        if !isPlaying { WidgetCenter.shared.reloadAllTimelines() }
+        // --- End Resume Widget delimited block (#17) ---
     }
 
     /// Write the current position through the batched crash-safe file
@@ -1009,16 +1122,22 @@ struct PdfPagePane: View {
                     .resizable().scaledToFit()
                     .frame(maxHeight: .infinity)
                     .padding()
+                    // [a11y #36] Scanned page as one named image element.
+                    .accessibilityLabel("PDF page \(pageIndex + 1) of \(max(1, book.pdfPageCount))")
+                    .accessibilityAddTraits(.isImage)
             } else {
                 ProgressView("Rendering page…").frame(maxHeight: .infinity)
             }
             HStack {
                 Button("Previous page") { pageIndex = max(0, pageIndex - 1) }
                     .disabled(pageIndex == 0)
+                    .accessibilityHint("Show the previous scanned page") // [a11y #36]
                 Text("Page \(pageIndex + 1) of \(max(1, book.pdfPageCount))")
                     .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityElement(children: .combine) // [a11y #36]
                 Button("Next page") { pageIndex = min(max(0, book.pdfPageCount - 1), pageIndex + 1) }
                     .disabled(book.pdfPageCount == 0 || pageIndex >= book.pdfPageCount - 1)
+                    .accessibilityHint("Show the next scanned page") // [a11y #36]
             }
             if let description = book.ingestionDescription {
                 Text(description).font(.caption).foregroundStyle(.secondary)
@@ -1034,6 +1153,7 @@ struct PdfPagePane: View {
                 }
             }
             .buttonStyle(.borderedProminent)
+            .accessibilityHint("Runs on-device OCR to make this PDF readable as text (SPEC §7.2)") // [a11y #36]
             Text("OCR runs on-device only when you tap — never automatically (SPEC §7.2).")
                 .font(.caption2).foregroundStyle(.tertiary)
         }

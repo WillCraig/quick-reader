@@ -64,6 +64,78 @@ public enum ORPGeometry {
     public static func trailScale(index: Int) -> CGFloat {
         max(0.55, 1.0 - CGFloat(index) * 0.12)
     }
+
+    // MARK: Reduce Motion (§12, #36)
+
+    /// Trail opacity under Reduce Motion: the trail is static — no fading
+    /// gradient — so every trail word renders at full opacity.
+    public static func nextTrailOpacity(index: Int, reduceMotion: Bool) -> Double {
+        reduceMotion ? 1.0 : nextTrailOpacity(index: index)
+    }
+
+    public static func prevTrailOpacity(index: Int, reduceMotion: Bool) -> Double {
+        reduceMotion ? 1.0 : prevTrailOpacity(index: index)
+    }
+
+    /// Trail scale under Reduce Motion: static (uniform size, no shrink).
+    public static func trailScale(index: Int, reduceMotion: Bool) -> CGFloat {
+        reduceMotion ? 1.0 : trailScale(index: index)
+    }
+
+    /// Title-card duration under Reduce Motion (§12: title cards shorten).
+    /// Capped at 0.6 s; a shorter user setting is kept as-is.
+    public static func effectiveTitleCardDuration(_ seconds: Double, reduceMotion: Bool) -> Double {
+        guard reduceMotion else { return max(0, seconds) }
+        return min(max(0, seconds), 0.6)
+    }
+}
+
+// MARK: - RTL language detection (§12, #36)
+
+/// Pure right-to-left language detection from EPUB `dc:language`
+/// metadata (BCP-47-ish tags like `ar-EG`, `fa-Arab`, or plain names
+/// like `Arabic`). RTL books import normally and open in Full Page;
+/// RSVP for RTL is v2 and the app says so (Book Sheet + import notice).
+public enum BookLanguagePolicy {
+    /// Primary language subtags whose default script is RTL.
+    private static let rtlPrimarySubtags: Set<String> = [
+        "ar", // Arabic
+        "he", "iw", // Hebrew (iw = legacy code)
+        "fa", // Persian
+        "ur", // Urdu
+        "ps", // Pashto
+        "sd", // Sindhi
+        "ug", // Uyghur
+        "dv", // Divehi
+        "yi", // Yiddish
+        "ckb", // Central Kurdish
+    ]
+    /// Script subtags that imply RTL regardless of language subtag.
+    private static let rtlScriptSubtags: Set<String> = ["arab", "hebr", "thaa", "nkoo", "adlm"]
+    /// Plain-language names some EPUBs carry instead of codes.
+    private static let rtlNames: Set<String> = [
+        "arabic", "hebrew", "persian", "farsi", "urdu", "pashto",
+        "sindhi", "uyghur", "divehi", "yiddish", "kurdish",
+    ]
+
+    public static func isRTLLanguage(_ language: String?) -> Bool {
+        guard let language else { return false }
+        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return false }
+        if rtlNames.contains(trimmed) { return true }
+        let subtags = trimmed
+            .components(separatedBy: CharacterSet(charactersIn: "-_"))
+            .filter { !$0.isEmpty }
+        guard let primary = subtags.first else { return false }
+        // Explicit non-RTL script (e.g. ar-Latn) wins over the language.
+        if subtags.contains("latn") { return false }
+        if subtags.contains(where: { rtlScriptSubtags.contains($0) }) { return true }
+        return rtlPrimarySubtags.contains(primary)
+    }
+
+    /// Plain-language sentence shown at import / on the Book Sheet (§12).
+    public static let rtlNotice =
+        "This book is in a right-to-left language. It opens in Full Page; RSVP for right-to-left books is planned for a later version (SPEC §12)."
 }
 
 // MARK: - Chapter text / character-offset sync (§5)

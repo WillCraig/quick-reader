@@ -538,5 +538,159 @@ struct SelectedFontMeasurementTests {
     func unknownFontFallback() {
         #expect(qrFont(name: "NoSuchImportedFaceXYZ", size: 22).pointSize == 22)
         #expect(qrFont(name: "OpenDyslexic", size: 22).pointSize == 22)
+@Suite("RSVP table card decision (§5, #20 remainder)")
+struct RsvpTableCardTests {
+    private var markers: [TokenCacheFile.TableMarker] {
+        [
+            .init(chapterIndex: 0, tokenIndex: 4, rows: [["A"]], caption: "Tides"),
+            .init(chapterIndex: 0, tokenIndex: 10, rows: [["B"]]),
+            .init(chapterIndex: 1, tokenIndex: 4, rows: [["C"]], caption: "Other"),
+        ]
+    }
+
+    @Test("Exact insertion-token match; neighbours and other chapters miss")
+    func exactMatch() {
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 0, tokenIndex: 4), in: markers)?.caption == "Tides")
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 0, tokenIndex: 3), in: markers) == nil)
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 0, tokenIndex: 5), in: markers) == nil)
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 1, tokenIndex: 4), in: markers)?.caption == "Other")
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 0, tokenIndex: 4), in: []) == nil)
+    }
+
+    @Test("End-of-chapter marker matches only at the chapter's last token")
+    func endOfChapter() {
+        let endOnly = [TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 10, rows: [["B"]])]
+        #expect(RsvpTableCardPolicy.endOfChapterMarker(at: BookPosition(chapterIndex: 0, tokenIndex: 9), chapterTokenCount: 10, in: endOnly) != nil)
+        #expect(RsvpTableCardPolicy.endOfChapterMarker(at: BookPosition(chapterIndex: 0, tokenIndex: 8), chapterTokenCount: 10, in: endOnly) == nil)
+        #expect(RsvpTableCardPolicy.endOfChapterMarker(at: BookPosition(chapterIndex: 1, tokenIndex: 9), chapterTokenCount: 10, in: endOnly) == nil)
+        #expect(RsvpTableCardPolicy.endOfChapterMarker(at: BookPosition(chapterIndex: 0, tokenIndex: 9), chapterTokenCount: 0, in: endOnly) == nil)
+        // A mid-chapter marker at the last token is not an end marker.
+        let mid = [TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 9, rows: [["B"]])]
+        #expect(RsvpTableCardPolicy.endOfChapterMarker(at: BookPosition(chapterIndex: 0, tokenIndex: 9), chapterTokenCount: 10, in: mid) == nil)
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 0, tokenIndex: 9), in: mid) != nil)
+    }
+
+    @Test("Card IDs are stable per marker and distinct across insertions")
+    func cardIDs() {
+        let a = TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 4, rows: [["A"]], caption: "Tides")
+        let b = TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 10, rows: [["B"]])
+        #expect(RsvpTableCardPolicy.cardID(for: a) == RsvpTableCardPolicy.cardID(for: a))
+        #expect(RsvpTableCardPolicy.cardID(for: a) != RsvpTableCardPolicy.cardID(for: b))
+    }
+
+    @Test("Advance visits every token once; card fires exactly at insertion (no double-skip)")
+    func noDoubleSkip() {
+        let chapter = (0..<10).map { token("w\($0)", $0) }
+        let table = TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 4, rows: [["A", "B"]], caption: "T")
+        var cursor = RsvpCursor(chapters: [chapter], position: BookPosition(chapterIndex: 0, tokenIndex: 0), chunkSize: 1)
+        var visited: [BookPosition] = [cursor.position]
+        var cardPositions: [BookPosition] = []
+        if RsvpTableCardPolicy.marker(at: cursor.position, in: [table]) != nil { cardPositions.append(cursor.position) }
+        while cursor.advanceByChunk() != 0 {
+            visited.append(cursor.position)
+            if RsvpTableCardPolicy.marker(at: cursor.position, in: [table]) != nil { cardPositions.append(cursor.position) }
+        }
+        #expect(visited.map(\.tokenIndex) == Array(0..<10))
+        #expect(cardPositions == [BookPosition(chapterIndex: 0, tokenIndex: 4)])
+        // Table cell text is not in the token stream (#58) — card ≠ tokens.
+        #expect(!chapter.map(\.text).contains("A"))
+    }
+}
+
+// MARK: - Accessibility & edge cases (SPEC §12, #36) — pure helpers
+
+@Suite("RTL language detection (§12, #36)")
+struct RTLDetectionTests {
+    @Test("Arabic/Hebrew-family codes and script subtags are RTL")
+    func rtlCodes() {
+        for language in ["ar", "ar-EG", "ar_EG", "he", "iw", "fa", "fa-IR", "ur", "ps", "sd", "ug", "dv", "yi", "ckb"] {
+            #expect(BookLanguagePolicy.isRTLLanguage(language), "\(language) should be RTL")
+        }
+        // Script subtag wins even for a normally-LTR language code.
+        #expect(BookLanguagePolicy.isRTLLanguage("az-Arab"))
+        #expect(BookLanguagePolicy.isRTLLanguage("fa-Arab"))
+        // Plain-language names some EPUBs carry instead of codes.
+        #expect(BookLanguagePolicy.isRTLLanguage("Arabic"))
+        #expect(BookLanguagePolicy.isRTLLanguage("Hebrew"))
+        #expect(BookLanguagePolicy.isRTLLanguage("Persian"))
+    }
+
+    @Test("LTR languages, explicit Latin script, and missing metadata are not RTL")
+    func nonRTL() {
+        for language in ["en", "en-US", "fr", "de", "ja", "zh-Hans", "es"] {
+            #expect(!BookLanguagePolicy.isRTLLanguage(language), "\(language) should not be RTL")
+        }
+        #expect(!BookLanguagePolicy.isRTLLanguage("ar-Latn")) // explicit Latin script wins
+        #expect(!BookLanguagePolicy.isRTLLanguage(nil))
+        #expect(!BookLanguagePolicy.isRTLLanguage(""))
+        #expect(!BookLanguagePolicy.isRTLLanguage("   "))
+    }
+}
+
+@Suite("Reduce Motion trail/title helpers (§12, #36)")
+struct ReduceMotionTests {
+    @Test("Trail is static under Reduce Motion: full opacity, uniform scale")
+    func staticTrail() {
+        for index in 0..<6 {
+            #expect(ORPGeometry.nextTrailOpacity(index: index, reduceMotion: true) == 1.0)
+            #expect(ORPGeometry.trailScale(index: index, reduceMotion: true) == 1.0)
+        }
+        #expect(ORPGeometry.prevTrailOpacity(index: 0, reduceMotion: true) == 1.0)
+        #expect(ORPGeometry.prevTrailOpacity(index: 1, reduceMotion: true) == 1.0)
+    }
+
+    @Test("Without Reduce Motion the §4.1 fading trail is unchanged")
+    func normalTrailUnchanged() {
+        for index in 0..<6 {
+            #expect(ORPGeometry.nextTrailOpacity(index: index, reduceMotion: false)
+                == ORPGeometry.nextTrailOpacity(index: index))
+            #expect(ORPGeometry.trailScale(index: index, reduceMotion: false)
+                == ORPGeometry.trailScale(index: index))
+        }
+        #expect(ORPGeometry.prevTrailOpacity(index: 0, reduceMotion: false) == 0.45)
+    }
+
+    @Test("Title cards shorten under Reduce Motion, never lengthen")
+    func titleCardShortens() {
+        #expect(ORPGeometry.effectiveTitleCardDuration(1.2, reduceMotion: true) == 0.6)
+        #expect(ORPGeometry.effectiveTitleCardDuration(3.0, reduceMotion: true) == 0.6)
+        #expect(ORPGeometry.effectiveTitleCardDuration(0.4, reduceMotion: true) == 0.4)
+        #expect(ORPGeometry.effectiveTitleCardDuration(1.2, reduceMotion: false) == 1.2)
+        #expect(ORPGeometry.effectiveTitleCardDuration(0.4, reduceMotion: false) == 0.4)
+    }
+}
+
+@Suite("Very long words: scale-to-fit + 1.4× time (§12, #36 audit)")
+struct LongWordTests {
+    @Test("A 13+ letter token gets exactly the default 1.4× length multiplier")
+    func longWordTime() {
+        let compound = token("Donaudampfschifffahrtsgesellschaftskapitän", 0)
+        #expect(compound.alphanumericLength >= 13)
+        #expect(Pacing.multiplier(for: compound) == 1.4)
+        // Duration ratio vs a plain short word, ramp settled (index past ramp).
+        let config = PacingConfig(rampInEnabled: false)
+        let plain = token("word", 1)
+        let longMs = Pacing.wordDurationMs(for: compound, wpm: 450, config: config, sessionIndex: 20)
+        let plainMs = Pacing.wordDurationMs(for: plain, wpm: 450, config: config, sessionIndex: 20)
+        #expect(abs(longMs / plainMs - 1.4) < 0.0001)
+    }
+
+    @Test("A German compound wider than the strip scales to fit, never truncates")
+    func longWordFits() {
+        let scale = ORPGeometry.fitScale(wordWidth: 800, availableWidth: 366)
+        #expect(scale < 1)
+        #expect(abs(800 * scale - 366) < 0.0001)
+        // Real shaping: the compound really is wider than a phone strip at
+        // the default size, and the scaled layer fits the available width.
+        let font = UIFont.systemFont(ofSize: 34, weight: .semibold)
+        let word = "Donaudampfschifffahrtsgesellschaftskapitän"
+        let shaped = WordShaper.shape(
+            text: word, font: font, orpCharIndex: ORP.orpIndex(for: word),
+            orpColor: .systemRed, textColor: .white, orpBold: false, orpUnderline: false)
+        let available: CGFloat = 390 - 24
+        let fit = ORPGeometry.fitScale(wordWidth: shaped.totalWidth, availableWidth: available)
+        #expect(shaped.totalWidth > available)
+        #expect(fit < 1)
+        #expect(shaped.totalWidth * fit <= available + 0.5)
     }
 }
