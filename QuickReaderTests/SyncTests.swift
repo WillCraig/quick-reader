@@ -85,19 +85,27 @@ struct PositionConflictTests {
         #expect(r.reason == .furtherNewerAndSessionAtLeast30Seconds)
     }
 
-    @Test("(c) Further + newer + session < 30s -> newest wins, which is further (literal §9 reading, fallback path)")
-    func furtherNewerShortSessionNewestWins() {
-        // SPEC §9 literal reading: the ≥30s clause fails, so "otherwise newest
-        // timestamp wins" applies — and the newest entry IS the further one.
-        // The alternative reading (nearer wins here) is documented in SYNC.md
-        // as an ambiguity for the coordinator; this test pins the literal one.
+    @Test("(c') Further + newer + session < 30s -> nearer wins (SPEC §9 clarified, issue #16)")
+    func furtherNewerShortSessionNearWins() {
+        // Case (c′) as decided in SPEC §9 / issue #16: the ≥30s clause fails,
+        // so the nearer (existing) position wins even though the further
+        // entry carries the newest timestamp. This pins the reading that
+        // gives the clause teeth (anti-accidental-open, §9).
         for seconds in [29.9, 10.0, 0.0] {
             let local = snap(chapter: 2, token: 10, at: 100, sessionSeconds: seconds)
             let remote = snap(chapter: 1, token: 20, at: 0, sessionSeconds: 3_600)
             let r = PositionConflictResolver.resolve(local: local, remote: remote)
-            #expect(r.winningSnapshot == local)
-            #expect(r.reason == .newestTimestampWins)
+            #expect(r.winnerSide == .remote)
+            #expect(r.winningSnapshot == remote)
+            #expect(r.reason == .nearerWinsFurtherNewerButSessionUnder30Seconds)
         }
+        // Mirrored: further entry on the remote side still loses.
+        let nearLocal = snap(chapter: 1, token: 20, at: 0, sessionSeconds: 3_600)
+        let farRemoteShort = snap(chapter: 2, token: 10, at: 100, sessionSeconds: 10)
+        let mirrored = PositionConflictResolver.resolve(local: nearLocal, remote: farRemoteShort)
+        #expect(mirrored.winnerSide == .local)
+        #expect(mirrored.winningSnapshot == nearLocal)
+        #expect(mirrored.reason == .nearerWinsFurtherNewerButSessionUnder30Seconds)
     }
 
     @Test("(b) Further + older -> newer (nearer) wins regardless of seconds")
@@ -175,15 +183,14 @@ struct PositionConflictTests {
 
     @Test("NaN session length counts as below threshold / smallest")
     func nanSessionSeconds() {
-        // Further + newer + NaN: rule path fails, fallback returns further.
+        // Further + newer + NaN: rule path fails (>= comparison is false),
+        // so case (c′) applies and the nearer position wins.
         let far = snap(chapter: 4, token: 0, at: 100, sessionSeconds: .nan)
         let near = snap(chapter: 1, token: 0, at: 0, sessionSeconds: 3_600)
         let r = PositionConflictResolver.resolve(local: far, remote: near)
-        // (Whole-snapshot equality cannot be used here: NaN != NaN.)
-        #expect(r.winnerSide == .local)
-        #expect(r.winningSnapshot.position == far.position)
-        #expect(r.winningSnapshot.updatedAt == far.updatedAt)
-        #expect(r.reason == .newestTimestampWins)
+        #expect(r.winnerSide == .remote)
+        #expect(r.winningSnapshot == near)
+        #expect(r.reason == .nearerWinsFurtherNewerButSessionUnder30Seconds)
         // Equal position/timestamp: a real session length beats NaN.
         let withSeconds = snap(chapter: 4, token: 0, at: 0, sessionSeconds: 10)
         let withNaN = snap(chapter: 4, token: 0, at: 0, sessionSeconds: .nan)
