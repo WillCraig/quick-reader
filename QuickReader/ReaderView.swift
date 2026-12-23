@@ -67,6 +67,10 @@ struct ReaderView: View {
     @State private var chapterTitles: [String] = []
     @State private var footnotes: [FootnoteRef] = []
     @State private var tableRefs: [TokenCacheFile.TableMarker] = []
+    // §5 Full Page assets (issues #19/#21; additive wiring only).
+    @State private var imagePlacements: [TokenCacheFile.ImagePlacementData] = []
+    @State private var verseBlocks: [TokenCacheFile.VerseBlockData] = []
+    @State private var showsVerseChoice = false
     @State private var loaded = false
     @State private var loadError: String?
 
@@ -156,6 +160,14 @@ struct ReaderView: View {
             global: PacingSettings.globalConfig(),
             perBookJSON: book.settings?.pacingConfigJSON
         )
+    }
+
+    // §5/issue #21: one-time explain-and-remember verse choice, per book.
+    private var verseChoiceKey: String { "verseStepChoice-\(book.id.uuidString)" }
+    private var verseChoiceStored: String? { UserDefaults.standard.string(forKey: verseChoiceKey) }
+    private var verseStepEnabled: Bool { verseChoiceStored == "line" }
+    private func storeVerseChoice(_ value: String) {
+        UserDefaults.standard.set(value, forKey: verseChoiceKey)
     }
     private var currentChapterTokens: [Token] {
         chapters.indices.contains(position.chapterIndex) ? chapters[position.chapterIndex] : []
@@ -300,6 +312,21 @@ struct ReaderView: View {
         .onChange(of: showsPeek) { _, peek in
             if peek { isPlaying = false }
         }
+        .onChange(of: position) { _, newPosition in
+            // §5/#21: first entry into a verse/code block asks once per
+            // book how RSVP should step through preserved lines.
+            guard verseChoiceStored == nil, !verseBlocks.isEmpty,
+                  VerseLineStepper.verseBlock(containing: newPosition.tokenIndex, chapterIndex: newPosition.chapterIndex, in: verseBlocks) != nil
+            else { return }
+            isPlaying = false
+            showsVerseChoice = true
+        }
+        .alert("Poetry or code detected", isPresented: $showsVerseChoice) {
+            Button("Step line by line") { storeVerseChoice("line") }
+            Button("Read as words") { storeVerseChoice("words") }
+        } message: {
+            Text("This book has verse or code with preserved line breaks. RSVP can step one line at a time instead of reflowing it into prose words. Your choice is remembered for this book.")
+        }
         .focusable()
         .onKeyPress { press in handleKey(press) }
         // §4.6 batched saves every 5s while playing.
@@ -383,7 +410,8 @@ struct ReaderView: View {
             case .fullPage:
                 FullPageReaderView(
                     content: FullPageContent.build(chapterTokens: currentChapterTokens, footnotes: footnotes,
-                                                   tableMarkers: tableRefs, chapterIndex: position.chapterIndex),
+                                                   tableMarkers: tableRefs, chapterIndex: position.chapterIndex,
+                                                   imagePlacements: imagePlacements, verseBlocks: verseBlocks),
                     chapterTitles: chapterTitles.isEmpty ? chapters.indices.map { "Chapter \($0 + 1)" } : chapterTitles,
                     chapterIndex: position.chapterIndex,
                     fontSize: CGFloat(effectivePageFontSize),
@@ -563,6 +591,8 @@ struct ReaderView: View {
         chapterTitles = cache.chapterTitles
         footnotes = cache.footnotes
         tableRefs = cache.tableRefs
+        imagePlacements = cache.imagePlacements
+        verseBlocks = cache.verseBlocks
         // §9 restore (book-open / launch path): when both the crash-safe
         // local file and the SwiftData store-of-record position exist,
         // resolve them through PositionConflictResolver via the pure
@@ -681,6 +711,24 @@ struct ReaderView: View {
 
     private func advanceFrame() {
         let usedDuration = frameDuration
+        // §5/#21 line-step: inside a verse/code block with the per-book
+        // "line" choice, one frame moves to the next line start (and
+        // past the last line exits the block) instead of one word.
+        if verseStepEnabled {
+            if let next = VerseLineStepper.nextLineStart(after: position.tokenIndex, chapterIndex: position.chapterIndex, in: verseBlocks) {
+                wordsThisSession += max(1, next - position.tokenIndex)
+                playingSeconds += usedDuration
+                setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: next))
+                return
+            }
+            if let block = VerseLineStepper.verseBlock(containing: position.tokenIndex, chapterIndex: position.chapterIndex, in: verseBlocks),
+               let last = block.lines.last, last.end > position.tokenIndex {
+                wordsThisSession += last.end - position.tokenIndex
+                playingSeconds += usedDuration
+                setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: last.end))
+                return
+            }
+        }
         var cursor = cursorAt(position)
         let oldChapter = position.chapterIndex
         let advanced = cursor.advanceByChunk()

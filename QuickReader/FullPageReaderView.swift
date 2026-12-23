@@ -2,26 +2,31 @@ import RsvpEngine
 import SwiftUI
 import UIKit
 
-// Full-Page reader (SPEC §5): UITextView (TextKit 2) over one chapter's
-// tokens, two-way token-level sync with RSVP (§4.2/§5), TOC drawer,
-// footnote popovers, search-in-book, "RSVP from here".
+// Full-Page reader (SPEC §5): block-based rendering — headings,
+// paragraphs, verse/code lines, inline images and real table grids —
+// with true pagination (§5/issue #18: measured greedy pages, swipe or
+// buttons, no mid-word breaks), tap-to-enlarge images (#19), tables as
+// tables (#20), preserved verse lines (#21) and long-press dictionary
+// lookup (#22).
 //
-// Honest stubs (marked TODO): true pagination is approximated by
-// page-height snapping + Prev/Next page buttons; images and tables do not
-// render inline yet (tables appear as a marker line, §5 "Table — view");
-// poetry/verse line-by-line stepping (§5) is not detected here yet.
+// Position stays token-based (§4.2): the built text/ranges below are
+// unchanged for RSVP sync; pages are derived from the token stream and
+// never stored. Non-text blocks (image/table) carry an empty token
+// range at their insertion point so highlighting/scroll sync is never
+// disturbed.
 
 public struct FullPageContent: Sendable {
     public var built: ChapterTextBuilder.Built
     public var tokens: [Token]
     /// (character range in built text, footnote text) for tap popovers.
     public var footnoteMarkers: [(range: Range<Int>, text: String)]
+    /// Footnotes anchored in this chapter (for the † token segments).
+    public var footnotes: [FootnoteRef]
+    /// Ordered render blocks: text runs split at paragraph/heading/
+    /// verse boundaries, with image/table insertions at their tokens.
+    public var blocks: [ContentBlock]
 
-    public static func build(chapterTokens: [Token], footnotes: [FootnoteRef], tableMarkers: [TokenCacheFile.TableMarker], chapterIndex: Int) -> FullPageContent {
-        // Insert table markers / footnote daggers into the token stream copy
-        // as synthetic tokens is complex; instead we annotate the built text
-        // afterwards. Table handling: a marker sentence is appended at the
-        // anchor token boundary in the *display* builder below.
+    public static func build(chapterTokens: [Token], footnotes: [FootnoteRef], tableMarkers: [TokenCacheFile.TableMarker], chapterIndex: Int, imagePlacements: [TokenCacheFile.ImagePlacementData] = [], verseBlocks: [TokenCacheFile.VerseBlockData] = []) -> FullPageContent {
         let base = ChapterTextBuilder.build(tokens: chapterTokens)
         var text = base.text
         var ranges = base.ranges
@@ -36,23 +41,23 @@ public struct FullPageContent: Sendable {
             let dagger = "†"
             let nsText = text as NSString
             text = nsText.replacingCharacters(in: NSRange(location: anchorEnd, length: 0), with: dagger)
-            // Ranges after insertion point shift by 1 (Character == UTF-16 here only for ASCII dagger; dagger is 1 scalar but UTF-16 length 1 too).
-            // Recompute ranges for tokens after anchor: they were after anchorEnd.
             ranges = ranges.enumerated().map { idx, r in
                 idx > note.tokenIndex ? (r.lowerBound + 1)..<(r.upperBound + 1) : r
             }
             markers.append(((anchorEnd..<(anchorEnd + 1)), note.text))
         }
-        // TODO(§5): render EPUB images inline (tap to enlarge) and tables as
-        // real tables. For now tables are a visible marker line appended at
-        // their anchor chapter (not mid-text, offsets preserved).
-        let tablesHere = tableMarkers.filter { $0.chapterIndex == chapterIndex }
-        if !tablesHere.isEmpty {
-            text += "\n\n[Table — view]  (table rendering lands with §5 image/table work)"
-        }
-        // TODO(§5): poetry/verse/code detection → line-by-line RSVP step mode.
-        return FullPageContent(built: ChapterTextBuilder.Built(text: text, ranges: ranges),
-                               tokens: chapterTokens, footnoteMarkers: markers)
+
+        let blocks = ContentBlockBuilder.build(
+            tokens: chapterTokens,
+            tables: tableMarkers.filter { $0.chapterIndex == chapterIndex },
+            images: imagePlacements.filter { $0.chapterIndex == chapterIndex },
+            verses: verseBlocks.filter { $0.chapterIndex == chapterIndex })
+
+        return FullPageContent(
+            built: ChapterTextBuilder.Built(text: text, ranges: ranges),
+            tokens: chapterTokens, footnoteMarkers: markers,
+            footnotes: notes.sorted { $0.tokenIndex < $1.tokenIndex },
+            blocks: blocks)
     }
 
     public func tokenIndex(forCharacterOffset offset: Int) -> Int? {
@@ -61,184 +66,576 @@ public struct FullPageContent: Sendable {
     public func characterRange(ofToken tokenIndex: Int) -> Range<Int>? {
         built.ranges.indices.contains(tokenIndex) ? built.ranges[tokenIndex] : nil
     }
+
+    /// Change signature for layout caches (size/font handled by caller).
+    public var signature: String {
+        "\(built.text.hashValue)|\(tokens.count)|\(blocks.count)"
+    }
 }
 
-// MARK: - UIKit host
+// MARK: - Content blocks (§5 block model)
 
-struct FullPageTextView: UIViewRepresentable {
-    var content: FullPageContent
-    var highlightTokenIndex: Int?
-    var targetTokenIndex: Int? // scroll to this token on appear/change
-    var fontSize: CGFloat
-    /// §10/§11 page font + theme colors (defaults = previous hardcoding).
-    var fontName: String = "SF Pro"
-    var backgroundHex: String = ""
-    var textColorHex: String = ""
-    var isPaginated: Bool
-    var onFirstVisibleToken: (Int) -> Void
-    var onFootnote: (String) -> Void
-    var onUserScrolled: () -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
-
-    func makeUIView(context: Context) -> UITextView {
-        let textView: UITextView
-        // TextKit 2 (SPEC §5/§15): UITextView's TextKit-2 initializer.
-        textView = UITextView(usingTextLayoutManager: true)
-        textView.isEditable = false
-        textView.textContainerInset = UIEdgeInsets(top: 24, left: 20, bottom: 24, right: 20)
-        textView.delegate = context.coordinator
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
-        textView.addGestureRecognizer(tap)
-        context.coordinator.textView = textView
-        apply(to: textView, coordinator: context.coordinator)
-        return textView
+/// One render unit. Text blocks own their token span; image/table
+/// blocks sit at an empty insertion span so token sync is untouched.
+/// `tableRowRange` is set only on pagination fragments of a table.
+public struct ContentBlock: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case heading([Token])
+        case paragraph([Token])
+        case verse(kind: String, lines: [[Token]])
+        case image(TokenCacheFile.ImagePlacementData)
+        case table(TokenCacheFile.TableMarker)
     }
 
-    func updateUIView(_ textView: UITextView, context: Context) {
-        context.coordinator.parent = self
-        apply(to: textView, coordinator: context.coordinator)
+    public var kind: Kind
+    public var tokenRange: Range<Int>
+    public var tableRowRange: Range<Int>?
+
+    public init(kind: Kind, tokenRange: Range<Int>, tableRowRange: Range<Int>? = nil) {
+        self.kind = kind
+        self.tokenRange = tokenRange
+        self.tableRowRange = tableRowRange
     }
 
-    private func apply(to textView: UITextView, coordinator: Coordinator) {
-        let signature = "\(content.built.text.hashValue)|\(highlightTokenIndex ?? -1)|\(Int(fontSize))|\(content.tokens.count)|\(fontName)|\(backgroundHex)|\(textColorHex)"
-        if coordinator.appliedSignature != signature {
-            coordinator.appliedSignature = signature
-            coordinator.appliedContent = content
-            let font = qrFont(name: fontName, size: fontSize)
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = fontSize * 0.35
-            paragraph.paragraphSpacing = fontSize * 0.7
-            let attributed = NSMutableAttributedString(string: content.built.text)
-            attributed.addAttribute(.font, value: font, range: NSRange(location: 0, length: (content.built.text as NSString).length))
-            let textColor = textColorHex.isEmpty ? UIColor.label : uiColor(hex: textColorHex, fallback: .label)
-            attributed.addAttribute(.foregroundColor, value: textColor, range: NSRange(location: 0, length: (content.built.text as NSString).length))
-            attributed.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: (content.built.text as NSString).length))
-            // Italic/bold runs from tokens (§4.2 emphasis preserved for Full Page)
-            let nsText = content.built.text as NSString
-            for token in content.tokens where token.isItalic || token.isBold {
-                guard let range = content.characterRange(ofToken: token.tokenIndex) else { continue }
-                let nsRange = NSRange(location: range.lowerBound, length: range.upperBound - range.lowerBound)
-                guard nsRange.location + nsRange.length <= nsText.length else { continue }
-                var traits: UIFontDescriptor.SymbolicTraits = []
-                if token.isBold { traits.insert(.traitBold) }
-                if token.isItalic { traits.insert(.traitItalic) }
-                if let d = font.fontDescriptor.withSymbolicTraits(traits) {
-                    attributed.addAttribute(.font, value: UIFont(descriptor: d, size: fontSize), range: nsRange)
-                }
-            }
-            // Heading tokens larger (§4.2)
-            let headingFont = font.fontDescriptor.withSymbolicTraits(.traitBold)
-                .map { UIFont(descriptor: $0, size: fontSize * 1.4) }
-                ?? UIFont.systemFont(ofSize: fontSize * 1.4, weight: .bold)
-            for token in content.tokens where token.isHeading {
-                guard let range = content.characterRange(ofToken: token.tokenIndex) else { continue }
-                attributed.addAttribute(.font, value: headingFont,
-                                        range: NSRange(location: range.lowerBound, length: range.upperBound - range.lowerBound))
-            }
-            textView.attributedText = attributed
-            textView.backgroundColor = backgroundHex.isEmpty ? .systemBackground : uiColor(hex: backgroundHex, fallback: .systemBackground)
+    public var firstTokenIndex: Int { tokenRange.lowerBound }
+    public var isTable: Bool { if case .table = kind { return true }; return false }
+}
+
+public enum ContentBlockBuilder {
+    /// Splits a chapter's tokens into blocks in reading order,
+    /// inserting images/tables at their token insertion points and
+    /// keeping detected verse/code runs as single line blocks.
+    public static func build(tokens: [Token],
+                             tables: [TokenCacheFile.TableMarker],
+                             images: [TokenCacheFile.ImagePlacementData],
+                             verses: [TokenCacheFile.VerseBlockData]) -> [ContentBlock] {
+        let count = tokens.count
+        // Non-text insertions keyed by clamped token index; images
+        // before tables at the same point (reading-order producers put
+        // figures before tables at a shared boundary in practice).
+        var insertions: [Int: [ContentBlock.Kind]] = [:]
+        for image in images.sorted(by: { $0.tokenIndex < $1.tokenIndex }) {
+            insertions[min(max(image.tokenIndex, 0), count), default: []].append(.image(image))
         }
-        // Highlight current token briefly (§5 double-tap-in opens highlighted)
-        if let highlightTokenIndex, coordinator.lastHighlightToken != highlightTokenIndex,
-           let range = content.characterRange(ofToken: highlightTokenIndex) {
-            coordinator.lastHighlightToken = highlightTokenIndex
-            let nsRange = NSRange(location: range.lowerBound, length: range.upperBound - range.lowerBound)
-            // Rebuild storage with highlight, then clear after 1.2s by reapplying base.
-            if let attributed = textView.attributedText?.mutableCopy() as? NSMutableAttributedString,
-               nsRange.location + nsRange.length <= (textView.text as NSString).length {
-                attributed.addAttribute(.backgroundColor, value: UIColor.systemYellow.withAlphaComponent(0.45), range: nsRange)
-                textView.attributedText = attributed
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak textView] in
-                    guard let textView, let base = textView.attributedText?.mutableCopy() as? NSMutableAttributedString else { return }
-                    base.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: (textView.text as NSString).length))
-                    textView.attributedText = base
+        for table in tables.sorted(by: { $0.tokenIndex < $1.tokenIndex }) {
+            insertions[min(max(table.tokenIndex, 0), count), default: []].append(.table(table))
+        }
+        let insertionIndices = Set(insertions.keys)
+
+        // Validated verse blocks by start token (lines clamped/dropped).
+        var verseByStart: [Int: TokenCacheFile.VerseBlockData] = [:]
+        var verseEndByStart: [Int: Int] = [:]
+        for verse in verses.sorted(by: { $0.startTokenIndex < $1.startTokenIndex }) {
+            let lines = verse.lines.compactMap { line -> TokenCacheFile.VerseBlockData.LineSpan? in
+                let start = min(max(line.start, 0), count), end = min(max(line.end, 0), count)
+                return end > start ? .init(start: start, end: end) : nil
+            }
+            guard let first = lines.first, let last = lines.last else { continue }
+            let cleaned = TokenCacheFile.VerseBlockData(
+                chapterIndex: verse.chapterIndex, startTokenIndex: first.start,
+                kind: verse.kind, lines: lines)
+            verseByStart[first.start] = cleaned
+            verseEndByStart[first.start] = last.end
+        }
+
+        var blocks: [ContentBlock] = []
+        func flushInsertions(upTo index: Int) {
+            for key in insertionIndices.sorted() where key <= index {
+                for kind in insertions[key, default: []] {
+                    blocks.append(ContentBlock(kind: kind, tokenRange: key..<key))
                 }
+                insertions[key] = []
             }
         }
-        // Scroll to target token (§5 sync; paginated = snap to page boundary)
-        if let targetTokenIndex, coordinator.lastScrolledToken != targetTokenIndex,
-           let range = content.characterRange(ofToken: targetTokenIndex) {
-            coordinator.lastScrolledToken = targetTokenIndex
-            DispatchQueue.main.async {
-                let nsRange = NSRange(location: range.lowerBound, length: range.upperBound - range.lowerBound)
-                let glyphRange = (textView.text as NSString)
-                _ = glyphRange
-                // Character offset -> point via layout: use bounding rect of range.
-                if let first = textView.position(from: textView.beginningOfDocument, offset: nsRange.location),
-                   let last = textView.position(from: first, offset: max(1, nsRange.length)),
-                   let textRange = textView.selectionRange(from: first, to: last) {
-                    var rect = textView.firstRect(for: textRange)
-                    rect.origin.y -= 40
-                    var y = max(0, rect.minY - textView.textContainerInset.top)
-                    if isPaginated {
-                        let pageH = max(1, textView.bounds.height)
-                        y = (y / pageH).rounded(.down) * pageH
+
+        var i = 0
+        while i < count {
+            flushInsertions(upTo: i)
+            if let verse = verseByStart[i], let end = verseEndByStart[i] {
+                let lines = verse.lines.map { Array(tokens[$0.start..<$0.end]) }
+                blocks.append(ContentBlock(kind: .verse(kind: verse.kind, lines: lines), tokenRange: i..<end))
+                i = end
+                continue
+            }
+            if tokens[i].isHeading {
+                var j = i + 1
+                while j < count, tokens[j].isHeading, verseByStart[j] == nil, !insertionIndices.contains(j) {
+                    j += 1
+                }
+                blocks.append(ContentBlock(kind: .heading(Array(tokens[i..<j])), tokenRange: i..<j))
+                i = j
+                continue
+            }
+            var j = i + 1
+            while j < count, !tokens[j].isParagraphStart, !tokens[j].isHeading,
+                  verseByStart[j] == nil, !insertionIndices.contains(j) {
+                j += 1
+            }
+            blocks.append(ContentBlock(kind: .paragraph(Array(tokens[i..<j])), tokenRange: i..<j))
+            i = j
+        }
+        flushInsertions(upTo: count)
+        return blocks
+    }
+}
+
+// MARK: - Pagination (§5, issue #18)
+
+/// Pure greedy paginator over pre-measured block heights: a block that
+/// cannot fit joins the next page whole (never split mid-word); an
+/// oversize block sits alone on its page (callers pre-fragment text
+/// blocks with ``BlockPaginator/fragment(_:width:fontSize:pageHeight:)``).
+public enum BlockPaginator {
+    public static func pages(blockHeights: [Double], pageHeight: Double, spacing: Double) -> [Range<Int>] {
+        guard !blockHeights.isEmpty, pageHeight > 0 else { return [] }
+        var pages: [Range<Int>] = []
+        var start = 0
+        var used = 0.0
+        for index in blockHeights.indices {
+            let height = blockHeights[index]
+            if index > start, used + spacing + height > pageHeight + 0.5 {
+                pages.append(start..<index)
+                start = index
+                used = 0
+            }
+            used += (index == start ? height : spacing + height)
+        }
+        pages.append(start..<blockHeights.count)
+        return pages
+    }
+
+    /// Index of the page containing `tokenIndex` (clamped to ends;
+    /// image/table insertion points resolve to their page by range).
+    public static func pageIndex(containing tokenIndex: Int, in blocks: [ContentBlock], pages: [Range<Int>]) -> Int {
+        guard !pages.isEmpty, !blocks.isEmpty else { return 0 }
+        if let block = blockIndex(containing: tokenIndex, in: blocks) {
+            if let page = pages.firstIndex(where: { $0.contains(block) }) { return page }
+        }
+        // Token past the last text block: last page.
+        return pages.count - 1
+    }
+
+    public static func blockIndex(containing tokenIndex: Int, in blocks: [ContentBlock]) -> Int? {
+        if let exact = blocks.firstIndex(where: { $0.tokenRange.contains(tokenIndex) }) { return exact }
+        // Empty-range insertions / end-of-chapter: nearest block at or
+        // before the token.
+        return blocks.lastIndex(where: { $0.firstTokenIndex <= tokenIndex }) ?? blocks.indices.first
+    }
+
+    /// Splits blocks taller than one page into page-sized fragments
+    /// (paragraphs/headings by tokens, verse by lines, tables by row
+    /// groups) so no page ever needs mid-word surgery (§5).
+    public static func fragment(_ blocks: [ContentBlock], width: Double, fontSize: Double, pageHeight: Double) -> [ContentBlock] {
+        var out: [ContentBlock] = []
+        for block in blocks {
+            let height = BlockMeasurer.height(of: block, width: width, fontSize: fontSize, maxHeight: pageHeight)
+            guard height > pageHeight else { out.append(block); continue }
+            switch block.kind {
+            case .heading(let tokens):
+                out.append(contentsOf: fragmentText(tokens, isHeading: true, block: block, width: width, fontSize: fontSize, pageHeight: pageHeight))
+            case .paragraph(let tokens):
+                out.append(contentsOf: fragmentText(tokens, isHeading: false, block: block, width: width, fontSize: fontSize, pageHeight: pageHeight))
+            case .verse(let kind, let lines):
+                var start = 0
+                while start < lines.count {
+                    var end = start + 1
+                    while end < lines.count {
+                        let h = BlockMeasurer.height(of: ContentBlock(kind: .verse(kind: kind, lines: Array(lines[start...end])), tokenRange: block.tokenRange), width: width, fontSize: fontSize, maxHeight: .infinity)
+                        if h > pageHeight { break }
+                        end += 1
                     }
-                    textView.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+                    let slice = Array(lines[start..<end])
+                    let first = slice.first?.first?.tokenIndex ?? block.tokenRange.lowerBound
+                    let lastEnd = (slice.last?.last?.tokenIndex ?? first) + 1
+                    out.append(ContentBlock(kind: .verse(kind: kind, lines: slice), tokenRange: first..<max(first + 1, lastEnd)))
+                    start = end
+                }
+            case .table(let marker):
+                let rows = marker.rows
+                var start = 0
+                while start < rows.count {
+                    var end = start + 1
+                    while end < rows.count {
+                        let h = BlockMeasurer.tableHeight(rows: Array(rows[start...end]), width: width, fontSize: fontSize)
+                        if h > pageHeight { break }
+                        end += 1
+                    }
+                    let fragment = ContentBlock(kind: .table(marker), tokenRange: block.tokenRange, tableRowRange: start..<end)
+                    out.append(fragment)
+                    start = end
+                }
+                if rows.isEmpty { out.append(block) }
+            case .image:
+                out.append(block) // height capped at render/measure time
+            }
+        }
+        return out
+    }
+
+    private static func fragmentText(_ tokens: [Token], isHeading: Bool, block: ContentBlock, width: Double, fontSize: Double, pageHeight: Double) -> [ContentBlock] {
+        var out: [ContentBlock] = []
+        var start = 0
+        while start < tokens.count {
+            var end = start + 1
+            while end < tokens.count {
+                let slice = Array(tokens[start...end])
+                let probe = ContentBlock(kind: isHeading ? .heading(slice) : .paragraph(slice), tokenRange: block.tokenRange)
+                if BlockMeasurer.height(of: probe, width: width, fontSize: fontSize, maxHeight: .infinity) > pageHeight { break }
+                end += 1
+            }
+            let slice = Array(tokens[start..<end])
+            let first = slice.first?.tokenIndex ?? block.tokenRange.lowerBound
+            let lastEnd = (slice.last?.tokenIndex ?? first) + 1
+            out.append(ContentBlock(kind: isHeading ? .heading(slice) : .paragraph(slice),
+                                    tokenRange: first..<max(first + 1, lastEnd)))
+            start = end
+        }
+        return out
+    }
+}
+
+// MARK: - Block measurement (pagination heights)
+
+/// UIKit text measurement mirroring the SwiftUI render metrics
+/// (font size, 0.35 line spacing, 0.7 paragraph spacing, 20pt side
+/// insets handled by the caller's content width).
+enum BlockMeasurer {
+    static let blockSpacing: Double = 14
+
+    static func paragraphStyle(fontSize: Double) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = fontSize * 0.35
+        style.paragraphSpacing = fontSize * 0.7
+        return style
+    }
+
+    static func textHeight(_ text: String, font: UIFont, width: Double, fontSize: Double) -> Double {
+        guard !text.isEmpty, width > 0 else { return fontSize * 1.4 }
+        let attributed = NSAttributedString(string: text, attributes: [
+            .font: font,
+            .paragraphStyle: paragraphStyle(fontSize: fontSize),
+        ])
+        let rect = attributed.boundingRect(
+            with: CGSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        return ceil(rect.height)
+    }
+
+    static func height(of block: ContentBlock, width: Double, fontSize: Double, maxHeight: Double) -> Double {
+        switch block.kind {
+        case .heading(let tokens):
+            let font = UIFont.systemFont(ofSize: fontSize * 1.4, weight: .bold)
+            return textHeight(tokens.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize * 1.4)
+        case .paragraph(let tokens):
+            let font = UIFont.systemFont(ofSize: fontSize)
+            return textHeight(tokens.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize)
+        case .verse(let kind, let lines):
+            let font: UIFont = kind == "code"
+                ? UIFont.monospacedSystemFont(ofSize: fontSize * 0.9, weight: .regular)
+                : UIFont.systemFont(ofSize: fontSize)
+            var total = 0.0
+            for line in lines {
+                total += textHeight(line.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize)
+            }
+            return total + Double(max(0, lines.count - 1)) * 2
+        case .image(let placement):
+            return imageHeight(placement: placement, width: width, maxHeight: maxHeight)
+        case .table(let marker):
+            let range = block.tableRowRange ?? 0..<marker.rows.count
+            let rows = Array(marker.rows[range])
+            return tableHeight(rows: rows, width: width, fontSize: fontSize) + (marker.caption == nil ? 0 : fontSize * 1.6)
+        }
+    }
+
+    static func imageHeight(placement: TokenCacheFile.ImagePlacementData, width: Double, maxHeight: Double) -> Double {
+        guard let data = placement.data, let image = UIImage(data: data), image.size.width > 0 else {
+            return max(90, width * 0.25) // placeholder/caption block
+        }
+        let fitted = width * image.size.height / image.size.width
+        let cap = maxHeight.isFinite ? maxHeight : .greatestFiniteMagnitude
+        return min(fitted, cap)
+    }
+
+    static func tableHeight(rows: [[String]], width: Double, fontSize: Double) -> Double {
+        guard !rows.isEmpty else { return fontSize * 2 }
+        let columns = max(1, rows.map(\.count).max() ?? 1)
+        let cellWidth = max(110, width / Double(columns)) - 12
+        let cellFont = UIFont.systemFont(ofSize: 13)
+        var total = 0.0
+        for row in rows {
+            var rowHeight = 0.0
+            for cell in row {
+                let rect = (cell as NSString).boundingRect(
+                    with: CGSize(width: cellWidth, height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: [.font: cellFont], context: nil)
+                rowHeight = max(rowHeight, ceil(rect.height))
+            }
+            total += rowHeight + 12 // cell padding
+        }
+        return total
+    }
+}
+
+// MARK: - Dictionary lookup (§5, issue #22)
+
+/// Pure term cleaning for dictionary lookup: strip surrounding
+/// punctuation/quotes, require at least one letter and two characters
+/// (single letters and pure numbers have no useful definition entry).
+public enum DictionaryTerm {
+    public static func term(from word: String) -> String? {
+        let stripped = word.trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”‘’()[]{}<>«».,;:!?…—–-"))
+        guard stripped.count >= 2, stripped.contains(where: { $0.isLetter }) else { return nil }
+        return stripped
+    }
+}
+
+// MARK: - Verse line stepping (§5, issue #21)
+
+/// Line-stepping over detected verse blocks: from any token inside a
+/// block, the next step lands on the following line's first token
+/// (nil past the last line — the caller falls back to normal advance,
+/// which exits the block).
+public enum VerseLineStepper {
+    public static func verseBlock(containing tokenIndex: Int, chapterIndex: Int, in blocks: [TokenCacheFile.VerseBlockData]) -> TokenCacheFile.VerseBlockData? {
+        blocks.first { block in
+            guard block.chapterIndex == chapterIndex,
+                  let first = block.lines.first, let last = block.lines.last else { return false }
+            return tokenIndex >= first.start && tokenIndex < last.end
+        }
+    }
+
+    public static func nextLineStart(after tokenIndex: Int, chapterIndex: Int, in blocks: [TokenCacheFile.VerseBlockData]) -> Int? {
+        guard let block = verseBlock(containing: tokenIndex, chapterIndex: chapterIndex, in: blocks) else { return nil }
+        let currentLineStart = block.lines.last(where: { $0.start <= tokenIndex })?.start ?? block.startTokenIndex
+        return block.lines.first(where: { $0.start > currentLineStart })?.start
+    }
+}
+
+// MARK: - Token flow layout (per-token tap/long-press targets)
+
+/// Left-to-right wrapping layout: one subview per token, so paragraph
+/// text keeps true per-word gestures (tap = position, long-press =
+/// dictionary, highlighted token background) while wrapping normally.
+struct FlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 5
+    var verticalSpacing: CGFloat = 6
+
+    private func rows(width: CGFloat, subviews: Subviews) -> [[(index: Int, size: CGSize)]] {
+        var lines: [[(index: Int, size: CGSize)]] = []
+        var current: [(index: Int, size: CGSize)] = []
+        var used: CGFloat = 0
+        for (index, subview) in subviews.enumerated() {
+            let size = subview.sizeThatFits(.unspecified)
+            let needed = current.isEmpty ? size.width : used + horizontalSpacing + size.width
+            if !current.isEmpty, needed > width {
+                lines.append(current)
+                current = [(index, size)]
+                used = size.width
+            } else {
+                current.append((index, size))
+                used = needed
+            }
+        }
+        if !current.isEmpty { lines.append(current) }
+        return lines
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) -> CGSize {
+        let width = proposal.width ?? 0
+        let lines = rows(width: width, subviews: subviews)
+        var height: CGFloat = 0
+        for (i, line) in lines.enumerated() {
+            height += (line.map(\.size.height).max() ?? 0) + (i > 0 ? verticalSpacing : 0)
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) {
+        let lines = rows(width: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for line in lines {
+            let lineHeight = line.map(\.size.height).max() ?? 0
+            var x = bounds.minX
+            for entry in line {
+                subviews[entry.index].place(
+                    at: CGPoint(x: x, y: y), proposal: ProposedViewSize(entry.size))
+                x += entry.size.width + horizontalSpacing
+            }
+            y += lineHeight + verticalSpacing
+        }
+    }
+}
+
+// MARK: - Block rendering
+
+private struct BlockContentView: View {
+    var block: ContentBlock
+    var fontSize: CGFloat
+    /// §10 page font (RUN 2 graft): applied to heading/paragraph/verse text.
+    var fontName: String = "SF Pro"
+    var textColorHex: String = ""
+    var highlightToken: Int?
+    /// tokenIndex -> footnote text († segments).
+    var footnoteByToken: [Int: String]
+    var imageMaxHeight: Double
+    var onTapToken: (Int) -> Void
+    var onLongPressToken: (Token) -> Void
+    var onFootnote: (String) -> Void
+    var onImageTap: (UIImage) -> Void
+
+    var body: some View {
+        switch block.kind {
+        case .heading(let tokens):
+            tokenFlow(tokens, font: Font(qrFont(name: fontName, size: fontSize * 1.4, weight: .bold)), spacing: fontSize * 0.5)
+        case .paragraph(let tokens):
+            tokenFlow(tokens, font: Font(qrFont(name: fontName, size: fontSize)), spacing: fontSize * 0.35)
+        case .verse(let kind, let lines):
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(lines.indices, id: \.self) { lineIndex in
+                    tokenFlow(lines[lineIndex],
+                              font: kind == "code" ? .system(size: fontSize * 0.9, design: .monospaced) : Font(qrFont(name: fontName, size: fontSize)),
+                              spacing: fontSize * 0.2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .image(let placement):
+            imageBlock(placement)
+        case .table(let marker):
+            tableBlock(marker)
+        }
+    }
+
+    private func tokenFont(base: Font, token: Token) -> Font {
+        var font = base
+        if token.isItalic { font = font.italic() }
+        if token.isBold { font = font.weight(.bold) }
+        return font
+    }
+
+    @ViewBuilder
+    private func tokenFlow(_ tokens: [Token], font: Font, spacing: CGFloat) -> some View {
+        FlowLayout(horizontalSpacing: 5, verticalSpacing: spacing) {
+            ForEach(tokens, id: \.tokenIndex) { token in
+                HStack(spacing: 0) {
+                    Text(token.text)
+                        .font(tokenFont(base: font, token: token))
+                        .foregroundStyle(textColorHex.isEmpty ? Color.primary : Color(uiColor(hex: textColorHex, fallback: .label)))
+                        .background(token.tokenIndex == highlightToken
+                                    ? Color.yellow.opacity(0.45) : Color.clear)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .onTapGesture { onTapToken(token.tokenIndex) }
+                        .onLongPressGesture(minimumDuration: 0.35) { onLongPressToken(token) }
+                    if let note = footnoteByToken[token.tokenIndex] {
+                        Text("†")
+                            .font(font)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .onTapGesture { onFootnote(note) }
+                    }
                 }
             }
         }
-        coordinator.currentContent = content
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate {
-        var parent: FullPageTextView
-        var textView: UITextView?
-        var appliedSignature: String?
-        var appliedContent: FullPageContent?
-        var currentContent: FullPageContent?
-        var lastHighlightToken: Int?
-        var lastScrolledToken: Int?
-
-        init(parent: FullPageTextView) { self.parent = parent }
-
-        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard let textView, let content = currentContent else { return }
-            let point = gesture.location(in: textView)
-            guard let position = textView.closestPosition(to: point) else { return }
-            let offset = textView.offset(from: textView.beginningOfDocument, to: position)
-            for marker in content.footnoteMarkers where marker.range.contains(offset) {
-                parent.onFootnote(marker.text)
-                return
+    @ViewBuilder
+    private func imageBlock(_ placement: TokenCacheFile.ImagePlacementData) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let data = placement.data, let uiImage = UIImage(data: data) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: imageMaxHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .onTapGesture { onImageTap(uiImage) }
+                    .accessibilityLabel(placement.altText ?? "Illustration")
+            } else {
+                HStack(spacing: 10) {
+                    Image(systemName: "photo")
+                    Text(placement.altText ?? "Image unavailable")
+                        .font(.caption)
+                }
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 90)
+                .background(Color(uiColor: .secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            if let alt = placement.altText, !alt.isEmpty, placement.data != nil {
+                Text(alt)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
-        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-            if !decelerate { parent.onUserScrolled(); reportFirstVisible() }
+    @ViewBuilder
+    private func tableBlock(_ marker: TokenCacheFile.TableMarker) -> some View {
+        let range = block.tableRowRange ?? 0..<marker.rows.count
+        let rows = Array(marker.rows[range])
+        VStack(alignment: .leading, spacing: 6) {
+            if let caption = marker.caption, !caption.isEmpty {
+                Text(caption).font(.system(size: fontSize * 0.85, weight: .semibold))
+            }
+            if rows.isEmpty {
+                Text("[Table — no readable rows]").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                        ForEach(rows.indices, id: \.self) { rowIndex in
+                            let isHeader = (range.lowerBound + rowIndex) == 0
+                            GridRow {
+                                ForEach(rows[rowIndex].indices, id: \.self) { cellIndex in
+                                    Text(rows[rowIndex][cellIndex])
+                                        .font(.system(size: 13, weight: isHeader ? .semibold : .regular))
+                                        .frame(minWidth: 110, alignment: .leading)
+                                        .padding(6)
+                                        .background(isHeader ? Color(uiColor: .secondarySystemBackground) : Color.clear)
+                                        .border(Color.secondary.opacity(0.35), width: 0.5)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-            parent.onUserScrolled(); reportFirstVisible()
-        }
-
-        /// First visible token via character offset of the top visible point (§5).
-        func reportFirstVisible() {
-            guard let textView, let content = currentContent else { return }
-            let point = CGPoint(x: textView.bounds.minX + 24,
-                                y: textView.contentOffset.y + textView.textContainerInset.top + 4)
-            guard let position = textView.closestPosition(to: point) else { return }
-            let characterOffset = textView.offset(from: textView.beginningOfDocument, to: position)
-            guard let token = content.tokenIndex(forCharacterOffset: characterOffset) else { return }
-            parent.onFirstVisibleToken(token)
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-// selectionRange(from:to:) convenience on UITextView (iOS 16+ has selectionRange(in:)... use textRange)
-private extension UITextView {
-    func selectionRange(from first: UITextPosition, to last: UITextPosition) -> UITextRange? {
-        textRange(from: first, to: last)
+// MARK: - Dictionary host (§5, issue #22)
+
+/// System dictionary (`UIReferenceLibraryViewController`, offline)
+/// wrapped for SwiftUI. Availability is checked by the caller via
+/// `dictionaryHasDefinition(forTerm:)`; no definition → graceful alert.
+private struct DictionaryHost: UIViewControllerRepresentable {
+    var term: String
+    func makeUIViewController(context: Context) -> UIReferenceLibraryViewController {
+        UIReferenceLibraryViewController(term: term)
+    }
+    func updateUIViewController(_ uiViewController: UIReferenceLibraryViewController, context: Context) {}
+}
+
+// MARK: - Scroll-mode first-visible tracking
+
+private struct BlockTopPreferenceKey: PreferenceKey {
+    static let defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }
 
-// MARK: - SwiftUI wrapper with TOC + search (§5)
+// MARK: - SwiftUI wrapper with TOC + search + pagination (§5)
 
 struct FullPageReaderView: View {
     var content: FullPageContent
     var chapterTitles: [String]
     var chapterIndex: Int
     var fontSize: CGFloat
-    /// §10/§11 page font + theme (defaults = previous system look).
+    /// §10/§11 page font + theme (RUN 2 merge graft from #57): consumed by
+    /// BlockContentView text + background. Pagination measurement still
+    /// uses system-font metrics (BlockMeasurer) — custom-font paging
+    /// precision is Wave-2 #30/#31 work.
     var fontName: String = "SF Pro"
     var backgroundHex: String = ""
     var textColorHex: String = ""
@@ -257,66 +654,301 @@ struct FullPageReaderView: View {
     @State private var footnoteText: String?
     @State private var firstVisibleToken: Int = 0
     @State private var targetToken: Int?
+    // Pagination state (§5/#18)
+    @State private var currentPage = 0
+    @State private var anchorToken: Int?
+    @State private var suppressPageReport = false
+    @State private var layoutSignature = ""
+    @State private var pageBlocks: [ContentBlock] = []
+    @State private var pages: [Range<Int>] = []
+    // Dictionary (#22) + image enlargement (#19)
+    @State private var dictionaryTerm: String?
+    @State private var noDefinitionTerm: String?
+    @State private var enlargedImage: UIImage?
+    @State private var enlargedScale: CGFloat = 1
+    @State private var enlargedOffset: CGSize = .zero
+    // Scroll mode (§5 continuous)
+    @State private var hasScrolled = false
+    @State private var lastReportedToken: Int?
+
+    private var footnoteByToken: [Int: String] {
+        Dictionary(content.footnotes.map { ($0.tokenIndex, $0.text) }, uniquingKeysWith: { first, _ in first })
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            FullPageTextView(
-                content: content,
-                highlightTokenIndex: highlightToken,
-                targetTokenIndex: targetToken ?? (highlightToken != nil ? highlightToken : nil),
-                fontSize: fontSize,
-                fontName: fontName,
-                backgroundHex: backgroundHex,
-                textColorHex: textColorHex,
-                isPaginated: isPaginated,
-                onFirstVisibleToken: { firstVisibleToken = $0; onPositionChange($0) },
-                onFootnote: { footnoteText = $0 },
-                onUserScrolled: {}
-            )
-            .ignoresSafeArea(edges: .bottom)
-
-            if showsSearch {
-                searchPanel
+        GeometryReader { proxy in
+            let width = max(200, proxy.size.width - 40)
+            let height = max(240, proxy.size.height - 24)
+            let signature = "\(Int(proxy.size.width))x\(Int(proxy.size.height))|\(Int(fontSize))|\(content.signature)|\(fontName)|\(backgroundHex)|\(textColorHex)"
+            ScrollViewReader { scrollProxy in
+                Group {
+                    if content.blocks.isEmpty {
+                        ContentUnavailableView("No text in this chapter", systemImage: "doc.text")
+                    } else if isPaginated, !pages.isEmpty, layoutSignature == signature {
+                        paginatedView(pageHeight: height)
+                    } else {
+                        scrollView(width: width, pageHeight: height, proxy: scrollProxy)
+                    }
+                }
             }
+            .task(id: signature) {
+                guard isPaginated else { return }
+                let measured = await measurePages(width: width, height: height)
+                pageBlocks = measured.0
+                pages = measured.1
+                layoutSignature = signature
+                // Land on the page holding the RSVP anchor word (§5 sync).
+                let anchor = anchorToken ?? highlightToken ?? targetToken ?? 0
+                suppressPageReport = true
+                currentPage = BlockPaginator.pageIndex(containing: anchor, in: measured.0, pages: measured.1)
+            }
+            .onChange(of: highlightToken) { _, new in
+                targetToken = new
+                guard let new else { return }
+                anchorToken = new
+                if isPaginated, !pages.isEmpty {
+                    suppressPageReport = true
+                    currentPage = BlockPaginator.pageIndex(containing: new, in: pageBlocks, pages: pages)
+                }
+            }
+            .onChange(of: currentPage) { _, page in
+                guard pages.indices.contains(page) else { return }
+                let firstBlock = pageBlocks.indices.contains(pages[page].lowerBound) ? pageBlocks[pages[page].lowerBound] : nil
+                let token = firstBlock?.firstTokenIndex ?? 0
+                firstVisibleToken = token
+                anchorToken = token
+                if suppressPageReport {
+                    suppressPageReport = false
+                } else {
+                    onPositionChange(token)
+                }
+            }
+        }
+        if showsSearch { searchPanel }
         }
         .toolbar {
             ToolbarItemGroup(placement: .bottomBar) {
                 Button { showsTOC = true } label: { Label("Contents", systemImage: "list.bullet") }
                 Button { showsSearch.toggle() } label: { Label("Search", systemImage: "magnifyingglass") }
                 Spacer()
+                if isPaginated, !pages.isEmpty {
+                    Button { if currentPage > 0 { currentPage -= 1 } } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .disabled(currentPage <= 0)
+                    .accessibilityLabel("Previous page")
+                    Text("Page \(currentPage + 1) of \(pages.count)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button { if currentPage < pages.count - 1 { currentPage += 1 } } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    .disabled(currentPage >= pages.count - 1)
+                    .accessibilityLabel("Next page")
+                    Spacer()
+                }
                 Button("RSVP from here") {
                     onJumpToRSVP(firstVisibleToken)
                 }
                 .disabled(content.tokens.isEmpty)
             }
         }
-        .sheet(isPresented: $showsTOC) {
-            NavigationStack {
-                List {
-                    ForEach(chapterTitles.indices, id: \.self) { idx in
-                        Button {
-                            showsTOC = false
-                            onSelectChapter(idx)
-                        } label: {
-                            HStack {
-                                Text(chapterTitles[idx])
-                                Spacer()
-                                if idx == chapterIndex { Image(systemName: "checkmark") }
-                            }
-                        }
-                        .foregroundStyle(.primary)
-                    }
-                }
-                .navigationTitle("Contents")
+        .background(backgroundHex.isEmpty ? Color.clear : Color(uiColor(hex: backgroundHex, fallback: .systemBackground)))
+        .sheet(isPresented: Binding(get: { showsTOC }, set: { showsTOC = $0 })) {
+            tocSheet
+        }
+        .sheet(isPresented: Binding(get: { dictionaryTerm != nil }, set: { if !$0 { dictionaryTerm = nil } })) {
+            if let dictionaryTerm {
+                DictionaryHost(term: dictionaryTerm)
+                    .ignoresSafeArea()
             }
-            .presentationDetents([.medium, .large])
         }
         .alert("Footnote", isPresented: Binding(get: { footnoteText != nil }, set: { if !$0 { footnoteText = nil } })) {
             Button("Done", role: .cancel) { footnoteText = nil }
         } message: {
             Text(footnoteText ?? "")
         }
-        .onChange(of: highlightToken) { _, new in targetToken = new }
+        .alert("No definition", isPresented: Binding(get: { noDefinitionTerm != nil }, set: { if !$0 { noDefinitionTerm = nil } })) {
+            Button("OK", role: .cancel) { noDefinitionTerm = nil }
+        } message: {
+            Text("No dictionary definition for “\(noDefinitionTerm ?? "")” on this device. The system dictionary may not be downloaded yet (Settings → General → Dictionary).")
+        }
+        .fullScreenCover(isPresented: Binding(get: { enlargedImage != nil }, set: { if !$0 { enlargedImage = nil; enlargedScale = 1; enlargedOffset = .zero } })) {
+            if let enlargedImage { imageZoomView(enlargedImage) }
+        }
+        .onAppear {
+            anchorToken = highlightToken
+            firstVisibleToken = highlightToken ?? 0
+        }
+    }
+
+    /// Off-main measurement + fragmentation + greedy paging (§18).
+    private func measurePages(width: Double, height: Double) async -> ([ContentBlock], [Range<Int>]) {
+        let blocks: [ContentBlock] = content.blocks
+        let fontSizeValue: Double = Double(fontSize)
+        let pageHeight: Double = Double(height)
+        let contentWidth: Double = width
+        return await Task.detached(priority: .utility) { () -> ([ContentBlock], [Range<Int>]) in
+            let fragments: [ContentBlock] = BlockPaginator.fragment(
+                blocks, width: contentWidth, fontSize: fontSizeValue, pageHeight: pageHeight)
+            let heights: [Double] = fragments.map { block in
+                BlockMeasurer.height(of: block, width: contentWidth, fontSize: fontSizeValue, maxHeight: pageHeight)
+            }
+            let pages: [Range<Int>] = BlockPaginator.pages(
+                blockHeights: heights, pageHeight: pageHeight, spacing: BlockMeasurer.blockSpacing)
+            return (fragments, pages)
+        }.value
+    }
+
+    // MARK: Paginated (§18): TabView pages, swipe + buttons, instant turns
+
+    private func paginatedView(pageHeight: CGFloat) -> some View {
+        TabView(selection: $currentPage) {
+            ForEach(pages.indices, id: \.self) { page in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: BlockMeasurer.blockSpacing) {
+                        ForEach(Array(pageBlocks[pages[page]].enumerated()), id: \.offset) { _, block in
+                            blockView(block, imageMaxHeight: Double(pageHeight))
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .tag(page)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .background(Color(uiColor: .systemBackground))
+    }
+
+    // MARK: Continuous scroll (§5 alternative per book)
+
+    private func scrollView(width: Double, pageHeight: CGFloat, proxy: ScrollViewProxy) -> some View {
+        ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: BlockMeasurer.blockSpacing) {
+                ForEach(content.blocks.indices, id: \.self) { index in
+                    blockView(content.blocks[index], imageMaxHeight: Double(pageHeight) * 0.8)
+                        .id(content.blocks[index].firstTokenIndex)
+                        .background {
+                            GeometryReader { blockProxy in
+                                Color.clear.preference(
+                                    key: BlockTopPreferenceKey.self,
+                                    value: [index: blockProxy.frame(in: .named("fpScroll")).minY])
+                            }
+                        }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .coordinateSpace(name: "fpScroll")
+        .onScrollPhaseChange { _, phase in
+            if phase != .idle { hasScrolled = true }
+        }
+        .onPreferenceChange(BlockTopPreferenceKey.self) { tops in
+            guard hasScrolled, !content.blocks.isEmpty else { return }
+            // Topmost block at/below the viewport top = first visible.
+            let visible = tops.filter { $0.value >= -20 }.sorted { $0.value < $1.value }
+            guard let top = visible.first, content.blocks.indices.contains(top.key) else { return }
+            let token = content.blocks[top.key].firstTokenIndex
+            firstVisibleToken = token
+            if lastReportedToken != token {
+                lastReportedToken = token
+                onPositionChange(token)
+            }
+        }
+        .onChange(of: highlightToken) { _, new in
+            guard let new, let block = block(containingToken: new, in: content.blocks) else { return }
+            withAnimation { proxy.scrollTo(block.firstTokenIndex, anchor: .top) }
+        }
+    }
+
+    private func block(containingToken token: Int, in blocks: [ContentBlock]) -> ContentBlock? {
+        guard let index = BlockPaginator.blockIndex(containing: token, in: blocks) else { return nil }
+        return blocks[index]
+    }
+
+    private func blockView(_ block: ContentBlock, imageMaxHeight: Double) -> some View {
+        BlockContentView(
+            block: block,
+            fontSize: fontSize,
+            fontName: fontName,
+            textColorHex: textColorHex,
+            highlightToken: highlightToken,
+            footnoteByToken: footnoteByToken,
+            imageMaxHeight: imageMaxHeight,
+            onTapToken: { token in
+                firstVisibleToken = token
+                anchorToken = token
+                onPositionChange(token)
+            },
+            onLongPressToken: { lookup($0) },
+            onFootnote: { footnoteText = $0 },
+            onImageTap: { enlargedImage = $0 }
+        )
+    }
+
+    // MARK: Dictionary lookup (#22)
+
+    private func lookup(_ token: Token) {
+        guard let term = DictionaryTerm.term(from: token.text) else { return }
+        if UIReferenceLibraryViewController.dictionaryHasDefinition(forTerm: term) {
+            dictionaryTerm = term
+        } else {
+            noDefinitionTerm = term
+        }
+    }
+
+    // MARK: Image enlargement (#19)
+
+    private func imageZoomView(_ image: UIImage) -> some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            ScrollView([.horizontal, .vertical], showsIndicators: false) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(enlargedScale)
+                    .offset(enlargedOffset)
+            }
+            .simultaneousGesture(MagnifyGesture()
+                .onChanged { enlargedScale = min(max($0.magnification, 1), 5) })
+            .onTapGesture(count: 2) { enlargedScale = 1; enlargedOffset = .zero }
+            Button {
+                enlargedImage = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill").font(.title)
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .padding()
+            .accessibilityLabel("Close")
+        }
+    }
+
+    // MARK: TOC + search (§5)
+
+    private var tocSheet: some View {
+        NavigationStack {
+            List {
+                ForEach(chapterTitles.indices, id: \.self) { idx in
+                    Button {
+                        showsTOC = false
+                        onSelectChapter(idx)
+                    } label: {
+                        HStack {
+                            Text(chapterTitles[idx])
+                            Spacer()
+                            if idx == chapterIndex { Image(systemName: "checkmark") }
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                }
+            }
+            .navigationTitle("Contents")
+        }
+        .presentationDetents([.medium, .large])
     }
 
     private var searchPanel: some View {
