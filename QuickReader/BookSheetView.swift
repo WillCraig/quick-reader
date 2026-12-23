@@ -29,6 +29,7 @@ struct BookSheetView: View {
                         .frame(maxHeight: 260)
                         .frame(maxWidth: .infinity)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .accessibilityLabel("Cover of \(book.title)") // [a11y #36]
                 }
                 .listRowSeparator(.hidden)
             }
@@ -42,6 +43,15 @@ struct BookSheetView: View {
             } else if let description = book.ingestionDescription {
                 Section {
                     Text(description).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            // [a11y #36] §12 RTL line: import succeeded, book opens in
+            // Full Page, RSVP RTL is a later version — said plainly here.
+            if BookLanguagePolicy.isRTLLanguage(book.language) {
+                Section("Right-to-left language") {
+                    Text(BookLanguagePolicy.rtlNotice)
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .accessibilityElement(children: .combine)
                 }
             }
             Section {
@@ -87,6 +97,11 @@ struct BookSheetView: View {
                         }
                     }
                 }
+                // [a11y #36] Combine the fragmented header texts (placeholder
+                // cover + title/author/series/language/badge/last-read)
+                // into one element with a single spoken label.
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(bookHeaderLabel)
                 .listRowSeparator(.hidden)
             }
 
@@ -100,6 +115,9 @@ struct BookSheetView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                // [a11y #36] Progress bar + two stat lines as one element.
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(book.progressPercent) percent read, \(book.chapterCount) chapters, \(book.wordCount.formatted()) words. Chapter \(book.bookPosition.chapterIndex + 1), word \(book.bookPosition.tokenIndex + 1)")
             }
 
             Section {
@@ -110,6 +128,7 @@ struct BookSheetView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
+                .accessibilityHint(book.progressFraction > 0 ? "Opens the reader at your saved place" : "Opens the reader at the beginning") // [a11y #36]
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
             }
@@ -122,6 +141,7 @@ struct BookSheetView: View {
                 } label: {
                     Label("Per-book settings…", systemImage: "slider.horizontal.3")
                 }
+                .accessibilityHint("Speed, chunk size, fonts and themes for this book only") // [a11y #36]
             }
 
             Section("Chapters") {
@@ -144,6 +164,10 @@ struct BookSheetView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        // [a11y #36] Title + word count as one combined row.
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("\(chapter.title), \(chapter.tokenCount.formatted()) words")
+                        .accessibilityHint("Opens the reader at the start of this chapter")
                     }
                 }
             }
@@ -186,11 +210,13 @@ struct BookSheetView: View {
                 } label: {
                     Label("Highlight current sentence", systemImage: "highlighter")
                 }
+                .accessibilityHint("Highlights the sentence at your saved place") // [a11y #36]
                 Button {
                     showsCreateBookmark = true
                 } label: {
                     Label("Bookmark here", systemImage: "bookmark")
                 }
+                .accessibilityHint("Bookmarks your saved place") // [a11y #36]
                 if book.isPdfPageMode {
                     Text("Highlights and bookmarks need a readable text stream — tap “Make readable” in the book first (SPEC §7.2).")
                         .font(.caption)
@@ -257,6 +283,24 @@ struct BookSheetView: View {
         AnnotationGrouping.groupBookmarks(book.bookmarks ?? []) { chapterTitle(for: $0) }
     }
 
+    /// [a11y #36] Single spoken label for the combined header block.
+    private var bookHeaderLabel: String {
+        var parts = [book.title, book.author]
+        if let seriesName = book.seriesName {
+            parts.append(seriesName + (book.seriesIndex.map { " · Book \($0)" } ?? ""))
+        }
+        if let language = book.language, !language.isEmpty { parts.append(language) }
+        parts.append("\(book.format.badgeText)\(book.isOCR ? " · OCR" : "")")
+        parts.append("\(book.progressPercent) percent read")
+        return parts.joined(separator: ", ")
+    }
+
+    private func highlightAccessibilityLabel(_ highlight: Highlight) -> String {
+        var label = "\(highlight.text), word \(highlight.tokenIndex + 1)"
+        if let note = highlight.note, !note.isEmpty { label += ". Note: \(note)" }
+        return label
+    }
+
     private func chapterTitle(for chapterIndex: Int) -> String {
         (book.chapters ?? []).first { $0.chapterIndex == chapterIndex }?.title
             ?? "Chapter \(chapterIndex + 1)"
@@ -304,13 +348,19 @@ struct BookSheetView: View {
             }
         }
         .buttonStyle(.plain)
+        // [a11y #36] Fragmented text/note lines combined into one row.
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(highlightAccessibilityLabel(highlight))
+        .accessibilityHint("Opens the reader at this highlight. Swipe for note and delete options")
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) { deleteHighlight(highlight) } label: {
                 Label("Delete", systemImage: "trash")
             }
+            .accessibilityLabel("Delete highlight") // [a11y #36] unambiguous in a list of rows
             Button { editingHighlight = highlight } label: {
                 Label("Note", systemImage: "note.text")
             }
+            .accessibilityLabel(highlight.note == nil ? "Add note to highlight" : "Edit highlight note") // [a11y #36]
             .tint(.blue)
         }
         .contextMenu {
@@ -344,13 +394,19 @@ struct BookSheetView: View {
             }
         }
         .buttonStyle(.plain)
+        // [a11y #36] Fragmented label/word lines combined into one row.
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(bookmark.label ?? "Bookmark"), word \(bookmark.tokenIndex + 1)")
+        .accessibilityHint("Opens the reader at this bookmark. Swipe for label and delete options")
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) { deleteBookmark(bookmark) } label: {
                 Label("Delete", systemImage: "trash")
             }
+            .accessibilityLabel("Delete bookmark") // [a11y #36]
             Button { editingBookmark = bookmark } label: {
                 Label("Label", systemImage: "tag")
             }
+            .accessibilityLabel(bookmark.label == nil ? "Add label to bookmark" : "Edit bookmark label") // [a11y #36]
             .tint(.blue)
         }
         .contextMenu {

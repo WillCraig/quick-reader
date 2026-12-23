@@ -90,7 +90,11 @@ struct SentencePeekView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(token.text)
+                // [a11y #36] §12: RSVP announces via Peek — the current word
+                // is named as such; every word names its action.
+                .accessibilityLabel(isCurrentWord ? "\(token.text), current word" : token.text)
+                .accessibilityHint("Move the reading place to this word")
+                .accessibilityAddTraits(isCurrentWord ? [.isSelected] : [])
             }
         }
         .opacity(isContext ? 0.65 : 1.0)
