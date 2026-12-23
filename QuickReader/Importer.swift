@@ -155,6 +155,13 @@ public struct PreparedBook: Sendable {
     /// True when at least one chapter parsed but something was skipped
     /// (§12: offer "Import what parsed" instead of failing outright).
     public var isPartialImport: Bool { !warnings.isEmpty && !chapters.isEmpty }
+
+    /// [a11y #36] Right-to-left book by EPUB language metadata (§12).
+    /// Derived from `language`, never stored: import succeeds, the book
+    /// opens in Full Page, and the import notice / Book Sheet say RSVP
+    /// RTL is a later version. Deliberately NOT a `warnings` entry —
+    /// warnings trigger the partial-import prompt, which RTL is not.
+    public var isRTLLanguage: Bool { BookLanguagePolicy.isRTLLanguage(language) }
     public func tokenCache() -> TokenCacheFile {
         TokenCacheFile(
             chapters: chapters.map(\.tokens),
@@ -436,19 +443,19 @@ public actor BookImporter {
         return TextBookParser.sniffFormat(data: data)?.canonicalExtension
     }
 
-    /// Removes a prepared book's source file + token cache. Called when
-    /// the user cancels a duplicate or partial-import prompt, so declined
-    /// imports don't litter the container (§7.4/§12).
+    /// Removes a prepared book's source file + token cache + search
+    /// index (#24). Called when the user cancels a duplicate or
+    /// partial-import prompt, so declined imports don't litter the
+    /// container (§7.4/§12).
     public func discard(_ prepared: PreparedBook, directory: URL = BookImporter.containerDirectory()) {
         Self.removeFiles(
             sourceFileName: prepared.sourceFileName,
             tokenCacheFileName: prepared.tokenCacheFileName,
             directory: directory
         )
-        // The persisted full-text index (§9) sits beside the cache;
-        // a declined import must not litter it either.
-        try? FileManager.default.removeItem(
-            at: directory.appendingPathComponent(prepared.searchIndexFileName))
+<        try? FileManager.default.removeItem(
+            at: directory.appendingPathComponent(prepared.searchIndexFileName)
+        )
     }
 
     public static func removeFiles(sourceFileName: String?, tokenCacheFileName: String?, directory: URL) {
@@ -469,7 +476,7 @@ public actor BookImporter {
         var removed: [String] = []
         for name in entries where !referencedFileNames.contains(name) {
             let lower = name.lowercased()
-            guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf")
+<            guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf")
                 || lower.hasSuffix(".txt") || lower.hasSuffix(".md")
                 || lower.hasSuffix(".markdown") || lower.hasSuffix(".html")
                 || lower.hasSuffix(".htm") || lower.hasSuffix(".tokens.json")

@@ -379,9 +379,10 @@ struct ImporterRebuildTests {
         #expect(rebuilt.fileHash == prepared.fileHash)
         #expect(rebuilt.wordCount == prepared.wordCount)
         #expect(TokenCacheStore.load(fileName: rebuilt.tokenCacheFileName, directory: dir) != nil)
-        // No duplicate source copy was written by the rebuild.
-        // (Persisted search indexes from prepare + rebuild also sit
-        // in the directory, §9 — excluded from the source/cache count.)
+<        // No duplicate source copy was written by the rebuild. (The
+        // #24 search-index files beside each cache are intentional and
+        // regenerable, §9 — excluded from the source/cache count, but
+        // there is exactly one per prepare/rebuild.)
         let contents = try FileManager.default.contentsOfDirectory(atPath: dir.path)
         #expect(contents.contains(prepared.sourceFileName))
         #expect(contents.filter { $0 != "input.epub" && !$0.hasSuffix(".searchindex.json") }.count == 2) // 1 source + 1 rebuilt cache

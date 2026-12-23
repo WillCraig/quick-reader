@@ -33,15 +33,15 @@ evidence section below, which is how the profile was created.
 
 - The app opens on the **Library** (empty the first time; later launches
   resume the last book, SPEC §3).
-- **Local-only storage is expected, not a failure.** The "iCloud sync" toggle
-  in Settings (gear icon → Library) is greyed out in this build and the library
-  is stored on-device only. The CloudKit container
-  `iCloud.com.willcraig.QuickReader` is present in the signed entitlements and
-  provisioning profile (verified below), but the app's launch gate defaults
-  iCloud off and falls back to the local store if the container is
-  unavailable (SPEC §9, `SYNC.md`), so the app launches correctly either way.
-  Turning sync on and deploying the CloudKit schema are later steps — not
-  tomorrow's gate.
+- **Local-only storage on first launch is expected, not a failure.** The
+  library starts stored on-device only. The "iCloud sync" toggle in Settings
+  (gear icon → Library) is live in this build: turning it on enables CloudKit
+  mirroring for library/positions/settings, with automatic fallback to the
+  local store if the container is unavailable (SPEC §9, `SYNC.md`). The
+  CloudKit container `iCloud.com.willcraig.QuickReader` is present in the
+  signed entitlements and provisioning profile (verified below). Deploying
+  the CloudKit schema in the portal (if Xcode asks) is a later step — not
+  tomorrow's gate; the app launches correctly either way.
 - **No Push entitlement, by design.** Nothing in the app uses Push
   Notifications, so `aps-environment` was dropped from
   `QuickReader.entitlements` (#47 steering) rather than letting automatic

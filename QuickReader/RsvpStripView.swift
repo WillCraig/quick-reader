@@ -131,6 +131,10 @@ final class RsvpStripUIView: UIView {
     var frameDurationSeconds: Double = 60.0 / 450
     var titleCardDurationSeconds: Double = 1.2
     var showsTitleCard: Bool = false
+    // [a11y #36] Reduce Motion (SPEC §12): static trail, shortened title
+    // cards, no fade animations. Set from SwiftUI's
+    // accessibilityReduceMotion environment; default off.
+    var reduceMotionEnabled: Bool = false
 
     // Callbacks into SwiftUI (controls map §4.4)
     var onAdvance: (() -> Void)?
@@ -173,6 +177,45 @@ final class RsvpStripUIView: UIView {
         titleLayer.isHidden = true
         layer.addSublayer(titleLayer)
         setupGestures()
+        // [a11y #36] One VoiceOver element for the strip (§12: RSVP
+        // announces via Peek — the word is the label; no fake TTS of the
+        // stream). Activate = play/pause; custom actions mirror the
+        // gestures (§4.4). Label/hint/actions refresh in applyFrame().
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        accessibilityHint = "RSVP. Activate to play or pause. Use custom actions for Peek, 10-word jumps, speed, and opening in Full Page."
+    }
+
+    override func accessibilityActivate() -> Bool {
+        onTapPlayPause?()
+        return true
+    }
+
+    /// [a11y #36] Refreshes the strip's VoiceOver label + custom actions.
+    private func refreshAccessibility() {
+        accessibilityLabel = titleVisible
+            ? (chapterTitle?.isEmpty == false ? chapterTitle : currentText)
+            : currentText
+        accessibilityCustomActions = [
+            UIAccessibilityCustomAction(name: "Peek sentence") { [weak self] _ in
+                self?.onLongPressPeek?(); return true
+            },
+            UIAccessibilityCustomAction(name: "Back 10 words") { [weak self] _ in
+                self?.onEdgeTap?(true); return true
+            },
+            UIAccessibilityCustomAction(name: "Forward 10 words") { [weak self] _ in
+                self?.onEdgeTap?(false); return true
+            },
+            UIAccessibilityCustomAction(name: "Faster") { [weak self] _ in
+                self?.onSpeedSwipe?(true); return true
+            },
+            UIAccessibilityCustomAction(name: "Slower") { [weak self] _ in
+                self?.onSpeedSwipe?(false); return true
+            },
+            UIAccessibilityCustomAction(name: "Open in Full Page") { [weak self] _ in
+                self?.onDoubleTap?(); return true
+            },
+        ]
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
 
@@ -196,7 +239,7 @@ final class RsvpStripUIView: UIView {
         let now = CACurrentMediaTime()
         if !ticksFaded, now - playbackStartedAt > 3.0 {
             ticksFaded = true
-            CATransaction.begin(); CATransaction.setAnimationDuration(0.6)
+            CATransaction.begin(); CATransaction.setAnimationDuration(reduceMotionEnabled ? 0 : 0.6) // [a11y #36] no fade under Reduce Motion
             tickTop.opacity = 0.15; tickBottom.opacity = 0.15
             CATransaction.commit()
         }
@@ -226,7 +269,9 @@ final class RsvpStripUIView: UIView {
         cache.removeAll(keepingCapacity: true)
         if showsTitleCard, let chapterTitle, !chapterTitle.isEmpty {
             titleVisible = true
-            titleDeadline = CACurrentMediaTime() + titleCardDurationSeconds
+            // [a11y #36] §12: title cards shorten under Reduce Motion.
+            titleDeadline = CACurrentMediaTime()
+                + ORPGeometry.effectiveTitleCardDuration(titleCardDurationSeconds, reduceMotion: reduceMotionEnabled)
             titleLayer.isHidden = false
         } else if !titleVisible {
             titleLayer.isHidden = true
@@ -238,6 +283,7 @@ final class RsvpStripUIView: UIView {
         if let ahead = onPrepareAhead {
             for text in ahead() { _ = shaped(text: text, isORP: false) }
         }
+        refreshAccessibility() // [a11y #36]
         setNeedsLayout()
         layoutLayers()
     }
@@ -322,10 +368,11 @@ final class RsvpStripUIView: UIView {
         let trailCount = ORPGeometry.effectiveTrailCount(setting: style.trailLength, width: width)
         var x = anchorX + (word.totalWidth * scale) * (1 - orpFractionX) + 18
         for index in 0..<min(trailCount, nextTexts.count) {
-            let s = ORPGeometry.trailScale(index: index)
+            // [a11y #36] §12: static trail (no fading/shrink) under Reduce Motion.
+            let s = ORPGeometry.trailScale(index: index, reduceMotion: reduceMotionEnabled)
             let tw = shaped(text: nextTexts[index], isORP: false, scale: s)
             let layer = lineLayer(for: tw)
-            layer.opacity = Float(ORPGeometry.nextTrailOpacity(index: index))
+            layer.opacity = Float(ORPGeometry.nextTrailOpacity(index: index, reduceMotion: reduceMotionEnabled))
             layer.anchorPoint = CGPoint(x: 0, y: 0.5)
             layer.position = CGPoint(x: x, y: centerY)
             if x + tw.totalWidth > width - 8 { break }
@@ -336,10 +383,10 @@ final class RsvpStripUIView: UIView {
         // Previous words fading left (§4.1: prev 2)
         var px = originX - 18
         for index in 0..<min(2, previousTexts.count) {
-            let s = ORPGeometry.trailScale(index: index + 1)
+            let s = ORPGeometry.trailScale(index: index + 1, reduceMotion: reduceMotionEnabled) // [a11y #36]
             let tw = shaped(text: previousTexts[index], isORP: false, scale: s)
             let layer = lineLayer(for: tw)
-            layer.opacity = Float(ORPGeometry.prevTrailOpacity(index: index))
+            layer.opacity = Float(ORPGeometry.prevTrailOpacity(index: index, reduceMotion: reduceMotionEnabled)) // [a11y #36]
             layer.anchorPoint = CGPoint(x: 1, y: 0.5)
             layer.position = CGPoint(x: px, y: centerY)
             if px - tw.totalWidth < 8 { break }
@@ -412,6 +459,8 @@ struct RsvpStripView: UIViewRepresentable {
     var frameDurationSeconds: Double
     /// §11 title-card duration; was hardcoded to 1.2 s in `apply` (audit #35).
     var titleCardDurationSeconds: Double = 1.2
+    // [a11y #36] Reduce Motion (§12), from accessibilityReduceMotion env.
+    var reduceMotionEnabled: Bool = false
     var showsTitleCard: Bool
     var onAdvance: () -> Void
     var onTapPlayPause: () -> Void
@@ -460,6 +509,7 @@ struct RsvpStripView: UIViewRepresentable {
             || view.showsTitleCard != showsTitleCard
             || view.frameDurationSeconds != frameDurationSeconds
             || view.titleCardDurationSeconds != titleCardDurationSeconds
+            || view.reduceMotionEnabled != reduceMotionEnabled // [a11y #36]
         view.style = style
         view.currentText = currentText
         view.currentORPIndex = currentORPIndex
@@ -469,6 +519,7 @@ struct RsvpStripView: UIViewRepresentable {
         view.isPlaying = isPlaying
         view.frameDurationSeconds = frameDurationSeconds
         view.titleCardDurationSeconds = titleCardDurationSeconds
+        view.reduceMotionEnabled = reduceMotionEnabled // [a11y #36]
         view.showsTitleCard = showsTitleCard
         if changed || !isPlaying { view.applyFrame() }
     }

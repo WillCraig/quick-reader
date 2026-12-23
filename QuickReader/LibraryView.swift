@@ -15,6 +15,8 @@ struct LibraryView: View {
     @State private var showsImporter = false
     @State private var isImporting = false
     @State private var importError: String?
+    /// [a11y #36] §12 RTL import notice (plain message, not an error).
+    @State private var importNotice: String?
     /// §11 duplicate behavior: "ask" (default) or "replace" (auto-replace).
     @AppStorage("duplicateBehavior") private var duplicateBehavior = "ask"
 
@@ -124,12 +126,19 @@ struct LibraryView: View {
                     }
                 }
                 .disabled(isImporting)
+                // [a11y #36] Explicit label: the importing state swaps the
+                // label for a bare ProgressView, which VoiceOver cannot name.
+                .accessibilityLabel(isImporting ? "Importing books" : "Import book")
+                .accessibilityHint("Choose EPUB or PDF files to add to your library")
 
                 Button {
                     showsGrid.toggle()
                 } label: {
                     Label(showsGrid ? "List" : "Grid", systemImage: showsGrid ? "list.bullet" : "square.grid.2x2")
                 }
+                .accessibilityLabel(showsGrid ? "Show list view" : "Show grid view")
+                .accessibilityValue(showsGrid ? "Grid view" : "List view")
+                .accessibilityHint("Switch how your books are shown")
             }
             ToolbarItem(placement: .cancellationAction) {
                 Button {
@@ -137,6 +146,7 @@ struct LibraryView: View {
                 } label: {
                     Label("Settings", systemImage: "gearshape")
                 }
+                .accessibilityHint("Open app settings") // [a11y #36]
             }
         }
         .sheet(isPresented: $showsSettings) {
@@ -171,6 +181,16 @@ struct LibraryView: View {
             Button("OK", role: .cancel) { importError = nil }
         } message: {
             Text(importError ?? "")
+        }
+        // [a11y #36] §12: an RTL book imports fine and opens in Full Page;
+        // say so plainly at import instead of failing or staying silent.
+        .alert("Right-to-left book imported", isPresented: Binding(
+            get: { importNotice != nil },
+            set: { if !$0 { importNotice = nil } }
+        )) {
+            Button("OK", role: .cancel) { importNotice = nil }
+        } message: {
+            Text(importNotice ?? "")
         }
         .alert(
             promptAlertTitle,
@@ -246,6 +266,7 @@ struct LibraryView: View {
     @MainActor
     private func runImportQueue() async {
         var errors: [String] = []
+        var rtlImported = false // [a11y #36] §12 RTL notice, set at each insert
         while !importQueue.isEmpty {
             let url = importQueue.removeFirst()
             let prepared: PreparedBook
@@ -279,12 +300,14 @@ struct LibraryView: View {
             case .none:
                 let book = BookInserter.insert(prepared, into: modelContext)
                 batchKnownBooks.append(book)
+                if prepared.isRTLLanguage { rtlImported = true } // [a11y #36]
             case .duplicate(let index, let sameHash):
                 guard batchKnownBooks.indices.contains(index) else {
                     // Planner/library drift (should not happen): import as
                     // new rather than lose the file.
                     let book = BookInserter.insert(prepared, into: modelContext)
                     batchKnownBooks.append(book)
+                    if prepared.isRTLLanguage { rtlImported = true } // [a11y #36]
                     continue
                 }
                 let existing = batchKnownBooks[index]
@@ -293,6 +316,7 @@ struct LibraryView: View {
                 if duplicateBehavior == "replace" {
                     let book = BookInserter.insert(prepared, into: modelContext, replacing: existing)
                     batchKnownBooks[index] = book
+                    if prepared.isRTLLanguage { rtlImported = true } // [a11y #36]
                     continue
                 }
                 let choice = await askPrompt(
@@ -303,6 +327,7 @@ struct LibraryView: View {
                 case .replace:
                     let book = BookInserter.insert(prepared, into: modelContext, replacing: existing)
                     batchKnownBooks[index] = book
+                    if prepared.isRTLLanguage { rtlImported = true } // [a11y #36]
                 case .keepBoth:
                     let book = BookInserter.insert(prepared, into: modelContext)
                     batchKnownBooks.append(book)
@@ -312,7 +337,12 @@ struct LibraryView: View {
             }
         }
         isImporting = false
-        if !errors.isEmpty {
+        if rtlImported {
+            // [a11y #36] RTL notice wins the single post-batch alert slot;
+            // any per-file errors ride along in the same message.
+            importNotice = BookLanguagePolicy.rtlNotice
+                + (errors.isEmpty ? "" : "\n\n" + errors.joined(separator: "\n\n"))
+        } else if !errors.isEmpty {
             importError = errors.joined(separator: "\n\n")
         }
     }
@@ -408,6 +438,7 @@ struct LibraryView: View {
                     } header: {
                         Text("Currently Reading")
                             .font(.title3.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader) // [a11y #36]
                     }
                 }
 
@@ -435,6 +466,7 @@ struct LibraryView: View {
                 } header: {
                     Text("All Books")
                         .font(.title3.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader) // [a11y #36]
                 }
             }
             .padding()
@@ -452,6 +484,7 @@ struct LibraryView: View {
         } actions: {
             Button("Import Book…") { showsImporter = true }
                 .buttonStyle(.borderedProminent)
+                .accessibilityHint("Choose an EPUB or PDF file to add to your library") // [a11y #36]
         }
     }
 }
@@ -501,8 +534,11 @@ struct BookCoverCell: View {
                 .foregroundStyle(.secondary)
         }
         .frame(width: width)
+        // [a11y #36] One combined element (never fragmented cover texts);
+        // label now carries format/OCR too, hint names the destination.
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(book.title), \(book.author), \(book.progressPercent) percent read")
+        .accessibilityLabel("\(book.title), \(book.author), \(book.format.badgeText)\(book.isOCR ? ", OCR" : ""), \(book.progressPercent) percent read")
+        .accessibilityHint("Opens book details")
     }
 
     private var coverGradient: LinearGradient {
@@ -546,6 +582,11 @@ struct BookListRow: View {
         }
         .padding(.vertical, 8)
         .contentShape(Rectangle())
+        // [a11y #36] Combine the fragmented row texts into one element,
+        // mirroring BookCoverCell's label.
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(book.title), \(book.author), \(book.format.badgeText)\(book.isOCR ? ", OCR" : ""), \(book.progressPercent) percent read")
+        .accessibilityHint("Opens book details")
     }
 }
 
