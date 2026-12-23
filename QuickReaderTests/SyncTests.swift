@@ -516,3 +516,257 @@ struct ModelContainerFactoryTests {
         #expect(inMemoryCalls.value == 1)
     }
 }
+
+// MARK: - Restore-path wiring (SPEC §9 resolver on book-open, §4.6 periodic)
+//
+// Pins the pure `PositionRestorePolicy` seam `ReaderView` actually calls:
+// file-vs-store resolution goes through `PositionConflictResolver`, the
+// file candidate is future-dated-rejected and both candidates are clamped
+// to the book's chapter/token counts before resolving, periodic saves gate
+// at 5 s, and the reader's write path (schedule convenience + flush)
+// round-trips through `BatchedPositionWriter`/`PositionFileStore`.
+
+@Suite("Position restore wiring (SPEC §9/§4.6)")
+struct PositionRestoreWiringTests {
+    private let counts = [100, 100, 100]
+
+    private func filePayload(
+        chapter: Int,
+        token: Int,
+        at offset: TimeInterval,
+        sessionSeconds: Double
+    ) -> PersistedPosition {
+        PersistedPosition(
+            bookID: UUID(),
+            chapterIndex: chapter,
+            tokenIndex: token,
+            updatedAt: baseDate.addingTimeInterval(offset),
+            sessionSeconds: sessionSeconds
+        )
+    }
+
+    private func storedSnapshot(
+        chapter: Int,
+        token: Int,
+        at offset: TimeInterval,
+        sessionSeconds: Double
+    ) -> PositionSnapshot {
+        snap(chapter: chapter, token: token, at: offset, sessionSeconds: sessionSeconds)
+    }
+
+    private func restore(
+        stored: PositionSnapshot?,
+        file: PersistedPosition?,
+        counts: [Int]? = nil,
+        now: Date = baseDate
+    ) -> BookPosition? {
+        PositionRestorePolicy.resolvedPosition(
+            stored: stored,
+            file: file,
+            chapterTokenCounts: counts ?? self.counts,
+            now: now
+        )
+    }
+
+    @Test("(a) Restore path: further + newer + session >= 30s file position wins over stored")
+    func restoreCaseAFileWins() {
+        let file = filePayload(chapter: 2, token: 10, at: 100, sessionSeconds: 45)
+        let stored = storedSnapshot(chapter: 1, token: 50, at: 0, sessionSeconds: 3_600)
+        #expect(restore(stored: stored, file: file) == BookPosition(chapterIndex: 2, tokenIndex: 10))
+    }
+
+    @Test("(b) Restore path: further but older file loses to newer stored position")
+    func restoreCaseBStoredWins() {
+        let file = filePayload(chapter: 2, token: 10, at: 0, sessionSeconds: 7_200)
+        let stored = storedSnapshot(chapter: 1, token: 5, at: 50, sessionSeconds: 0)
+        #expect(restore(stored: stored, file: file) == BookPosition(chapterIndex: 1, tokenIndex: 5))
+    }
+
+    @Test("(c) inputs on restore path: policy output equals the resolver's output for the same inputs")
+    func restoreCaseCInputsFollowResolver() {
+        // Case (c)/(c') inputs: file is further + newer but its session is
+        // < 30 s. The policy must not reimplement the rule — it must return
+        // exactly what PositionConflictResolver decides for these inputs,
+        // today (literal reading) and after the (c') flip lands in the
+        // resolver (nearer wins). Pinning the delegation, not one outcome,
+        // is what makes this wiring test survive the flip unchanged.
+        let file = filePayload(chapter: 2, token: 10, at: 100, sessionSeconds: 10)
+        let stored = storedSnapshot(chapter: 1, token: 20, at: 0, sessionSeconds: 3_600)
+        let resolverWinner = PositionConflictResolver.resolve(
+            local: file.snapshot,
+            remote: stored
+        ).winningSnapshot.position
+        #expect(restore(stored: stored, file: file) == resolverWinner)
+    }
+
+    @Test("Restore path: only-file and only-stored candidates win unopposed; neither yields nil")
+    func restoreSingleCandidates() {
+        let file = filePayload(chapter: 1, token: 33, at: 10, sessionSeconds: 5)
+        #expect(restore(stored: nil, file: file) == BookPosition(chapterIndex: 1, tokenIndex: 33))
+
+        let stored = storedSnapshot(chapter: 0, token: 7, at: 10, sessionSeconds: 5)
+        #expect(restore(stored: stored, file: nil) == BookPosition(chapterIndex: 0, tokenIndex: 7))
+
+        #expect(restore(stored: nil, file: nil) == nil)
+        #expect(restore(stored: stored, file: file, counts: []) == nil)
+    }
+
+    @Test("Future-dated file snapshot is rejected on the restore path (stored wins instead)")
+    func futureDatedFileRejectedInRestore() {
+        // Far-future timestamp + further position + long session would win
+        // every §9 branch if it reached the resolver; it must not reach it.
+        let file = filePayload(chapter: 2, token: 99, at: 3_600, sessionSeconds: 7_200)
+        let stored = storedSnapshot(chapter: 0, token: 0, at: 0, sessionSeconds: 0)
+        #expect(file.isValid(asOf: baseDate) == false)
+        #expect(restore(stored: stored, file: file) == BookPosition(chapterIndex: 0, tokenIndex: 0))
+        // With no stored fallback, a future-dated file alone restores nothing.
+        #expect(restore(stored: nil, file: file) == nil)
+    }
+
+    @Test("Future-skew boundary: now + 5 min is valid, beyond it is not; save and load enforce it")
+    func futureSkewBoundaryAndEnforcement() throws {
+        let skew = PersistedPosition.maximumFutureClockSkew
+        #expect(skew == 300)
+        let atBoundary = filePayload(chapter: 0, token: 0, at: skew, sessionSeconds: 1)
+        let pastBoundary = filePayload(chapter: 0, token: 0, at: skew + 1, sessionSeconds: 1)
+        #expect(atBoundary.isValid(asOf: baseDate))
+        #expect(!pastBoundary.isValid(asOf: baseDate))
+
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PositionFileStore(directory: dir)
+
+        // save() refuses to write a far-future position (real `now`).
+        let future = PersistedPosition(
+            bookID: UUID(), chapterIndex: 0, tokenIndex: 0,
+            updatedAt: Date().addingTimeInterval(3_600), sessionSeconds: 10
+        )
+        #expect(throws: PositionFileStoreError.self) { try store.save(future) }
+
+        // A far-future payload already on disk loads as nil (injected `now`).
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .deferredToDate
+        try encoder.encode(future).write(to: store.fileURL(for: future.bookID))
+        #expect(store.load(bookID: future.bookID, now: future.updatedAt.addingTimeInterval(-3_600)) == nil)
+    }
+
+    @Test("Out-of-range indices are clamped before the resolver sees them")
+    func outOfRangeClampedPreResolve() {
+        let shortCounts = [10, 20, 30]
+
+        // Direct clamp: chapter past the end -> last chapter, token past
+        // the end -> last token of that chapter; metadata preserved.
+        let wild = PersistedPosition(
+            bookID: UUID(), chapterIndex: 99, tokenIndex: 99_999,
+            updatedAt: baseDate, sessionSeconds: 42
+        )
+        let clamped = wild.clamped(toChapterTokenCounts: shortCounts)
+        #expect(clamped?.chapterIndex == 2)
+        #expect(clamped?.tokenIndex == 29)
+        #expect(clamped?.updatedAt == wild.updatedAt)
+        #expect(clamped?.sessionSeconds == wild.sessionSeconds)
+        #expect(clamped?.position == BookPosition(chapterIndex: 2, tokenIndex: 29))
+
+        // Negative indices clamp to the start (defensive; load rejects
+        // them earlier, but the helper itself must never emit negatives).
+        let negative = PersistedPosition(
+            bookID: UUID(), chapterIndex: -3, tokenIndex: -2,
+            updatedAt: baseDate, sessionSeconds: 0
+        )
+        #expect(negative.clamped(toChapterTokenCounts: shortCounts)?.position
+            == BookPosition(chapterIndex: 0, tokenIndex: 0))
+        #expect(wild.clamped(toChapterTokenCounts: []) == nil)
+
+        // Through the restore path: an unclamped (99, 0) would beat the
+        // stored (2, 28) as "further"; clamped to (2, 29) it still wins
+        // (further + newer + >= 30 s) but at the real last token.
+        let file = filePayload(chapter: 99, token: 0, at: 100, sessionSeconds: 45)
+        let stored = storedSnapshot(chapter: 2, token: 28, at: 0, sessionSeconds: 0)
+        #expect(restore(stored: stored, file: file, counts: shortCounts)
+            == BookPosition(chapterIndex: 2, tokenIndex: 29))
+
+        // Stored candidates are clamped too (e.g. book re-imported shorter).
+        let storedWild = storedSnapshot(chapter: 99, token: 99_999, at: 0, sessionSeconds: 0)
+        #expect(restore(stored: storedWild, file: nil, counts: shortCounts)
+            == BookPosition(chapterIndex: 2, tokenIndex: 29))
+    }
+
+    @Test("Periodic-save cadence gates at SPEC §4.6 5 seconds")
+    func periodicCadenceGating() {
+        #expect(PositionRestorePolicy.periodicSaveInterval == 5)
+        #expect(!PositionRestorePolicy.shouldSavePeriodic(elapsedSinceLastSave: 0))
+        #expect(!PositionRestorePolicy.shouldSavePeriodic(elapsedSinceLastSave: 4.99))
+        #expect(PositionRestorePolicy.shouldSavePeriodic(elapsedSinceLastSave: 5.0))
+        #expect(PositionRestorePolicy.shouldSavePeriodic(elapsedSinceLastSave: 12))
+        #expect(!PositionRestorePolicy.shouldSavePeriodic(elapsedSinceLastSave: -1))
+    }
+
+    @Test("App write path round-trip: reader schedule + flush persists through BatchedPositionWriter")
+    func appWritePathRoundTrip() throws {
+        // Mirrors ReaderView.persistPositionToFile(flush: true): the
+        // convenience schedule ReaderView calls, then flush(), then the
+        // §9 file must hold exactly that position for the book.
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PositionFileStore(directory: dir)
+        let writer = BatchedPositionWriter(store: store, debounceInterval: 60)
+        let bookID = UUID()
+        let writtenAt = baseDate.addingTimeInterval(123)
+
+        writer.schedule(
+            bookID: bookID,
+            position: BookPosition(chapterIndex: 1, tokenIndex: 42),
+            updatedAt: writtenAt,
+            sessionSeconds: 37.5
+        )
+        #expect(writer.flush() == true)
+        #expect(store.load(bookID: bookID) == PersistedPosition(
+            bookID: bookID,
+            chapterIndex: 1,
+            tokenIndex: 42,
+            updatedAt: writtenAt,
+            sessionSeconds: 37.5
+        ))
+    }
+
+    @Test("Batched writer writes again in a later batch window after the first fires")
+    func batchedWriterSecondWindow() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PositionFileStore(directory: dir)
+        let writer = BatchedPositionWriter(
+            store: store,
+            debounceInterval: 0.05,
+            queue: DispatchQueue(label: "SyncTests.batchedSecondWindow")
+        )
+        let bookID = UUID()
+        writer.schedule(payloadForWindow(bookID: bookID, token: 1))
+        var loaded = await pollLoad(store: store, bookID: bookID, untilToken: 1)
+        #expect(loaded?.tokenIndex == 1)
+
+        writer.schedule(payloadForWindow(bookID: bookID, token: 2))
+        loaded = await pollLoad(store: store, bookID: bookID, untilToken: 2)
+        #expect(loaded?.tokenIndex == 2)
+    }
+
+    private func payloadForWindow(bookID: UUID, token: Int) -> PersistedPosition {
+        PersistedPosition(
+            bookID: bookID, chapterIndex: 0, tokenIndex: token,
+            updatedAt: baseDate, sessionSeconds: 1
+        )
+    }
+
+    private func pollLoad(
+        store: PositionFileStore,
+        bookID: UUID,
+        untilToken: Int
+    ) async -> PersistedPosition? {
+        var loaded: PersistedPosition?
+        for _ in 0..<200 {
+            loaded = store.load(bookID: bookID)
+            if loaded?.tokenIndex == untilToken { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return loaded
+    }
+}
