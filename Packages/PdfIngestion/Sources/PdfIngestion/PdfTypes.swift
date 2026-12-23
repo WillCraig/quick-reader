@@ -86,7 +86,8 @@ public struct PdfPageListEntry: Codable, Equatable, Sendable {
 }
 
 /// Path A result: a token stream that behaves exactly like an EPUB's
-/// (SPEC §7.2). Also the return type of the manual OCR entry point;
+/// (SPEC §7.2) — except footnotes, which stay inline (see `footnotes`).
+/// Also the return type of the manual OCR entry point;
 /// OCR results have `isOCR == true` and per-page mean confidences.
 public struct PdfReflowResult: Codable, Equatable, Sendable {
     public var classification: PdfClassification
@@ -102,9 +103,11 @@ public struct PdfReflowResult: Codable, Equatable, Sendable {
     /// Per-page mean Vision confidence (0...1), one entry per source page.
     /// Empty for born-digital reflow. OCR-only pages with no text record 0.
     public var ocrPageConfidences: [Double]
-    /// Always empty from PDF ingestion today: PDFKit gives no reliable
+    /// Always empty from PDF ingestion: PDFKit gives no reliable
     /// footnote boundaries, so footnote text stays in the stream inline
-    /// rather than being guessed at. Kept for contract parity.
+    /// rather than being guessed at (unlike EPUB, where footnotes are
+    /// extracted into popovers). Kept for contract parity — callers/UI
+    /// must not promise PDF footnote popovers, because there are none.
     public var footnotes: [FootnoteRef]
     /// SPEC §7.2 Book Sheet line, e.g. "Reflowed · 212 pages → 38 chapters".
     public var bookSheetDescription: String
@@ -180,8 +183,11 @@ public enum PdfIngestResult: Sendable {
 // MARK: - Errors (SPEC §12: plain language, naming the problem)
 
 public enum PdfIngestionError: Error, Equatable, Sendable {
-    /// Bytes are not a readable PDF at all (truncated, wrong format, locked).
+    /// Bytes are not a readable PDF at all (truncated, wrong format).
     case corrupt(reason: String)
+    /// The PDF is password-protected (`PDFDocument.isLocked`): it cannot
+    /// be opened without the password, which Quick Reader does not ask for.
+    case passwordProtected
     /// A structurally valid PDF with no pages.
     case emptyDocument
     /// `reflow` was asked for on a scanned PDF. The fix is Path B + OCR.
@@ -196,6 +202,8 @@ public enum PdfIngestionError: Error, Equatable, Sendable {
         switch self {
         case .corrupt(let reason):
             return "This PDF can't be opened. \(reason)"
+        case .passwordProtected:
+            return "This PDF is password-protected, so it can't be opened. Quick Reader can only open PDFs without a password — please remove the password first."
         case .emptyDocument:
             return "This PDF has no pages in it."
         case .noTextLayer(let reason):
