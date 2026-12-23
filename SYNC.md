@@ -10,10 +10,17 @@ a pure §9 position-conflict resolver, and a crash-safe local position file.
 - **Entitlements:** [`QuickReader/QuickReader.entitlements`](QuickReader/QuickReader.entitlements)
   declares that container under
   `com.apple.developer.icloud-container-identifiers`, enables the `CloudKit`
-  and `CloudDocuments` iCloud services (the latter for book source files in
-  iCloud Drive, issue #33 — `project.yml` already wires this file via
-  `CODE_SIGN_ENTITLEMENTS`, no `project.yml` change needed), and sets
-  `aps-environment` to `development`.
+  and `CloudDocuments` iCloud services, and sets `aps-environment` to
+  `development`. For book source files in iCloud Drive (issue #33) it also
+  declares the **separate** `com.apple.developer.ubiquity-container-identifiers`
+  key with the same `iCloud.com.willcraig.QuickReader` container — that key
+  is what `url(forUbiquityContainerIdentifier:)` requires on device; the
+  CloudKit container key alone does not cover ubiquity access. (`project.yml`
+  already wires this file via `CODE_SIGN_ENTITLEMENTS`, no `project.yml`
+  change needed.) **INSTALL implication (#47):** the signed build must
+  provision/create this container (iCloud + CloudDocuments capability on
+  the App ID) or ubiquity resolution returns nil and §9 local fallback
+  applies — books keep working locally, they just don't sync.
 - **Code side:** `ModelContainerFactory` builds
   `ModelConfiguration(schema:…, cloudKitDatabase: .automatic)` — `.automatic`
   resolves the container identifier from the entitlements above.
