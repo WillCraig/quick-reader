@@ -150,9 +150,11 @@ enum WordShaper {
         let chars = Array(text)
         var pre: CGFloat = 0
         var orpW: CGFloat = 0
+        var orpNSStart = 0
+        var orpNSLength = 0
         if chars.indices.contains(orpCharIndex) {
-            let orpNSStart = (String(chars[0..<orpCharIndex]) as NSString).length
-            let orpNSLength = (String(chars[orpCharIndex]) as NSString).length
+            orpNSStart = (String(chars[0..<orpCharIndex]) as NSString).length
+            orpNSLength = (String(chars[orpCharIndex]) as NSString).length
             let orpRange = NSRange(location: orpNSStart, length: orpNSLength)
             var orpFont = font
             if orpBold, let d = font.fontDescriptor.withSymbolicTraits(.traitBold) {
@@ -161,7 +163,11 @@ enum WordShaper {
             attributed.addAttribute(.font, value: orpFont, range: orpRange)
             attributed.addAttribute(.foregroundColor, value: orpColor, range: orpRange)
             if orpUnderline { attributed.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: orpRange) }
-            let line = CTLineCreateWithAttributedString(attributed as CFAttributedString)
+        }
+        // One line serves both the ORP offsets and the typographic
+        // bounds (shaping is the expensive part; never do it twice).
+        let line = CTLineCreateWithAttributedString(attributed as CFAttributedString)
+        if chars.indices.contains(orpCharIndex) {
             var startX: CGFloat = 0
             _ = CTLineGetOffsetForStringIndex(line, orpNSStart, &startX)
             var endX: CGFloat = 0
@@ -171,7 +177,6 @@ enum WordShaper {
             // merged runs the offsets still reflect real glyph positions.
             orpW = max(0, endX - startX)
         }
-        let line = CTLineCreateWithAttributedString(attributed as CFAttributedString)
         var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
         let width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
         return ShapedWord(attributed: attributed, preWidth: pre, orpWidth: orpW,
@@ -218,10 +223,15 @@ final class RsvpStripUIView: UIView {
     var onTableCardTap: (() -> Void)?
     // === END table-card (#20 remainder) ===
 
-    // Layer tree
+    // Layer tree. Word/trail text layers are pooled and reused every
+    // frame (created once, re-stringed per word): allocating fresh
+    // CATextLayers per word — the old behaviour — churned memory and
+    // forced re-rasterization in the playback path.
     private let wordLayer = CALayer()
     private let titleLayer = CATextLayer()
-    private var trailLayers: [CATextLayer] = []
+    private var currentWordLayer: CATextLayer?
+    private var nextTrailLayers: [CATextLayer] = []
+    private var prevTrailLayers: [CATextLayer] = []
     private let tickTop = CAShapeLayer()
     private let tickBottom = CAShapeLayer()
 
@@ -246,7 +256,16 @@ final class RsvpStripUIView: UIView {
         var text: String; var size: CGFloat; var fontName: String; var hex: String; var bold: Bool; var underline: Bool; var isORP: Bool
     }
     private var cache: [CacheKey: ShapedWord] = [:]
-    private var layerPool: [CALayer] = [] // CTLine-backed layers available for reuse
+    private var lastCacheSignature = ""
+    private var driverDeadlineValid = false
+    private var lastFrameDurationSeconds: Double = 0
+    private var tickCacheKey = ""
+
+    /// Cache identity: shaped words are only valid for one style, so a
+    /// signature change (font/size/colors) is the only full clear.
+    private var cacheSignature: String {
+        "\(style.fontName)|\(style.fontSize)|\(style.orpColorHex)|\(style.textColorHex)|\(style.orpBold)|\(style.orpUnderline)"
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -370,12 +389,29 @@ final class RsvpStripUIView: UIView {
             #if DEBUG
             rsvpSignposter.endInterval("RsvpFrame", state)
             #endif
+            // Anchor the cadence to the deadline itself, not to when
+            // SwiftUI happened to re-render: += keeps long-run tempo
+            // exact, and a stall skips missed time instead of bursting
+            // through words to catch up.
+            deadline += frameDurationSeconds
+            if deadline <= now { deadline = now + frameDurationSeconds }
         }
     }
 
     /// Called from SwiftUI whenever the frame/config changes.
     func applyFrame() {
-        cache.removeAll(keepingCapacity: true)
+        // The shape cache survives word changes — trail words shaped
+        // ahead become the current word next frame, which is the whole
+        // point of pre-shaping. (This used to clear the cache on every
+        // frame, forcing CTLine shaping of every word on the playback
+        // path: the visible jank.) Clear only on style change, and
+        // bound the cache so a long session can't grow it forever.
+        let signature = cacheSignature
+        if signature != lastCacheSignature {
+            cache.removeAll(keepingCapacity: true)
+            lastCacheSignature = signature
+        }
+        if cache.count > 2048 { cache.removeAll(keepingCapacity: true) }
         if showsTitleCard, let chapterTitle, !chapterTitle.isEmpty {
             titleVisible = true
             // [a11y #36] §12: title cards shorten under Reduce Motion.
@@ -402,8 +438,18 @@ final class RsvpStripUIView: UIView {
         }
         // === END table-card (#20 remainder) ===
         if isPlaying, playbackStartedAt == 0 { playbackStartedAt = CACurrentMediaTime() }
-        if !isPlaying { playbackStartedAt = 0; ticksFaded = false; tickTop.opacity = 0.7; tickBottom.opacity = 0.7 }
-        deadline = CACurrentMediaTime() + frameDurationSeconds
+        if !isPlaying {
+            playbackStartedAt = 0; ticksFaded = false; tickTop.opacity = 0.7; tickBottom.opacity = 0.7
+            driverDeadlineValid = false
+        }
+        // tick() advances the deadline (+= duration); resetting it here
+        // on every word change made cadence depend on render timing.
+        // Reset only on play-start or when the duration itself changed.
+        if isPlaying, !driverDeadlineValid || frameDurationSeconds != lastFrameDurationSeconds {
+            deadline = CACurrentMediaTime() + frameDurationSeconds
+            driverDeadlineValid = true
+        }
+        lastFrameDurationSeconds = frameDurationSeconds
         // Buffer next N frames (§14): shape ahead outside the playback moment.
         if let ahead = onPrepareAhead {
             for text in ahead() { _ = shaped(text: text, isORP: false) }
@@ -418,12 +464,15 @@ final class RsvpStripUIView: UIView {
     }
 
     private func shaped(text: String, isORP: Bool, scale: CGFloat = 1) -> ShapedWord {
-        let size = font(scale: scale).pointSize
+        // Bucket to 0.5pt: fit-scaled long words would otherwise mint
+        // one cache entry per exact fit factor.
+        let requestedSize = font(scale: scale).pointSize
+        let size = (requestedSize * 2).rounded() / 2
         let key = CacheKey(text: text, size: size, fontName: style.fontName, hex: style.orpColorHex, bold: style.orpBold, underline: style.orpUnderline, isORP: isORP)
         if let cached = cache[key] { return cached }
         let orpColor = style.orpColorHex.isEmpty ? uiColor(hex: style.textColorHex, fallback: .white) : uiColor(hex: style.orpColorHex, fallback: .systemRed)
         let word = WordShaper.shape(
-            text: text, font: font(scale: scale),
+            text: text, font: qrFont(name: style.fontName, size: size, weight: .semibold),
             orpCharIndex: isORP ? (currentORPIndex >= 0 ? currentORPIndex : ORP.orpIndex(for: text)) : -1,
             orpColor: orpColor,
             textColor: uiColor(hex: style.textColorHex, fallback: .white),
@@ -433,21 +482,41 @@ final class RsvpStripUIView: UIView {
         return word
     }
 
-    private func lineLayer(for word: ShapedWord) -> CATextLayer {
+    private func pooledLayer(_ pool: inout [CATextLayer], index: Int) -> CATextLayer {
+        while pool.count <= index {
+            let layer = CATextLayer()
+            layer.alignmentMode = .left
+            layer.truncationMode = .none
+            wordLayer.addSublayer(layer)
+            pool.append(layer)
+        }
+        return pool[index]
+    }
+
+    private func pooledCurrent() -> CATextLayer {
+        if let currentWordLayer { return currentWordLayer }
         let layer = CATextLayer()
-        layer.string = word.attributed
-        layer.contentsScale = window?.screen.scale ?? UIScreen.main.scale
-        layer.bounds = CGRect(x: 0, y: 0, width: word.totalWidth, height: word.height)
         layer.alignmentMode = .left
         layer.truncationMode = .none
+        wordLayer.addSublayer(layer)
+        currentWordLayer = layer
         return layer
+    }
+
+    private func configure(_ layer: CATextLayer, with word: ShapedWord, screenScale: CGFloat) {
+        layer.string = word.attributed
+        layer.contentsScale = screenScale
+        layer.bounds = CGRect(x: 0, y: 0, width: word.totalWidth, height: word.height)
+        layer.opacity = 1
+        layer.transform = CATransform3DIdentity
     }
 
     private func layoutLayers() {
         let width = bounds.width, height = bounds.height
         guard width > 0, height > 0 else { return }
         wordLayer.frame = CGRect(origin: .zero, size: bounds.size)
-        let anchorX = ORPGeometry.anchorX(width: width)
+        let screenScale = window?.screen.scale ?? UIScreen.main.scale
+        let anchorX = ORPGeometry.pixelSnapped(ORPGeometry.anchorX(width: width), scale: screenScale)
         // Focal ticks (§4.1)
         let tickLen: CGFloat = 10
         func tickPath(centerY: CGFloat) -> CGPath {
@@ -456,8 +525,12 @@ final class RsvpStripUIView: UIView {
             path.addLine(to: CGPoint(x: anchorX, y: centerY + tickLen/2))
             return path
         }
-        tickTop.path = tickPath(centerY: height * 0.28)
-        tickBottom.path = tickPath(centerY: height * 0.72)
+        let tickKey = "\(width)x\(height)@\(anchorX)"
+        if tickKey != tickCacheKey {
+            tickCacheKey = tickKey
+            tickTop.path = tickPath(centerY: height * 0.28)
+            tickBottom.path = tickPath(centerY: height * 0.72)
+        }
         let themeTextColor = uiColor(hex: style.textColorHex, fallback: .white)
         for tick in [tickTop, tickBottom] {
             tick.strokeColor = themeTextColor.withAlphaComponent(0.7).cgColor
@@ -473,54 +546,71 @@ final class RsvpStripUIView: UIView {
         // === BEGIN table-card (#20 remainder) — delimited hunk ===
         layoutTableCard(width: width, height: height, centerY: height / 2, textColor: themeTextColor)
         // === END table-card (#20 remainder) ===
-        // Clean previous word/trail layers
-        wordLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
-        trailLayers.forEach { $0.removeFromSuperlayer() }
-        trailLayers = []
-        guard !titleVisible, !tableVisible, !currentText.isEmpty else { return }
+        let centerY = ORPGeometry.pixelSnapped(height / 2, scale: screenScale)
+        guard !titleVisible, !tableVisible, !currentText.isEmpty else {
+            currentWordLayer?.isHidden = true
+            nextTrailLayers.forEach { $0.isHidden = true }
+            prevTrailLayers.forEach { $0.isHidden = true }
+            return
+        }
 
-        let word = shaped(text: currentText, isORP: true)
-        let centerY = height / 2
-        let originX = ORPGeometry.wordOriginX(anchorX: anchorX, preORPWidth: word.preWidth, orpWidth: word.orpWidth)
-        let currentLayer = lineLayer(for: word)
-        // Scale long words down around the ORP (§4.1/§12), never clip/wrap.
+        // Fit long words by shaping at a smaller font size — the same
+        // glyph raster at that size — never by scaling a rendered
+        // bitmap (the old affine transform is what made long words
+        // blurry). Positions are snapped to the pixel grid so the
+        // compositor never resamples glyphs at a fractional offset.
         let available = max(60, width - 24)
-        let scale = ORPGeometry.fitScale(wordWidth: word.totalWidth, availableWidth: available)
-        let orpFractionX = word.totalWidth > 0 ? (word.preWidth + word.orpWidth / 2) / word.totalWidth : 0.5
-        currentLayer.anchorPoint = CGPoint(x: orpFractionX, y: 0.5)
-        currentLayer.position = CGPoint(x: anchorX, y: centerY)
-        if scale < 1 { currentLayer.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale)) }
-        wordLayer.addSublayer(currentLayer)
+        var word = shaped(text: currentText, isORP: true)
+        let fit = ORPGeometry.fitScale(wordWidth: word.totalWidth, availableWidth: available)
+        if fit < 1 {
+            word = shaped(text: currentText, isORP: true, scale: fit)
+        }
+        let originX = ORPGeometry.pixelSnapped(
+            ORPGeometry.wordOriginX(anchorX: anchorX, preORPWidth: word.preWidth, orpWidth: word.orpWidth),
+            scale: screenScale)
+        let current = pooledCurrent()
+        configure(current, with: word, screenScale: screenScale)
+        current.anchorPoint = CGPoint(x: 0, y: 0.5)
+        current.position = CGPoint(x: originX, y: centerY)
+        current.isHidden = false
 
         // Next-word trail to the right (§4.1)
-        let trailCount = ORPGeometry.effectiveTrailCount(setting: style.trailLength, width: width)
-        var x = anchorX + (word.totalWidth * scale) * (1 - orpFractionX) + 18
-        for index in 0..<min(trailCount, nextTexts.count) {
+        let trailCount = min(ORPGeometry.effectiveTrailCount(setting: style.trailLength, width: width), nextTexts.count)
+        var x = originX + word.totalWidth + 18
+        var nextVisibleCount = 0
+        for index in 0..<trailCount {
             // [a11y #36] §12: static trail (no fading/shrink) under Reduce Motion.
             let s = ORPGeometry.trailScale(index: index, reduceMotion: reduceMotionEnabled)
             let tw = shaped(text: nextTexts[index], isORP: false, scale: s)
-            let layer = lineLayer(for: tw)
+            if x + tw.totalWidth > width - 8 { break }
+            let layer = pooledLayer(&nextTrailLayers, index: index)
+            configure(layer, with: tw, screenScale: screenScale)
             layer.opacity = Float(ORPGeometry.nextTrailOpacity(index: index, reduceMotion: reduceMotionEnabled))
             layer.anchorPoint = CGPoint(x: 0, y: 0.5)
-            layer.position = CGPoint(x: x, y: centerY)
-            if x + tw.totalWidth > width - 8 { break }
-            wordLayer.addSublayer(layer)
-            trailLayers.append(layer)
+            layer.position = CGPoint(x: ORPGeometry.pixelSnapped(x, scale: screenScale), y: centerY)
+            layer.isHidden = false
+            nextVisibleCount = index + 1
             x += tw.totalWidth + 14
         }
+        for layer in nextTrailLayers.dropFirst(nextVisibleCount) { layer.isHidden = true }
+
         // Previous words fading left (§4.1: prev 2)
         var px = originX - 18
+        var prevVisibleCount = 0
         for index in 0..<min(2, previousTexts.count) {
             let s = ORPGeometry.trailScale(index: index + 1, reduceMotion: reduceMotionEnabled) // [a11y #36]
             let tw = shaped(text: previousTexts[index], isORP: false, scale: s)
-            let layer = lineLayer(for: tw)
+            if px - tw.totalWidth < 8 { break }
+            let layer = pooledLayer(&prevTrailLayers, index: index)
+            configure(layer, with: tw, screenScale: screenScale)
             layer.opacity = Float(ORPGeometry.prevTrailOpacity(index: index, reduceMotion: reduceMotionEnabled)) // [a11y #36]
             layer.anchorPoint = CGPoint(x: 1, y: 0.5)
-            layer.position = CGPoint(x: px, y: centerY)
-            if px - tw.totalWidth < 8 { break }
-            wordLayer.addSublayer(layer)
+            layer.position = CGPoint(x: ORPGeometry.pixelSnapped(px, scale: screenScale), y: centerY)
+            layer.isHidden = false
+            prevVisibleCount = index + 1
             px -= tw.totalWidth + 14
         }
+        for layer in prevTrailLayers.dropFirst(prevVisibleCount) { layer.isHidden = true }
     }
 
     // === BEGIN table-card (#20 remainder) — layout helper (delimited) ===

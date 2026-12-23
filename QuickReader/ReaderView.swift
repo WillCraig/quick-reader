@@ -95,7 +95,17 @@ struct ReaderView: View {
     // #24: search-in-book sheet + lazily loaded persisted index (nil until first search).
     @State private var showsSearchInBook = false
     @State private var searchIndex: FullTextIndex?
-    @State private var playingSeconds: Double = 0
+    // Session counters live in a reference box, NOT @State: mutating
+    // them on every word advance used to invalidate the entire
+    // ReaderView body (top bar, mode pane, controls) at playback rate.
+    // They are only read at save/pause/recap boundaries.
+    private final class SessionCounters {
+        var words = 0
+        var playingSeconds: Double = 0
+        var playingSecondsAtLastPeriodicSave: Double = 0
+    }
+    @State private var counters = SessionCounters()
+    private var playingSeconds: Double { counters.playingSeconds }
     /// §9 crash-safe local position file, batched writes (§4.6). Owned here
     /// so the pause path flushes it and `advanceFrame` schedules periodic
     /// writes through the same writer.
@@ -104,8 +114,7 @@ struct ReaderView: View {
     // widget tap, consumed by the first apply(cache:) below. ---
     @State private var resumePositionOverride: BookPosition?
     // --- End Resume Widget (#17) delimited block ---
-    @State private var playingSecondsAtLastPeriodicSave: Double = 0
-    @State private var wordsThisSession = 0
+    private var wordsThisSession: Int { counters.words }
     // [stats #32] Reading-stats recorder (SPEC §8/§9): turns the two counters
     // above into ReadingSession records at pause/background/disappear ends.
     @State private var statsRecorder = StatsRecorder()
@@ -174,12 +183,18 @@ struct ReaderView: View {
             globalWPM: defaultWPM
         )
     }
-    /// Effective §4.3 config (§23/#29): the book's pacing override JSON when
-    /// set, else the persisted global config (`PacingSettings`). Rebuilt on
-    /// every access and `computeDuration` re-reads it per frame, so pacing
-    /// edits from Settings apply live to `SessionPacer` — no restart (§11).
-    private var pacingConfig: PacingConfig {
-        PacingSettings.effectiveConfig(
+    /// Effective §4.3 config (§23/#29): the book's pacing override JSON
+    /// when set, else the persisted global config (`PacingSettings`).
+    /// Cached in state and refreshed on load + when the Smart Pacing /
+    /// Ramp-in toggles change: previously this re-read 15 UserDefaults
+    /// keys and JSON-decoded the per-book override on EVERY access —
+    /// i.e. multiple times per word during playback. Settings edits
+    /// still land live (§11) because the reader re-reads on appear.
+    @State private var cachedPacingConfig = PacingConfig()
+    private var pacingConfig: PacingConfig { cachedPacingConfig }
+
+    private func refreshPacingConfig() {
+        cachedPacingConfig = PacingSettings.effectiveConfig(
             global: PacingSettings.globalConfig(),
             perBookJSON: book.settings?.pacingConfigJSON
         )
@@ -322,8 +337,8 @@ struct ReaderView: View {
         }
         // §11 live effect: a pacing toggle change re-times the current frame
         // immediately (multiplier edits are re-read per frame in computeDuration).
-        .onChange(of: smartPacing) { _, _ in frameDuration = computeDuration(at: position) }
-        .onChange(of: rampIn) { _, _ in frameDuration = computeDuration(at: position) }
+        .onChange(of: smartPacing) { _, _ in refreshPacingConfig(); frameDuration = computeDuration(at: position) }
+        .onChange(of: rampIn) { _, _ in refreshPacingConfig(); frameDuration = computeDuration(at: position) }
         .onChange(of: mode) { old, new in
             lastReaderMode = new.rawValue
             if new == .fullPage && old == .rsvp {
@@ -631,6 +646,7 @@ struct ReaderView: View {
     // MARK: - Loading
 
     private func loadBook() async {
+        refreshPacingConfig()
         if loaded { return }
         pacer = SessionPacer(wpm: effectiveInitialWPM, config: pacingConfig)
         if book.isPdfPageMode {
@@ -835,15 +851,15 @@ struct ReaderView: View {
         // past the last line exits the block) instead of one word.
         if verseStepEnabled {
             if let next = VerseLineStepper.nextLineStart(after: position.tokenIndex, chapterIndex: position.chapterIndex, in: verseBlocks) {
-                wordsThisSession += max(1, next - position.tokenIndex)
-                playingSeconds += usedDuration
+                counters.words += max(1, next - position.tokenIndex)
+                counters.playingSeconds += usedDuration
                 setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: next))
                 return
             }
             if let block = VerseLineStepper.verseBlock(containing: position.tokenIndex, chapterIndex: position.chapterIndex, in: verseBlocks),
                let last = block.lines.last, last.end > position.tokenIndex {
-                wordsThisSession += last.end - position.tokenIndex
-                playingSeconds += usedDuration
+                counters.words += last.end - position.tokenIndex
+                counters.playingSeconds += usedDuration
                 setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: last.end))
                 return
             }
@@ -866,16 +882,16 @@ struct ReaderView: View {
         }
         // Actual tokens advanced (a partial chunk at chapter/book end moves
         // fewer than `chunkSize`); never credit words never shown.
-        wordsThisSession += advanced
-        playingSeconds += usedDuration
+        counters.words += advanced
+        counters.playingSeconds += usedDuration
         setPosition(cursor.position)
         // §4.6/§9 periodic save: schedule a batched crash-safe file write
         // every ~5 s of playback so a crash mid-playback loses at most the
         // current batch window, not the whole session.
         if PositionRestorePolicy.shouldSavePeriodic(
-            elapsedSinceLastSave: playingSeconds - playingSecondsAtLastPeriodicSave
+            elapsedSinceLastSave: counters.playingSeconds - counters.playingSecondsAtLastPeriodicSave
         ) {
-            playingSecondsAtLastPeriodicSave = playingSeconds
+            counters.playingSecondsAtLastPeriodicSave = counters.playingSeconds
             persistPositionToFile(flush: false)
         }
         if cursor.position.chapterIndex != oldChapter, pauseAtChapterEnd {

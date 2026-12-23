@@ -19,6 +19,16 @@ public enum ORPGeometry {
         width * anchorFraction
     }
 
+    /// Snaps a coordinate to the screen's pixel grid. Layer positions
+    /// off the grid make the compositor resample the rendered glyph
+    /// bitmap at a fractional offset — visible as blur that swims from
+    /// word to word. Snapped positions rasterize identically every
+    /// frame (and keep the ORP anchor within half a pixel, always).
+    public static func pixelSnapped(_ value: CGFloat, scale: CGFloat) -> CGFloat {
+        guard scale > 0 else { return value }
+        return (value * scale).rounded() / scale
+    }
+
     /// X origin for a word whose ORP letter starts `preORPWidth` after the
     /// word start and is `orpWidth` wide.
     public static func wordOriginX(anchorX: CGFloat, preORPWidth: CGFloat, orpWidth: CGFloat) -> CGFloat {
