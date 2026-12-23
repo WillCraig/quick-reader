@@ -155,6 +155,13 @@ public struct PreparedBook: Sendable {
     /// True when at least one chapter parsed but something was skipped
     /// (§12: offer "Import what parsed" instead of failing outright).
     public var isPartialImport: Bool { !warnings.isEmpty && !chapters.isEmpty }
+
+    /// [a11y #36] Right-to-left book by EPUB language metadata (§12).
+    /// Derived from `language`, never stored: import succeeds, the book
+    /// opens in Full Page, and the import notice / Book Sheet say RSVP
+    /// RTL is a later version. Deliberately NOT a `warnings` entry —
+    /// warnings trigger the partial-import prompt, which RTL is not.
+    public var isRTLLanguage: Bool { BookLanguagePolicy.isRTLLanguage(language) }
     public func tokenCache() -> TokenCacheFile {
         TokenCacheFile(
             chapters: chapters.map(\.tokens),
