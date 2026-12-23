@@ -17,7 +17,7 @@
       "generatedAtTestTime": false,
       "standIn": null,
       "status": "measured",
-      "notes": "SPEC §13 fixture 1. EPUB is the clean v1 path; the TXT twin tests Gutenberg header/footer stripping, which is v1.1 ingestion (SPEC §7.3) specified now, not yet implemented. Measured 2026-12-22 by parsing the fetched pg11224.epub with EpubKit on this Mac (debug): 3 spine chapters, 30632 tokens (±1% range left), 0 warnings, import 1.758 s vs the 3.0 s budget. Counts only are recorded here; the downloaded bytes were deleted after the bench and never touched git. Note: EpubKit spine-fallback yields 3 chapters (the Gutenberg EPUB's own file grouping, including its license file), not Mill's 5 logical chapters (10 TOC entries), and the stream includes the Gutenberg header/license tokens — stripping those is part of the v1.1 TXT path."
+      "notes": "SPEC §13 fixture 1. EPUB is the clean v1 path; the TXT twin tests Gutenberg header/footer stripping. Measured 2026-12-22 by parsing the fetched pg11224.epub with EpubKit on this Mac (debug): 3 spine chapters, 30632 tokens (±1% range left), 0 warnings, import 1.758 s vs the 3.0 s budget. Counts only are recorded here; the downloaded bytes were deleted after the bench and never touched git. Note: EpubKit spine-fallback yields 3 chapters (the Gutenberg EPUB's own file grouping, including its license file), not Mill's 5 logical chapters (10 TOC entries), and the EPUB stream includes the Gutenberg header/license tokens. UPDATE (issue #48): the v1.1 TXT path is now implemented — TextBookParser strips the START/END OF THE PROJECT GUTENBERG markers (and takes Title:/Author: from the header), verified by a generated invented-header stand-in in TextAcceptanceTests; the real TXT twin's counts remain unmeasured until a local copy is fetched (counts only may be recorded here)."
     },
     {
       "id": "turing-computing-machinery",
@@ -49,9 +49,9 @@
       "importTimeBudgetSec": 3.0,
       "generatedBy": null,
       "generatedAtTestTime": false,
-      "standIn": null,
-      "status": "blocked",
-      "notes": "SPEC §13 fixture 3. HTML import is v1.1 (SPEC §7.3, §16); v1 specifies the ingestion logic only: hard line breaks must rejoin into paragraphs. Blocked on the v1.1 HTML importer."
+      "standIn": "Generated Vinge-style hard-wrapped HTML built at test time in TextAcceptanceTests (single <br> joins lines with a space, double <br><br> is a paragraph break); real-file chapter/word counts remain unmeasured because the bytes are never committed.",
+      "status": "manual",
+      "notes": "SPEC §13 fixture 3. HTML import is v1.1 (SPEC §7.3, §16). UPDATE (issue #48): the importer is now implemented — TextBookParser's tolerant HTML scanner rejoins hard breaks per the rule above, verified exactly on the generated stand-in. The real file's counts stay manual: referenced by URL only, never vendored; measuring it locally (counts only) is the remaining leg."
     },
     {
       "id": "chalmers-singularity-pdf",

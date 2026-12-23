@@ -230,7 +230,7 @@ public actor BookImporter {
         return BookFileStore.makeDefault()
     }
 
-    /// Imports one EPUB/PDF file URL (caller holds the security-scoped
+    /// Imports one EPUB/PDF/TXT/Markdown/HTML file URL (caller holds the security-scoped
     /// resource for URLs from fileImporter). Parses FIRST and writes the
     /// source file + token cache only after a successful parse (§12: a
     /// failed import must never leave half-written files behind); if a
@@ -257,15 +257,8 @@ public actor BookImporter {
         // Format by extension; sniff by content when the extension is
         // missing or foreign (Open-in/AirDrop files can arrive renamed).
         let ext = url.pathExtension.lowercased()
-        let canonicalExt: String
-        if ext == "epub" || ext == "pdf" {
-            canonicalExt = ext
-        } else if Self.sniffsAsPDF(data) {
-            canonicalExt = "pdf"
-        } else if Self.sniffsAsEPUB(data) {
-            canonicalExt = "epub"
-        } else {
-            throw ImporterError.unsupported("“\(fileName)” isn't an EPUB or PDF Quick Reader can open. Supported: .epub and .pdf files.")
+        guard let canonicalExt = Self.canonicalExtension(ext: ext, data: data) else {
+            throw ImporterError.unsupported("“\(fileName)” isn't a type Quick Reader can open. Supported: .epub, .pdf, .txt, .md/.markdown, and .html files.")
         }
         // Canonical source extension: rebuild() re-parses from this name.
         let sourceName = "\(id).\(canonicalExt)"
@@ -364,8 +357,47 @@ public actor BookImporter {
                     fileHash: hash, sourceFileName: sourceName, tokenCacheFileName: cacheName
                 )
             }
+        case "txt", "md", "markdown", "html", "htm":
+            // TXT/Markdown/HTML (SPEC §7.3, issue #48): EpubKit's
+            // additive TextBookParser produces the same EpubBook
+            // shape, so the PreparedBook mapping mirrors EPUB above.
+            let textFormat: TextBookFormat = ext == "txt" ? .txt
+                : (ext == "html" || ext == "htm") ? .html : .markdown
+            let book: EpubBook
+            do { book = try TextBookParser.parse(data: data, format: textFormat, fileName: fileName) }
+            catch let error as TextBookError {
+                throw ImporterError.unreadable(error.message)
+            } catch let error as EpubError {
+                throw ImporterError.unreadable(error.message)
+            } catch {
+                throw ImporterError.unreadable(Self.plainMessage(for: error, fileName: fileName))
+            }
+            let bookFormat: BookFormat = textFormat == .txt ? .txt
+                : textFormat == .markdown ? .markdown : .html
+            return PreparedBook(
+                title: book.metadata.title.isEmpty ? fallbackTitle : book.metadata.title,
+                author: book.metadata.author,
+                language: book.metadata.language,
+                seriesName: book.metadata.series,
+                seriesIndex: book.metadata.seriesIndex.flatMap(Double.init),
+                format: bookFormat, isOCR: false, isPdfPageMode: false, pdfPageCount: 0,
+                ingestionDescription: book.warnings.first,
+                chapters: book.chapters.map { PreparedChapter(title: $0.title, tokens: $0.tokens) },
+                footnotes: book.footnotes,
+                tableRefs: book.tableRefs.map { TokenCacheFile.TableMarker(chapterIndex: $0.chapterIndex, tokenIndex: $0.tokenIndex, rows: $0.rows, caption: $0.caption) },
+                coverData: book.coverData,
+                fileHash: hash, sourceFileName: sourceName, tokenCacheFileName: cacheName,
+                verseBlocks: book.chapters.flatMap { chapter in
+                    chapter.verseBlocks.map {
+                        TokenCacheFile.VerseBlockData(chapterIndex: $0.chapterIndex, startTokenIndex: $0.startTokenIndex,
+                                                      kind: $0.kind.rawValue,
+                                                      lines: $0.lines.map { .init(start: $0.startToken, end: $0.endToken) })
+                    }
+                },
+                warnings: book.warnings
+            )
         default:
-            throw ImporterError.unsupported("“\(fileName)” isn't an EPUB or PDF Quick Reader can open. Supported: .epub and .pdf files.")
+            throw ImporterError.unsupported("“\(fileName)” isn't a type Quick Reader can open. Supported: .epub, .pdf, .txt, .md/.markdown, and .html files.")
         }
     }
 
@@ -384,6 +416,31 @@ public actor BookImporter {
 
     private static func sniffsAsEPUB(_ data: Data) -> Bool {
         data.starts(with: [0x50, 0x4B, 0x03, 0x04]) // zip local-file header
+    }
+
+    /// Resolves the canonical source extension for an import
+    /// (SPEC §7.3/§7.4): `.epub`/`.pdf` extensions win outright;
+    /// otherwise content is sniffed first (PDF magic, EPUB zip,
+    /// then HTML/Markdown/text via `TextBookParser.sniffFormat`) so
+    /// renamed files still import correctly — EPUB bytes under a
+    /// `.txt` name stay EPUB. Text extensions keep their spelling
+    /// (`md` vs `markdown`); `htm` canonicalises to `html`. Nil
+    /// means no supported format matched.
+    public static func canonicalExtension(ext: String, data: Data) -> String? {
+        let lower = ext.lowercased()
+        if lower == "epub" || lower == "pdf" { return lower }
+        if sniffsAsPDF(data) { return "pdf" }
+        if sniffsAsEPUB(data) { return "epub" }
+        if let format = TextBookFormat.fromExtension(lower) {
+            // Keep the arrived spelling for Markdown (md vs markdown);
+            // htm canonicalises to html.
+            switch format {
+            case .markdown: return lower == "markdown" ? "markdown" : "md"
+            case .txt: return "txt"
+            case .html: return "html"
+            }
+        }
+        return TextBookParser.sniffFormat(data: data)?.canonicalExtension
     }
 
     /// Removes a prepared book's source file + token cache + search
@@ -408,8 +465,9 @@ public actor BookImporter {
         }
     }
 
-    /// Deletes container files (`*.epub`/`*.pdf` sources and
-    /// `*.tokens.json` caches) not referenced by any live Book record.
+    /// Deletes container files (`*.epub`/`*.pdf`/`*.txt`/`*.md`/
+    /// `*.markdown`/`*.html`/`*.htm` sources and `*.tokens.json`
+    /// caches) not referenced by any live Book record.
     /// Sweeps up files orphaned by crashes or older cancelled imports;
     /// unrelated files in the container are left alone. Returns the
     /// removed file names, sorted.
@@ -418,7 +476,11 @@ public actor BookImporter {
         var removed: [String] = []
         for name in entries where !referencedFileNames.contains(name) {
             let lower = name.lowercased()
-            guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf") || lower.hasSuffix(".tokens.json") || lower.hasSuffix(".searchindex.json") else { continue }
+            guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf")
+                || lower.hasSuffix(".txt") || lower.hasSuffix(".md")
+                || lower.hasSuffix(".markdown") || lower.hasSuffix(".html")
+                || lower.hasSuffix(".htm") || lower.hasSuffix(".tokens.json")
+                || lower.hasSuffix(".searchindex.json") else { continue }
             if (try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))) != nil {
                 removed.append(name)
             }
@@ -760,9 +822,11 @@ public struct ImportBatchPlanner: Equatable, Sendable {
 // MARK: - Import route URL filtering (§7.4, issue #26)
 
 /// Which incoming URLs (fileImporter, Open-in/OpenURL, drag-and-drop)
-/// should enter the import pipeline: EPUB/PDF files, by extension.
+/// should enter the import pipeline: EPUB/PDF/TXT/Markdown/HTML
+/// files, by extension (renamed files are rescued by content
+/// sniffing in `BookImporter.prepare`, SPEC §7.3/§7.4).
 public enum ImportRouteURLs {
-    public static let supportedExtensions: Set<String> = ["epub", "pdf"]
+    public static let supportedExtensions: Set<String> = ["epub", "pdf", "txt", "md", "markdown", "html", "htm"]
 
     public static func isBookURL(_ url: URL) -> Bool {
         supportedExtensions.contains(url.pathExtension.lowercased())

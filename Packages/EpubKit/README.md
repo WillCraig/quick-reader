@@ -40,6 +40,8 @@ file and the problem (§12), safe to show verbatim (`error.message` /
 | Type | What it is |
 |---|---|
 | `EpubParser.parse(data:fileName:)` / `parse(url:)` | Entry points. Partial import: see below. |
+| `TextBookParser.parse(data:format:fileName:)` / `parse(data:fileName:)` / `parse(url:format:)` | TXT/Markdown/HTML entry points (SPEC §7.3, issue #48) producing the same `EpubBook` shape. Throws `TextBookError`. |
+| `TextBookParser.sniffFormat(data:)` / `TextBookFormat.fromExtension(_:)` | Content sniff (HTML/Markdown/TXT) and extension mapping for renamed files. |
 | `EpubBook` | Metadata, chapters, footnotes, tableRefs, images, coverData, toc, warnings, fullTextIndex. `init` builds the index from its chapters. |
 | `EpubMetadata` | `title`, `authors` (+ `author` joined), `language`, `series`, `seriesIndex`, `identifier`. Missing fields are nil/empty, never fatal. |
 | `EpubChapter` | `index`, `title`, `href`, `tokens`, `text`, `imageHrefs`. |
@@ -50,6 +52,42 @@ file and the problem (§12), safe to show verbatim (`error.message` /
 | `EpubImageRef` | Manifest image `id`/`href`/`mediaType` (metadata only). |
 | `FullTextIndex` | `entries`, `positions(ofTerm:)`, `search(_:)`, `contains(term:)`. |
 | `EpubError` | Equatable, `Sendable`; every case carries the file name. |
+
+## TXT / Markdown / HTML (SPEC §7.3, issue #48)
+
+`TextBookParser.swift` is additive: it feeds the same
+`ChapterTokenizer` and returns the same `EpubBook`, so books from
+these formats behave identically downstream (PreparedBook, token
+cache, index).
+
+- **TXT:** decode UTF-8 → UTF-16 (BOM, or a strong NUL-pattern
+  heuristic) → Windows-1252/Latin-1. Project Gutenberg header/footer
+  stripped between the `START/END OF THE PROJECT GUTENBERG` markers
+  (`Title:`/`Author:` header lines become metadata). Hard-wrapped
+  lines rejoin (blank line = paragraph break, single newline =
+  space; runs of ≥3 short lines stay verse lines and are recorded
+  as a `VerseBlockRef`). Chapters split on `Chapter/Part/Book/
+  Section X`, standalone structural words (Preface, Epilogue, …),
+  and ALL-CAPS short lines between blank lines; otherwise one
+  chapter. A standalone `THE END` line ends the book proper.
+- **Markdown:** ATX/setext headings — levels 1–2 start chapters
+  (or the shallowest level present when neither exists), deeper
+  headings stay in-chapter. Lists/blockquotes become paragraphs,
+  links reduce to link text, emphasis/code markers are stripped,
+  pipe tables become `TableRef` markers (excluded from tokens),
+  fenced code becomes a code `VerseBlockRef`. Title: first level-1
+  heading unless it is itself a chapter heading.
+- **HTML:** tolerant tag scanner for loose article HTML (not
+  well-formed XML). Block tags, headings (h1/h2 start chapters),
+  `<pre>` → code verse blocks, tables → `TableRef`s with captions,
+  entities decoded, `script/style/head/nav/…`/hidden subtrees
+  skipped, `<img>` is a word boundary only. Hard breaks (§13
+  Vinge fixture): single `<br>` joins with a space, double
+  `<br><br>` is a paragraph break. Title from `<title>`, else the
+  first `<h1>`; `<meta name="author">` becomes the author.
+
+Failures are `TextBookError` (`emptyFile`, `noReadableText`),
+plain-language and file-naming like `EpubError`.
 
 ## Spec mapping — §7.1 pipeline
 

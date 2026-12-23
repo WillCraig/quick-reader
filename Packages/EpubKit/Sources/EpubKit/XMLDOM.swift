@@ -165,7 +165,9 @@ enum XMLDOMParser {
         return Data(result.utf8)
     }
 
-    private static let namedEntities: [String: UInt32] = [
+    /// Shared with the HTML text parser (`TextBookParser`); internal
+    /// rather than private so the two entity tables cannot drift.
+    static let namedEntities: [String: UInt32] = [
         "nbsp": 0xA0, "iexcl": 0xA1, "cent": 0xA2, "pound": 0xA3, "yen": 0xA5,
         "sect": 0xA7, "copy": 0xA9, "laquo": 0xAB, "reg": 0xAE, "deg": 0xB0,
         "plusmn": 0xB1, "middot": 0xB7, "raquo": 0xBB, "frac12": 0xBD,

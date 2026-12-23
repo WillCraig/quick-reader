@@ -34,9 +34,11 @@ targets:
       # Resume Widget (#17, SPEC §4.6/§16): embed the WidgetKit extension
       # in the app bundle (PlugIns) so it appears in the widget gallery.
       - target: QuickReaderWidget
-    # SPEC §7.4 import routes: declare EPUB/PDF document types so Quick
-    # Reader appears in "Open in" from Mail/Files/AirDrop (and the Share
-    # Sheet's open-in apps list), and files can be opened in place.
+    # SPEC §7.4 import routes: declare EPUB/PDF/TXT/Markdown/HTML
+    # document types so Quick Reader appears in "Open in" from
+    # Mail/Files/AirDrop (and the Share Sheet's open-in apps list),
+    # and files can be opened in place. TXT/Markdown/HTML are the
+    # additive v1.1 formats of §7.3 (issue #48).
     # XcodeGen writes QuickReader/Info.plist from these properties and
     # points INFOPLIST_FILE at it; the INFOPLIST_KEY_* settings below
     # still merge into the built plist (GENERATE_INFOPLIST_FILE=YES).
@@ -55,6 +57,21 @@ targets:
             LSHandlerRank: Alternate
             LSItemContentTypes:
               - com.adobe.pdf
+          - CFBundleTypeName: Plain Text Document
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.plain-text
+          - CFBundleTypeName: Markdown Document
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - net.daringfireball.markdown
+          - CFBundleTypeName: HTML Document
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.html
         # Resume Widget deep link (#17, SPEC §4.6): the home-screen
         # widget opens quickreader://resume?... (book/chapter/token/
         # mode query items, ResumeSnapshot.swift ResumeDeepLink);

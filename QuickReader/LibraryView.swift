@@ -77,6 +77,16 @@ struct LibraryView: View {
             types.append(UTType(filenameExtension: "epub") ?? .data)
         }
         types.append(.pdf)
+        // TXT/Markdown/HTML (SPEC §7.3, issue #48): explicit UTIs,
+        // same no-`.data`-fallback rule as EPUB above.
+        types.append(.plainText)
+        if let markdown = UTType("net.daringfireball.markdown") {
+            types.append(markdown)
+        } else {
+            Logger.library.error("Markdown UTI net.daringfireball.markdown unavailable; falling back to extension lookup")
+            types.append(UTType(filenameExtension: "md") ?? .plainText)
+        }
+        types.append(.html)
         return types
     }
 
@@ -398,8 +408,14 @@ struct LibraryView: View {
     @MainActor
     private func purgeOrphanedBookFiles() {
         guard !isImporting, pendingPrompt == nil else { return }
-        let referenced = Set(books.flatMap { book in
-            [book.sourceFileName, book.tokenCacheFileName].compactMap { $0 }
+        let referenced = Set(books.flatMap { book -> [String] in
+            var names = [book.sourceFileName, book.tokenCacheFileName].compactMap { $0 }
+            // Live books' persisted search indexes (§9) are referenced
+            // too, or the orphan sweep would delete them.
+            if let cacheName = book.tokenCacheFileName {
+                names.append(BookImporter.searchIndexFileName(forTokenCacheFileName: cacheName))
+            }
+            return names
         })
         _ = BookImporter.purgeOrphanedFiles(referencedFileNames: referenced)
     }
@@ -464,7 +480,7 @@ struct LibraryView: View {
         ContentUnavailableView {
             Label("No books yet", systemImage: "books.vertical")
         } description: {
-            Text("Import a DRM-free EPUB or PDF (SPEC §7) and it will appear here.")
+            Text("Import a DRM-free EPUB, PDF, TXT, Markdown, or HTML file (SPEC §7) and it will appear here.")
         } actions: {
             Button("Import Book…") { showsImporter = true }
                 .buttonStyle(.borderedProminent)
