@@ -379,14 +379,18 @@ public actor BookImporter {
         data.starts(with: [0x50, 0x4B, 0x03, 0x04]) // zip local-file header
     }
 
-    /// Removes a prepared book's source file + token cache. Called when
-    /// the user cancels a duplicate or partial-import prompt, so declined
-    /// imports don't litter the container (§7.4/§12).
+    /// Removes a prepared book's source file + token cache + search
+    /// index (#24). Called when the user cancels a duplicate or
+    /// partial-import prompt, so declined imports don't litter the
+    /// container (§7.4/§12).
     public func discard(_ prepared: PreparedBook, directory: URL = BookImporter.containerDirectory()) {
         Self.removeFiles(
             sourceFileName: prepared.sourceFileName,
             tokenCacheFileName: prepared.tokenCacheFileName,
             directory: directory
+        )
+        try? FileManager.default.removeItem(
+            at: directory.appendingPathComponent(prepared.searchIndexFileName)
         )
     }
 
@@ -407,7 +411,7 @@ public actor BookImporter {
         var removed: [String] = []
         for name in entries where !referencedFileNames.contains(name) {
             let lower = name.lowercased()
-            guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf") || lower.hasSuffix(".tokens.json") else { continue }
+            guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf") || lower.hasSuffix(".tokens.json") || lower.hasSuffix(".searchindex.json") else { continue }
             if (try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))) != nil {
                 removed.append(name)
             }
