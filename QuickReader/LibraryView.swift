@@ -32,7 +32,11 @@ struct LibraryView: View {
     @State private var batchKnownBooks: [Book] = []
     /// URLs handed in from "Open in Quick Reader" (Mail/Files/AirDrop,
     /// §7.4) via RootView's onOpenURL. Consumed on appear/change.
-    @Binding var incomingURLs: [URL] = .constant([])
+    @Binding var incomingURLs: [URL]
+
+    init(incomingURLs: Binding<[URL]> = .constant([])) {
+        _incomingURLs = incomingURLs
+    }
 
     private struct PendingImportPrompt {
         var kind: Kind
@@ -308,18 +312,27 @@ struct LibraryView: View {
 
     /// Drag-and-drop (§7.4): resolve each provider to a file URL, then
     /// queue the books. Returns true when a drop was accepted at all.
+    /// NSItemProvider load completions run off the main actor and the
+    /// providers are not Sendable, so collection happens through a
+    /// lock-boxed DispatchGroup and the import starts on main.
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         guard !providers.isEmpty else { return false }
-        Task { @MainActor in
-            var urls: [URL] = []
-            for provider in providers {
-                if let url = await provider.droppedFileURL() {
-                    urls.append(url)
+        let group = DispatchGroup()
+        let box = DroppedURLsBox()
+        for provider in providers {
+            group.enter()
+            provider.loadObject(ofClass: URL.self) { object, _ in
+                if let url = object as? URL {
+                    box.append(url)
                 }
+                group.leave()
             }
-            isDropTargeted = false
+        }
+        group.notify(queue: .main) {
+            self.isDropTargeted = false
+            let urls = box.urls
             guard !urls.isEmpty else { return }
-            beginImport(urls: urls)
+            self.beginImport(urls: urls)
         }
         return true
     }
@@ -516,13 +529,21 @@ private final class PromptContinuationBox {
     var continuation: CheckedContinuation<LibraryView.PromptDecision, Never>?
 }
 
-private extension NSItemProvider {
-    /// Resolves a dropped file provider to its file URL, if it has one.
-    func droppedFileURL() async -> URL? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
-            loadObject(ofClass: URL.self) { object, _ in
-                continuation.resume(returning: object as? URL)
-            }
-        }
+/// Thread-safe scratch box for URLs resolved by concurrent
+/// NSItemProvider load completions during a drop (§7.4).
+private final class DroppedURLsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [URL] = []
+
+    var urls: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func append(_ url: URL) {
+        lock.lock()
+        storage.append(url)
+        lock.unlock()
     }
 }
