@@ -53,6 +53,7 @@ struct ReaderView: View {
     @AppStorage("stripFontSize") private var stripFontSize = 34.0
     @AppStorage("pageFontSize") private var pageFontSize = 17.0
     @AppStorage("perBookSpeedMemory") private var perBookSpeedMemory = true
+    @AppStorage(PushToReadSetting.key) private var pushToRead = PushToReadSetting.defaultEnabled
     @AppStorage("pageFont") private var pageFont = "New York"
     @AppStorage("stripFont") private var stripFont = "SF Pro"
     @AppStorage("pageTheme") private var pageTheme = "paper"
@@ -80,6 +81,7 @@ struct ReaderView: View {
     @State private var position: BookPosition
     @State private var mode: ReaderMode
     @State private var isPlaying = false
+    @State private var pushToReadController = PushToReadController()
     @State private var pacer = SessionPacer(wpm: 450)
     @State private var frameDuration: Double = 60.0 / 450
     @State private var showsTitleCard = false
@@ -380,6 +382,7 @@ struct ReaderView: View {
         .task { await loadBook() }
         .onDisappear {
             // [stats #32] Flush even mid-play (isPlaying may still be true here).
+            pushToReadController.reset()
             _ = statsRecorder.flush(book: book, context: modelContext,
                                     currentWords: wordsThisSession, currentSeconds: playingSeconds,
                                     endPosition: position)
@@ -388,11 +391,13 @@ struct ReaderView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
+                pushToReadController.reset()
                 if isPlaying { isPlaying = false }
                 savePosition()
             }
         }
         .onChange(of: isPlaying) { _, playing in
+            if !playing { pushToReadController.reset() }
             UIApplication.shared.isIdleTimerDisabled = playing && keepScreenAwake
             if playing {
                 // [stats #32] Open a stats segment at the resume position.
@@ -401,11 +406,16 @@ struct ReaderView: View {
             }
             else { showsControls = true; savePosition() }
         }
+        .onChange(of: pushToRead) { _, _ in pushToReadController.reset() }
         // §11 live effect: a pacing toggle change re-times the current frame
         // immediately (multiplier edits are re-read per frame in computeDuration).
         .onChange(of: smartPacing) { _, _ in refreshPacingConfig(); frameDuration = computeDuration(at: position) }
         .onChange(of: rampIn) { _, _ in refreshPacingConfig(); frameDuration = computeDuration(at: position) }
         .onChange(of: mode) { old, new in
+            if pushToReadController.isHolding {
+                pushToReadController.reset()
+                if isPlaying { isPlaying = false }
+            }
             lastReaderMode = new.rawValue
             if new == .fullPage && old == .rsvp {
                 highlightToken = position.tokenIndex
@@ -437,7 +447,7 @@ struct ReaderView: View {
             Text("This book has verse or code with preserved line breaks. RSVP can step one line at a time instead of reflowing it into prose words. Your choice is remembered for this book.")
         }
         .focusable()
-        .onKeyPress { press in handleKey(press) }
+        .onKeyPress(phases: [.down, .repeat, .up]) { press in handleKey(press) }
         // §4.6 batched saves every 5s while playing.
         .task {
             while !Task.isCancelled {
@@ -1118,17 +1128,22 @@ struct ReaderView: View {
         mode = .fullPage
     }
 
+    private func beginPlayback() {
+        guard !isPlaying, !chapters.isEmpty else { return }
+        pacer.resume()
+        // Recompute current frame under the resume ramp (§4.3).
+        frameDuration = computeDuration(at: position)
+        showsTitleCard = position.tokenIndex == 0 && wordsThisSession == 0
+        isPlaying = true
+    }
+
+    private func pausePlayback() {
+        guard isPlaying else { return }
+        isPlaying = false
+    }
+
     private func togglePlay() {
-        if isPlaying {
-            isPlaying = false
-        } else {
-            guard !chapters.isEmpty else { return }
-            pacer.resume()
-            // Recompute current frame under the resume ramp (§4.3).
-            frameDuration = computeDuration(at: position)
-            showsTitleCard = position.tokenIndex == 0 && wordsThisSession == 0
-            isPlaying = true
-        }
+        if isPlaying { pausePlayback() } else { beginPlayback() }
     }
 
     private func peekButtonTapped() {
@@ -1275,12 +1290,31 @@ struct ReaderView: View {
     // MARK: - Keyboard (§4.4)
 
     private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+        if press.key == .space {
+            let phase: PushToReadPhase
+            if press.phase == .down { phase = .down }
+            else if press.phase == .up { phase = .up }
+            else { phase = .repeated }
+            let action = pushToReadController.handle(
+                phase,
+                modeEnabled: pushToRead,
+                activeInCurrentMode: mode == .rsvp && !showsPeek,
+                isPlaying: isPlaying
+            )
+            switch action {
+            case .startPlayback: beginPlayback()
+            case .stopPlayback: pausePlayback()
+            case .togglePlayback: togglePlay()
+            case .none: break
+            }
+            return .handled
+        }
+        // Every other shortcut fires on press/auto-repeat only; key-up
+        // events are consumed here so arrows/speed never double-step.
+        guard press.phase != .up else { return .handled }
         if press.key == .escape {
             if showsPeek { showsPeek = false } else { showsControls = false }
             return .handled
-        }
-        if press.key == .space {
-            togglePlay(); return .handled
         }
         if press.key == .return {
             highlightToken = position.tokenIndex

@@ -28,6 +28,7 @@ struct SettingsView: View {
     @AppStorage("paginationMode") private var paginationMode = "paginated"
     @AppStorage("keepScreenAwake") private var keepScreenAwake = true
     @AppStorage("sessionRecap") private var sessionRecap = true
+    @AppStorage(PushToReadSetting.key) private var pushToRead = PushToReadSetting.defaultEnabled
 
     // Appearance
     @AppStorage("pageFont") private var pageFont = "New York"
@@ -301,6 +302,10 @@ struct SettingsView: View {
             }
             Toggle("Keep screen awake while playing", isOn: $keepScreenAwake)
             Toggle("Session recap", isOn: $sessionRecap)
+            Toggle("Push-to-Read (hold Space)", isOn: $pushToRead)
+                .accessibilityHint("Hold Space in the RSVP strip to read while held; release to pause")
+            Text("With an external keyboard in the RSVP strip, holding Space advances while held and releasing pauses instantly. Off: Space toggles play/pause. On-screen controls keep tapping to toggle.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
