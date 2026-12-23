@@ -73,10 +73,12 @@ library, positions, highlights, settings.
 ## Position conflict rule (SPEC §9)
 
 `PositionConflictResolver` (`QuickReader/Sync/PositionConflict.swift`,
-Foundation only) implements §9 verbatim:
+Foundation only) implements §9 as clarified by case (c′) (issue #16):
 
 > “the further position wins only if it's newer *and* from a session that
-> played ≥ 30 s; otherwise newest timestamp wins.”
+> played ≥ 30 s; otherwise newest timestamp wins.” Case (c′): a further-but-
+> newer position from a session that played < 30 s does **not** win — the
+> nearer (existing) position is kept.
 
 Inputs per side: `BookPosition` + `updatedAt` + `lastSessionSeconds`
 (`PositionSnapshot`). “Further” is `(chapterIndex, tokenIndex)` order
@@ -86,31 +88,27 @@ Inputs per side: `BookPosition` + `updatedAt` + `lastSessionSeconds`
 |---|---|---|
 | (a) Further + newer + session ≥ 30 s | Further | Rule (`furtherNewerAndSessionAtLeast30Seconds`) |
 | (b) Further + **older** (nearer is newer), any seconds | Nearer (newest) | Fallback |
-| (c) Further + newer + session **< 30 s** | **Further** | Fallback (`newestTimestampWins`) |
+| (c′) Further + newer + session **< 30 s** | **Nearer** | Case (c′) (`nearerWinsFurtherNewerButSessionUnder30Seconds`) |
 
 Equal positions → newer timestamp's metadata wins (ties: larger session
 length, then local). Equal timestamps with different positions → further
 wins the tie. NaN session lengths count as below any threshold.
 
-### ⚠️ Ambiguity in case (c) — flagged for the coordinator
+### Case (c′) — decided (issue #16)
 
-Under the **literal reading** implemented above, case (c) returns the further
-entry because it is also the newest — which makes the ≥ 30 s clause
-**semantically redundant**: a newer further entry always wins (rule or
-fallback), an older further entry always loses (fallback). The clause only
-decides *which path* (`reason`) produced the result.
+The former literal reading of case (c) returned the further entry via the
+fallback because it was also the newest — which made the ≥ 30 s clause
+**semantically redundant**: a newer further entry always won (rule or
+fallback), an older further entry always lost (fallback).
 
-The **alternative reading** gives the clause teeth: “further wins only if
-newer **and** ≥ 30 s; otherwise the **nearer** entry wins” — flipping (c) to
-nearer. That matches the §9 parenthetical (“prevents an accidental open on
-the other device from wiping your place”) under a different accident model:
-a short session that somehow lands *ahead* is distrusted even though newest.
-
-F implements the literal reading because the brief pinned (c) that way, and
-keeps the rule/fallback paths distinct (`PositionResolutionReason`) so
-flipping (c) is a one-line change in `resolve` plus its pinned test
-(`furtherNewerShortSessionNewestWins`). **Coordinator: please confirm which
-reading SPEC intends before position sync is relied on cross-device.**
+**Decision (issue #16): case (c′) wins.** Further + newer + session < 30 s
+→ the **nearer (existing) position wins**, even though the further entry
+has the newest timestamp. The ≥ 30 s clause must actually change outcomes,
+matching the §9 anti-accidental-open intent (“prevents an accidental open
+on the other device from wiping your place”): a short session that jumps
+far ahead is distrusted even though newest. `resolve` returns the distinct
+reason `nearerWinsFurtherNewerButSessionUnder30Seconds` for (c′), pinned by
+`furtherNewerShortSessionNearWins` in `SyncTests.swift`.
 
 ## Crash-safe local position file (SPEC §9, §4.6)
 
@@ -168,7 +166,7 @@ the book file (§9) regardless.
 
 ## Tests
 
-`QuickReaderTests/SyncTests.swift`: §9 truth table (a/b/c, boundary 30 s,
+`QuickReaderTests/SyncTests.swift`: §9 truth table (a/b/c′, boundary 30 s,
 equal-position metadata, ties, symmetry, NaN), `PositionFileStore`
 round-trip/corrupt/truncated/foreign-book/invalid/overwrite-no-temp-litter/
 stray-temp/remove, `BatchedPositionWriter` flush/debounce/cancel, and the
