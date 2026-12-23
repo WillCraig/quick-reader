@@ -76,7 +76,7 @@ struct SettingsView: View {
             AdvancedPacingView()
         }
         // §10 imported fonts (#30): .ttf/.otf via the Files picker.
-        .fileImporter(isPresented: $showsFontImporter, allowedContentTypes: [.trueTypeFont, .openTypeFont]) { result in
+        .fileImporter(isPresented: $showsFontImporter, allowedContentTypes: [.font]) { result in
             handleFontImport(result)
         }
         .alert("Quick Reader", isPresented: $showsDataAlert) {
