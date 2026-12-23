@@ -538,6 +538,9 @@ struct SelectedFontMeasurementTests {
     func unknownFontFallback() {
         #expect(qrFont(name: "NoSuchImportedFaceXYZ", size: 22).pointSize == 22)
         #expect(qrFont(name: "OpenDyslexic", size: 22).pointSize == 22)
+    }
+}
+
 @Suite("RSVP table card decision (§5, #20 remainder)")
 struct RsvpTableCardTests {
     private var markers: [TokenCacheFile.TableMarker] {
