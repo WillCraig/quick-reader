@@ -63,7 +63,10 @@ Plain builds initially failed against the old wildcard profile
 iCloud.com.willcraig.QuickReader iCloud Identifier"). Adding
 `-allowProvisioningUpdates` let Xcode create the missing profile
 (`iOS Team Provisioning Profile: com.willcraig.QuickReader`,
-`7b5a7170-11a3-4fe3-bfc6-149af7e3c8c0`) and both builds then succeeded:
+`7b5a7170-11a3-4fe3-bfc6-149af7e3c8c0`) and both builds then succeeded.
+Afterwards `aps-environment` was dropped (nothing uses Push, #47 steering)
+and the generic build was re-run and re-verified with no `aps-environment`
+in the signed entitlements:
 
 ```sh
 # Specific-device build (build only — nothing was installed on the iPad):
