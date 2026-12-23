@@ -523,3 +523,101 @@ struct RsvpTableCardTests {
         #expect(!chapter.map(\.text).contains("A"))
     }
 }
+
+// MARK: - Accessibility & edge cases (SPEC §12, #36) — pure helpers
+
+@Suite("RTL language detection (§12, #36)")
+struct RTLDetectionTests {
+    @Test("Arabic/Hebrew-family codes and script subtags are RTL")
+    func rtlCodes() {
+        for language in ["ar", "ar-EG", "ar_EG", "he", "iw", "fa", "fa-IR", "ur", "ps", "sd", "ug", "dv", "yi", "ckb"] {
+            #expect(BookLanguagePolicy.isRTLLanguage(language), "\(language) should be RTL")
+        }
+        // Script subtag wins even for a normally-LTR language code.
+        #expect(BookLanguagePolicy.isRTLLanguage("az-Arab"))
+        #expect(BookLanguagePolicy.isRTLLanguage("fa-Arab"))
+        // Plain-language names some EPUBs carry instead of codes.
+        #expect(BookLanguagePolicy.isRTLLanguage("Arabic"))
+        #expect(BookLanguagePolicy.isRTLLanguage("Hebrew"))
+        #expect(BookLanguagePolicy.isRTLLanguage("Persian"))
+    }
+
+    @Test("LTR languages, explicit Latin script, and missing metadata are not RTL")
+    func nonRTL() {
+        for language in ["en", "en-US", "fr", "de", "ja", "zh-Hans", "es"] {
+            #expect(!BookLanguagePolicy.isRTLLanguage(language), "\(language) should not be RTL")
+        }
+        #expect(!BookLanguagePolicy.isRTLLanguage("ar-Latn")) // explicit Latin script wins
+        #expect(!BookLanguagePolicy.isRTLLanguage(nil))
+        #expect(!BookLanguagePolicy.isRTLLanguage(""))
+        #expect(!BookLanguagePolicy.isRTLLanguage("   "))
+    }
+}
+
+@Suite("Reduce Motion trail/title helpers (§12, #36)")
+struct ReduceMotionTests {
+    @Test("Trail is static under Reduce Motion: full opacity, uniform scale")
+    func staticTrail() {
+        for index in 0..<6 {
+            #expect(ORPGeometry.nextTrailOpacity(index: index, reduceMotion: true) == 1.0)
+            #expect(ORPGeometry.trailScale(index: index, reduceMotion: true) == 1.0)
+        }
+        #expect(ORPGeometry.prevTrailOpacity(index: 0, reduceMotion: true) == 1.0)
+        #expect(ORPGeometry.prevTrailOpacity(index: 1, reduceMotion: true) == 1.0)
+    }
+
+    @Test("Without Reduce Motion the §4.1 fading trail is unchanged")
+    func normalTrailUnchanged() {
+        for index in 0..<6 {
+            #expect(ORPGeometry.nextTrailOpacity(index: index, reduceMotion: false)
+                == ORPGeometry.nextTrailOpacity(index: index))
+            #expect(ORPGeometry.trailScale(index: index, reduceMotion: false)
+                == ORPGeometry.trailScale(index: index))
+        }
+        #expect(ORPGeometry.prevTrailOpacity(index: 0, reduceMotion: false) == 0.45)
+    }
+
+    @Test("Title cards shorten under Reduce Motion, never lengthen")
+    func titleCardShortens() {
+        #expect(ORPGeometry.effectiveTitleCardDuration(1.2, reduceMotion: true) == 0.6)
+        #expect(ORPGeometry.effectiveTitleCardDuration(3.0, reduceMotion: true) == 0.6)
+        #expect(ORPGeometry.effectiveTitleCardDuration(0.4, reduceMotion: true) == 0.4)
+        #expect(ORPGeometry.effectiveTitleCardDuration(1.2, reduceMotion: false) == 1.2)
+        #expect(ORPGeometry.effectiveTitleCardDuration(0.4, reduceMotion: false) == 0.4)
+    }
+}
+
+@Suite("Very long words: scale-to-fit + 1.4× time (§12, #36 audit)")
+struct LongWordTests {
+    @Test("A 13+ letter token gets exactly the default 1.4× length multiplier")
+    func longWordTime() {
+        let compound = token("Donaudampfschifffahrtsgesellschaftskapitän", 0)
+        #expect(compound.alphanumericLength >= 13)
+        #expect(Pacing.multiplier(for: compound) == 1.4)
+        // Duration ratio vs a plain short word, ramp settled (index past ramp).
+        let config = PacingConfig(rampInEnabled: false)
+        let plain = token("word", 1)
+        let longMs = Pacing.wordDurationMs(for: compound, wpm: 450, config: config, sessionIndex: 20)
+        let plainMs = Pacing.wordDurationMs(for: plain, wpm: 450, config: config, sessionIndex: 20)
+        #expect(abs(longMs / plainMs - 1.4) < 0.0001)
+    }
+
+    @Test("A German compound wider than the strip scales to fit, never truncates")
+    func longWordFits() {
+        let scale = ORPGeometry.fitScale(wordWidth: 800, availableWidth: 366)
+        #expect(scale < 1)
+        #expect(abs(800 * scale - 366) < 0.0001)
+        // Real shaping: the compound really is wider than a phone strip at
+        // the default size, and the scaled layer fits the available width.
+        let font = UIFont.systemFont(ofSize: 34, weight: .semibold)
+        let word = "Donaudampfschifffahrtsgesellschaftskapitän"
+        let shaped = WordShaper.shape(
+            text: word, font: font, orpCharIndex: ORP.orpIndex(for: word),
+            orpColor: .systemRed, textColor: .white, orpBold: false, orpUnderline: false)
+        let available: CGFloat = 390 - 24
+        let fit = ORPGeometry.fitScale(wordWidth: shaped.totalWidth, availableWidth: available)
+        #expect(shaped.totalWidth > available)
+        #expect(fit < 1)
+        #expect(shaped.totalWidth * fit <= available + 0.5)
+    }
+}

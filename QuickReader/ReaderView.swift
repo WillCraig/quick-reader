@@ -36,6 +36,7 @@ struct ReaderView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion // [a11y #36] §12
 
     // Settings (§11) via @AppStorage, same keys as SettingsView.
     @AppStorage("defaultWPM") private var defaultWPM = 450
@@ -118,7 +119,11 @@ struct ReaderView: View {
         let storedMode = UserDefaults.standard.string(forKey: "lastReaderMode")
             ?? UserDefaults.standard.string(forKey: "defaultReadingMode")
             ?? "rsvp"
-        _mode = State(initialValue: ReaderMode(storageValue: storedMode))
+        // [a11y #36] §12: RTL books open in Full Page (RSVP RTL is v2);
+        // the Book Sheet + import notice say so in plain language.
+        let initialMode = BookLanguagePolicy.isRTLLanguage(book.language)
+            ? ReaderMode.fullPage : ReaderMode(storageValue: storedMode)
+        _mode = State(initialValue: initialMode)
     }
 
     // MARK: Derived
@@ -394,10 +399,12 @@ struct ReaderView: View {
             Button { returnedToLibrary = true; savePosition(); dismiss() } label: {
                 Label("Library", systemImage: "chevron.left")
             }
+            .accessibilityHint("Back to your books") // [a11y #36]
             Picker("Mode", selection: $mode) {
                 ForEach(ReaderMode.allCases) { m in Text(m.label).tag(m) }
             }
             .pickerStyle(.segmented)
+            .accessibilityHint("Switch between RSVP, Full Page and Teleprompter") // [a11y #36]
             .frame(maxWidth: 340)
             Spacer()
             Text("\(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "")")
@@ -406,11 +413,14 @@ struct ReaderView: View {
                 Image(systemName: showsControls ? "eye.slash" : "eye")
             }
             .accessibilityLabel("Toggle controls")
+            .accessibilityHint(showsControls ? "Hides the playback controls" : "Shows the playback controls") // [a11y #36]
+            .accessibilityValue(showsControls ? "Controls shown" : "Controls hidden") // [a11y #36]
             // #24 hook: present search-in-book (see SearchInBookView.swift).
             Button { showsSearchInBook = true } label: {
                 Image(systemName: "magnifyingglass")
             }
             .accessibilityLabel("Search in Book")
+            .accessibilityHint("Search this book's text") // [a11y #36]
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
@@ -496,6 +506,7 @@ struct ReaderView: View {
             isPlaying: isPlaying && !showsPeek,
             frameDurationSeconds: frameDuration,
             titleCardDurationSeconds: titleCardDuration,
+            reduceMotionEnabled: reduceMotion, // [a11y #36] §12
             showsTitleCard: showsTitleCard,
             // #20 remainder (§5): strip shows the tappable table card while
             // playback is at an insertion point; tap switches like double-tap.
@@ -539,30 +550,46 @@ struct ReaderView: View {
             HStack(spacing: 18) {
                 Button { move(byWords: -10) } label: { Image(systemName: "gobackward.10") }
                     .accessibilityLabel("Back 10 words")
+                    .accessibilityHint("Move back 10 words") // [a11y #36]
                 Button { togglePlay() } label: {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill").font(.title3)
                 }
                 .accessibilityLabel(isPlaying ? "Pause" : "Play")
+                .accessibilityHint(isPlaying ? "Pause RSVP playback" : "Play RSVP at \(pacer.wpm) words per minute") // [a11y #36]
                 Button { move(byWords: 10) } label: { Image(systemName: "goforward.10") }
                     .accessibilityLabel("Forward 10 words")
+                    .accessibilityHint("Move forward 10 words") // [a11y #36]
                 Button { jumpChapter(by: -1) } label: { Image(systemName: "backward.end.fill") }
                     .accessibilityLabel("Previous chapter")
+                    .accessibilityHint("Go to the start of the previous chapter") // [a11y #36]
                 Button { peekButtonTapped() } label: { Label("Peek", systemImage: "text.magnifyingglass") }
+                    .accessibilityLabel("Peek sentence") // [a11y #36]
+                    .accessibilityHint("Show the current sentence; tap a word to move there") // [a11y #36]
                 Button { jumpChapter(by: 1) } label: { Image(systemName: "forward.end.fill") }
                     .accessibilityLabel("Next chapter")
+                    .accessibilityHint("Go to the start of the next chapter") // [a11y #36]
             }
             HStack(spacing: 10) {
                 Image(systemName: "tortoise")
+                    .accessibilityHidden(true) // [a11y #36] decorative; the slider names the value
                 Slider(value: Binding(
                     get: { Double(pacer.wpm) },
                     set: { setWpm(Int($0), flash: false) }
                 ), in: 100...1000, step: 10)
+                .accessibilityLabel("Speed") // [a11y #36]
+                .accessibilityValue("\(pacer.wpm) words per minute")
+                .accessibilityHint("Reading speed in words per minute") // [a11y #36]
                 Image(systemName: "hare")
+                    .accessibilityHidden(true) // [a11y #36]
                 Text("\(pacer.wpm) wpm").font(.caption.weight(.semibold)).monospacedDigit()
                     .frame(width: 72, alignment: .leading)
+                    .accessibilityHidden(true) // [a11y #36] slider value announces it
+                // [a11y #36] Touch-only duplicate of the slider above;
+                // hidden from VoiceOver so speed is one adjustable element.
                 Stepper("", value: Binding(get: { pacer.wpm }, set: { setWpm($0) }),
                         in: 100...1000, step: 10)
                 .labelsHidden()
+                .accessibilityHidden(true)
             }
             .padding(.horizontal)
             Text(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "")
@@ -571,7 +598,8 @@ struct ReaderView: View {
         .padding(.vertical, 10)
         .padding(.horizontal, 8)
         .background(.ultraThinMaterial)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+        // [a11y #36] §12: no slide under Reduce Motion, opacity only.
+        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
     }
 
     // MARK: - Indexed search (#24 hook, SPEC §5/§7.1 step 6)
@@ -1050,16 +1078,22 @@ struct PdfPagePane: View {
                     .resizable().scaledToFit()
                     .frame(maxHeight: .infinity)
                     .padding()
+                    // [a11y #36] Scanned page as one named image element.
+                    .accessibilityLabel("PDF page \(pageIndex + 1) of \(max(1, book.pdfPageCount))")
+                    .accessibilityAddTraits(.isImage)
             } else {
                 ProgressView("Rendering page…").frame(maxHeight: .infinity)
             }
             HStack {
                 Button("Previous page") { pageIndex = max(0, pageIndex - 1) }
                     .disabled(pageIndex == 0)
+                    .accessibilityHint("Show the previous scanned page") // [a11y #36]
                 Text("Page \(pageIndex + 1) of \(max(1, book.pdfPageCount))")
                     .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityElement(children: .combine) // [a11y #36]
                 Button("Next page") { pageIndex = min(max(0, book.pdfPageCount - 1), pageIndex + 1) }
                     .disabled(book.pdfPageCount == 0 || pageIndex >= book.pdfPageCount - 1)
+                    .accessibilityHint("Show the next scanned page") // [a11y #36]
             }
             if let description = book.ingestionDescription {
                 Text(description).font(.caption).foregroundStyle(.secondary)
@@ -1075,6 +1109,7 @@ struct PdfPagePane: View {
                 }
             }
             .buttonStyle(.borderedProminent)
+            .accessibilityHint("Runs on-device OCR to make this PDF readable as text (SPEC §7.2)") // [a11y #36]
             Text("OCR runs on-device only when you tap — never automatically (SPEC §7.2).")
                 .font(.caption2).foregroundStyle(.tertiary)
         }
