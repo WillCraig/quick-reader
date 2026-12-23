@@ -42,9 +42,14 @@ struct SettingsView: View {
     @AppStorage("finishedThreshold") private var finishedThreshold = 0.98
     @AppStorage("duplicateBehavior") private var duplicateBehavior = "ask"
 
+    @Query(sort: \Book.title) private var books: [Book]
+
     @State private var showsAdvancedPacing = false
     @State private var showsDataAlert = false
     @State private var dataAlertMessage = ""
+    @State private var storageUsedText = "—"
+    @State private var isRebuildingCaches = false
+    @State private var showsDeleteConfirm = false
 
     private var defaultWPMBinding: Binding<Double> {
         Binding(
@@ -74,10 +79,135 @@ struct SettingsView: View {
         // to the synced GlobalSettings record (§9/§23).
         .onChange(of: smartPacing) { _, _ in syncPacingMirror() }
         .onChange(of: rampIn) { _, _ in syncPacingMirror() }
+        .onChange(of: iCloudEnabled) { _, _ in syncICloudGateMirror() }
+        .task { refreshStorageUsed() }
     }
 
     private func syncPacingMirror() {
         PacingSettings.mirrorToGlobalSettings(PacingSettings.globalConfig(), context: modelContext)
+    }
+
+    private func syncICloudGateMirror() {
+        let existing = (try? modelContext.fetch(FetchDescriptor<GlobalSettings>()))?.first
+        let record = existing ?? GlobalSettings()
+        if existing == nil { modelContext.insert(record) }
+        record.iCloudEnabled = iCloudEnabled
+        try? modelContext.save()
+    }
+
+    // MARK: Data helpers (§11 Data, #35)
+
+    private func refreshStorageUsed() {
+        storageUsedText = Self.byteCountText(Self.storageUsedBytes())
+    }
+
+    /// Total bytes of stored book files + token caches (§9 container dir).
+    private static func storageUsedBytes() -> Int64 {
+        let directory = BookImporter.containerDirectory()
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        return contents.reduce(Int64(0)) { total, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            return total + Int64(size)
+        }
+    }
+
+    private static func byteCountText(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private var highlightCount: Int {
+        books.reduce(0) { $0 + ($1.highlights?.count ?? 0) }
+    }
+
+    /// All highlights as Markdown (§9 export) for the share sheet.
+    private var highlightsMarkdown: String {
+        var markdown = "# Quick Reader highlights\n"
+        for book in books {
+            let highlights = (book.highlights ?? []).sorted { $0.createdAt < $1.createdAt }
+            guard !highlights.isEmpty else { continue }
+            markdown += "\n## \(book.title) — \(book.author)\n"
+            for highlight in highlights {
+                markdown += "\n> \(highlight.text)\n"
+                if let note = highlight.note, !note.isEmpty {
+                    markdown += "\nNote: \(note)\n"
+                }
+            }
+        }
+        return markdown
+    }
+
+    /// Whole-library JSON backup payload (§9): positions + highlights.
+    /// Original book files are not bundled (they are large; storage-used
+    /// plus per-book source names point at them on this device).
+    private var backupJSON: String {
+        struct BookEntry: Codable {
+            var title: String
+            var author: String
+            var progressFraction: Double
+            var chapterIndex: Int
+            var tokenIndex: Int
+            var sourceFileName: String?
+            var highlights: [String]
+        }
+        struct Backup: Codable { var books: [BookEntry] }
+        let backup = Backup(books: books.map { book in
+            BookEntry(
+                title: book.title,
+                author: book.author,
+                progressFraction: book.progressFraction,
+                chapterIndex: book.bookPosition.chapterIndex,
+                tokenIndex: book.bookPosition.tokenIndex,
+                sourceFileName: book.sourceFileName,
+                highlights: (book.highlights ?? []).sorted { $0.createdAt < $1.createdAt }.map(\.text)
+            )
+        })
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(backup), let text = String(data: data, encoding: .utf8) else { return "{}" }
+        return text
+    }
+
+    private func rebuildCaches() {
+        isRebuildingCaches = true
+        Task {
+            defer { isRebuildingCaches = false }
+            var rebuilt = 0
+            var failed = 0
+            for book in books where book.sourceFileName != nil {
+                do {
+                    // §9: token caches are regenerable from the stored source.
+                    let prepared = try await BookImporter().rebuild(sourceFileName: book.sourceFileName ?? "")
+                    book.tokenCacheFileName = prepared.tokenCacheFileName
+                    book.fileHash = prepared.fileHash
+                    book.wordCount = prepared.wordCount
+                    book.chapterCount = prepared.chapters.count
+                    rebuilt += 1
+                } catch {
+                    failed += 1
+                }
+            }
+            try? modelContext.save()
+            refreshStorageUsed()
+            dataAlertMessage = "Rebuilt \(rebuilt) token cache\(rebuilt == 1 ? "" : "s")"
+                + (failed > 0 ? "; \(failed) couldn't be rebuilt from their source files." : ".")
+            showsDataAlert = true
+        }
+    }
+
+    private func deleteAllData() {
+        let count = books.count
+        for book in books { modelContext.delete(book) }
+        try? modelContext.save()
+        // Stored originals + caches live in this one container directory.
+        let directory = BookImporter.containerDirectory()
+        if let contents = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            for url in contents { try? FileManager.default.removeItem(at: url) }
+        }
+        refreshStorageUsed()
+        dataAlertMessage = "Deleted \(count) book\(count == 1 ? "" : "s") and their stored files."
+        showsDataAlert = true
     }
 
     // MARK: Sections (§11 RSTP)
@@ -203,8 +333,7 @@ struct SettingsView: View {
     private var librarySection: some View {
         Section {
             Toggle("iCloud sync", isOn: $iCloudEnabled)
-                .disabled(true)
-            Text("Sync arrives with workstream F (SPEC §9). This build stores the library locally only.")
+            Text("On = CloudKit mirroring when available, with safe local fallback (ModelContainerFactory). The container is chosen at launch (§9/SYNC.md), so this applies on next launch; needs a signed build with the CloudKit container provisioned.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -228,23 +357,43 @@ struct SettingsView: View {
 
     private var dataSection: some View {
         Section("Data") {
-            LabeledContent("Storage used", value: "—")
-            Button("Rebuild token caches") {
-                dataAlertMessage = "Cache rebuild lands with ingestion (SPEC §7/§9)."
-                showsDataAlert = true
+            LabeledContent("Storage used", value: storageUsedText)
+            Button {
+                rebuildCaches()
+            } label: {
+                if isRebuildingCaches {
+                    ProgressView().padding(.trailing, 6)
+                    Text("Rebuilding caches…")
+                } else {
+                    Text("Rebuild token caches")
+                }
             }
-            Button("Export highlights (all books)…") {
-                dataAlertMessage = "Highlight export lands with its workstream (SPEC §9)."
-                showsDataAlert = true
+            .disabled(isRebuildingCaches || books.allSatisfy { $0.sourceFileName == nil })
+            ShareLink(item: highlightsMarkdown) {
+                Label("Export highlights (all books)…", systemImage: "square.and.arrow.up")
             }
-            Button("Back up library…") {
-                dataAlertMessage = "Library backup lands with sync/export work (SPEC §9)."
-                showsDataAlert = true
+            .disabled(highlightCount == 0)
+            ShareLink(item: backupJSON) {
+                Label("Back up library (JSON)…", systemImage: "externaldrive.badge.icloud")
             }
+            .disabled(books.isEmpty)
+            Text("Backup JSON carries titles, positions and highlights; original EPUB/PDF files stay in app storage (see Storage used above).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Button("Delete all data", role: .destructive) {
-                dataAlertMessage = "Delete-all is not wired up in the scaffold."
-                showsDataAlert = true
+                showsDeleteConfirm = true
             }
+            .disabled(books.isEmpty)
+        }
+        .confirmationDialog(
+            "Delete everything?",
+            isPresented: $showsDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Delete all books and files", role: .destructive) { deleteAllData() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This deletes all \(books.count) books with their highlights and positions, plus the stored book files on this device. This cannot be undone.")
         }
     }
 }
@@ -395,5 +544,6 @@ struct PacingEditorView: View {
     NavigationStack {
         SettingsView()
     }
+    .modelContainer(PreviewSample.makeContainer())
 }
 #endif

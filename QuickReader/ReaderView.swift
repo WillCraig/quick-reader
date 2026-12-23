@@ -56,6 +56,8 @@ struct ReaderView: View {
     @AppStorage("stripTheme") private var stripTheme = "oledBlack"
     @AppStorage("autoSwitchDark") private var autoSwitchDark = false
     @AppStorage("keepScreenAwake") private var keepScreenAwake = true
+    @AppStorage("sessionRecap") private var sessionRecap = true
+    @AppStorage("finishedThreshold") private var finishedThreshold = 0.98
     @AppStorage("paginationMode") private var paginationMode = "paginated"
     @AppStorage("lastReaderMode") private var lastReaderMode = "rsvp"
     @AppStorage("lastBookID") private var lastBookID = ""
@@ -88,11 +90,16 @@ struct ReaderView: View {
     @State private var resizeSettleCounter = 0
     @State private var lastPinchScale: CGFloat = 1
     @State private var isFinished = false
+    @State private var showsRecap = false
 
     init(book: Book) {
         self.book = book
         _position = State(initialValue: book.bookPosition)
-        let storedMode = UserDefaults.standard.string(forKey: "lastReaderMode") ?? "rsvp"
+        // §11 default mode applies until a "last mode" exists; after any
+        // session the §3 resume rule (last mode) takes precedence — once.
+        let storedMode = UserDefaults.standard.string(forKey: "lastReaderMode")
+            ?? UserDefaults.standard.string(forKey: "defaultReadingMode")
+            ?? "rsvp"
         _mode = State(initialValue: ReaderMode(storageValue: storedMode))
     }
 
@@ -285,6 +292,11 @@ struct ReaderView: View {
                 try? await Task.sleep(for: .seconds(5))
                 if isPlaying { savePosition() }
             }
+        }
+        .alert("Session recap", isPresented: $showsRecap) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(recapText)
         }
         .sheet(isPresented: compactPeekBinding) {
             if let peekModel {
@@ -639,6 +651,16 @@ struct ReaderView: View {
         book.shelf = .finished
         isFinished = true
         savePosition()
+        // §11 session recap toggle gates the end-of-book recap (§4.6).
+        if sessionRecap { showsRecap = true }
+    }
+
+    private var recapText: String {
+        let minutes = Int(playingSeconds / 60)
+        let averageWPM = playingSeconds > 0
+            ? Int(Double(wordsThisSession) / (playingSeconds / 60))
+            : pacer.wpm
+        return "\(wordsThisSession) words · \(minutes) min · avg \(averageWPM) wpm"
     }
 
     private func move(byWords words: Int) {
@@ -737,13 +759,16 @@ struct ReaderView: View {
         record.lastSessionSeconds = playingSeconds
         book.lastReadAt = Date()
         if book.progressFraction < 1 {
-            book.shelf = .currentlyReading
             let total = chapters.reduce(0) { $0 + $1.count }
             if total > 0 {
                 var read = position.tokenIndex
                 for i in 0..<position.chapterIndex where chapters.indices.contains(i) { read += chapters[i].count }
                 book.progressFraction = min(1, Double(read) / Double(total))
             }
+            // §11 auto-mark Finished at the threshold (default ≥98%),
+            // not only at the literal last word.
+            book.shelf = (finishedThreshold > 0 && book.progressFraction >= finishedThreshold)
+                ? .finished : .currentlyReading
         }
         try? modelContext.save()
         lastBookID = book.id.uuidString

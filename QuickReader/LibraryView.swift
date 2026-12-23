@@ -15,6 +15,8 @@ struct LibraryView: View {
     @State private var isImporting = false
     @State private var importError: String?
     @State private var pendingDuplicate: PendingDuplicate?
+    /// §11 duplicate behavior: "ask" (default) or "replace" (auto-replace).
+    @AppStorage("duplicateBehavior") private var duplicateBehavior = "ask"
 
     private struct PendingDuplicate {
         var prepared: PreparedBook
@@ -145,6 +147,13 @@ struct LibraryView: View {
                         case .none:
                             BookInserter.insert(prepared, into: modelContext)
                         case .duplicate(let index, let sameHash):
+                            // §11 duplicate behavior "replace" skips the prompt
+                            // entirely and replaces in place (place kept when
+                            // the stream matches, per BookInserter).
+                            if duplicateBehavior == "replace", books.indices.contains(index) {
+                                BookInserter.insert(prepared, into: modelContext, replacing: books[index])
+                                continue
+                            }
                             // Surface one duplicate at a time; remaining files in
                             // a multi-select still import after this resolves is
                             // out of scope for this pass — the alert choice applies
