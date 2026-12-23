@@ -220,7 +220,10 @@ struct SettingsView: View {
                     Spacer()
                     Text("\(defaultWPM) wpm").foregroundStyle(.secondary)
                 }
+                .accessibilityElement(children: .combine) // [a11y #36]
                 Slider(value: defaultWPMBinding, in: 100...1000, step: 10)
+                    .accessibilityLabel("Default speed") // [a11y #36]
+                    .accessibilityValue("\(defaultWPM) words per minute")
             }
             Toggle("Remember speed per book", isOn: $perBookSpeedMemory)
 
@@ -250,6 +253,7 @@ struct SettingsView: View {
 
             Toggle("Smart Pacing", isOn: $smartPacing)
             Button("Advanced pacing…") { showsAdvancedPacing = true }
+                .accessibilityHint("Adjust every pacing multiplier (SPEC §4.3)") // [a11y #36]
                 .disabled(!smartPacing)
             Toggle("Ramp-in", isOn: $rampIn)
             Toggle("Pause at chapter end", isOn: $pauseAtChapterEnd)
@@ -260,7 +264,13 @@ struct SettingsView: View {
                     Spacer()
                     Text("\(titleCardDuration, specifier: "%.1f") s").foregroundStyle(.secondary)
                 }
+                .accessibilityElement(children: .combine) // [a11y #36]
                 Slider(value: $titleCardDuration, in: 0.4...3.0, step: 0.2)
+                    .accessibilityLabel("Title-card duration") // [a11y #36]
+                    .accessibilityValue("\(titleCardDuration, specifier: "%.1f") seconds")
+                // [a11y #36] §12 Reduce Motion behavior, stated where it lands.
+                Text("With Reduce Motion on (system Settings → Accessibility → Motion), the preview trail is static — no fading — and title cards shorten. Animations elsewhere are reduced too.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -301,7 +311,10 @@ struct SettingsView: View {
                     Spacer()
                     Text("\(Int(pageFontSize)) pt").foregroundStyle(.secondary)
                 }
+                .accessibilityElement(children: .combine) // [a11y #36]
                 Slider(value: $pageFontSize, in: 12...28, step: 1)
+                    .accessibilityLabel("Page font size") // [a11y #36]
+                    .accessibilityValue("\(Int(pageFontSize)) points")
             }
 
             VStack(alignment: .leading) {
@@ -310,7 +323,15 @@ struct SettingsView: View {
                     Spacer()
                     Text("\(Int(stripFontSize)) pt").foregroundStyle(.secondary)
                 }
+                .accessibilityElement(children: .combine) // [a11y #36]
                 Slider(value: $stripFontSize, in: 20...64, step: 1)
+                    .accessibilityLabel("Strip font size") // [a11y #36]
+                    .accessibilityValue("\(Int(stripFontSize)) points")
+                // [a11y #36] §12 settings note: the RSVP word size is
+                // user-set by design and exempt from Dynamic Type; all
+                // chrome text follows Dynamic Type.
+                Text("The RSVP word size is set here and does not follow Dynamic Type, by design (SPEC §12). All other text in the app does.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Picker("Page theme", selection: $pageTheme) {
@@ -343,7 +364,10 @@ struct SettingsView: View {
                     Spacer()
                     Text("\(Int(finishedThreshold * 100))%").foregroundStyle(.secondary)
                 }
+                .accessibilityElement(children: .combine) // [a11y #36]
                 Slider(value: $finishedThreshold, in: 0.9...1.0, step: 0.01)
+                    .accessibilityLabel("Auto-mark Finished at") // [a11y #36]
+                    .accessibilityValue("\(Int(finishedThreshold * 100)) percent")
             }
 
             Picker("Duplicate imports", selection: $duplicateBehavior) {
@@ -517,7 +541,10 @@ struct PacingEditorView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
+            .accessibilityElement(children: .combine) // [a11y #36]
             Slider(value: value, in: 0...4, step: 0.05)
+                .accessibilityLabel(title) // [a11y #36]
+                .accessibilityValue(String(format: "%.2f times, spec default %.1f times", value.wrappedValue, specDefault))
             Text("Spec default \(specDefault, specifier: "%.1f")×")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
@@ -533,7 +560,10 @@ struct PacingEditorView: View {
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
+            .accessibilityElement(children: .combine) // [a11y #36]
             Slider(value: $config.paragraphBlankBeatMs, in: 0...1000, step: 25)
+                .accessibilityLabel("Paragraph blank beat") // [a11y #36]
+                .accessibilityValue("\(Int(config.paragraphBlankBeatMs)) milliseconds")
             Text("Spec default 250 ms — brief blank pause after a paragraph-end word (§4.3).")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)

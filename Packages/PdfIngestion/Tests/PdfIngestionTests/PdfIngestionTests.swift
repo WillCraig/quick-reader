@@ -17,11 +17,11 @@ import RsvpEngine
 /// Pages 2–3 mirror the structure with different sentences.
 ///
 /// Outline chapters: CoreGraphics offers no practical API to *write* PDF
-/// outline items (`CGPDFContextSet…` outline dictionaries are not exposed
-/// in a usable form), so this fixture exercises the documented fallback:
-/// one chapter for the whole document + a `pageList` TOC. The outline
-/// path is covered by `chapterBoundaries` unit logic only insofar as the
-/// fallback is asserted here — see README "Known limitations".
+/// outline items, so the drawn fixtures exercise the documented fallback
+/// (one chapter + `pageList` TOC), while
+/// `testHandWrittenOutlinePDFReflowsToOutlineChapters` below hand-writes
+/// `/Outlines` bytes to pin the outline path itself (issue #42) — see
+/// README "Known limitations".
 final class PdfIngestionTests: XCTestCase {
 
     // MARK: - Born-digital fixture builder
@@ -406,6 +406,146 @@ final class PdfIngestionTests: XCTestCase {
             scanned.bookSheetDescription)
     }
 
+    // MARK: - Outline → chapters (issue #42, hand-written outline PDF)
+
+    /// Hand-written 4-page PDF carrying a real `/Outlines` tree, so the
+    /// outline→chapters path in `chapterBoundaries` runs end-to-end
+    /// through the public ingest API (CoreGraphics cannot write
+    /// outlines; these bytes are generated in code like
+    /// `makeLockedPDF`, with our own words only — license-clean).
+    ///
+    /// Layout: page 0 is an untitled preface (before the first
+    /// bookmark); "Alpha Opening" (page 1) nests "Alpha Detail"
+    /// (page 2); "Beta Closing" (page 3) is followed by a duplicate
+    /// bookmark to the same page, which the documented
+    /// first-bookmark-wins dedupe must drop.
+    func makeOutlinedPDF() -> Data {
+        func contentStream(lines: [String]) -> String {
+            var out = "BT /F1 12 Tf 72 716 Td"
+            for (index, line) in lines.enumerated() {
+                if index > 0 { out += " 0 -28 Td" }
+                out += " (\(line)) Tj"
+            }
+            return out + " ET"
+        }
+        let pageLines: [[String]] = [
+            [
+                "Preface words before the first bookmark in this book.",
+                "A short preface paragraph introduces the handmade fixture.",
+            ],
+            [
+                "Alpha Opening",
+                "Alpha chapter body sentence one stands here today.",
+                "A second Alpha sentence follows on the same page.",
+            ],
+            [
+                "Alpha Detail",
+                "Detail body words continue the handmade story onward.",
+                "More detail sentences fill this short page fully now.",
+            ],
+            [
+                "Beta Closing",
+                "Beta closing words finish the handmade book here today.",
+                "The final sentence ends this little generated fixture.",
+            ],
+        ]
+        func streamObject(_ content: String) -> String {
+            "<< /Length \(content.utf8.count) >>\nstream\n\(content)\nendstream"
+        }
+        // Object map (fixed numbering, referenced by the xref below):
+        // 1 catalog, 2 pages, 3-6 page bodies, 7-10 content streams,
+        // 11 font, 12 outlines root, 13 Alpha, 14 Alpha Detail,
+        // 15 Beta, 16 Beta duplicate (same destination page as 15).
+        let pageObjects = (0..<4).map { page in
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                + "/Contents \(7 + page) 0 R "
+                + "/Resources << /Font << /F1 11 0 R >> >> >>"
+        }
+        let bodies: [String] = [
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 12 0 R /PageMode /UseOutlines >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>",
+            pageObjects[0], pageObjects[1], pageObjects[2], pageObjects[3],
+            streamObject(contentStream(lines: pageLines[0])),
+            streamObject(contentStream(lines: pageLines[1])),
+            streamObject(contentStream(lines: pageLines[2])),
+            streamObject(contentStream(lines: pageLines[3])),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            "<< /Type /Outlines /First 13 0 R /Last 16 0 R /Count 4 >>",
+            "<< /Title (Alpha Opening) /Parent 12 0 R /Next 15 0 R "
+                + "/First 14 0 R /Last 14 0 R /Count 1 /Dest [4 0 R /XYZ 0 792 null] >>",
+            "<< /Title (Alpha Detail) /Parent 13 0 R /Dest [5 0 R /XYZ 0 792 null] >>",
+            "<< /Title (Beta Closing) /Parent 12 0 R /Prev 13 0 R /Next 16 0 R "
+                + "/Dest [6 0 R /XYZ 0 792 null] >>",
+            "<< /Title (Beta Closing Duplicate) /Parent 12 0 R /Prev 15 0 R "
+                + "/Dest [6 0 R /XYZ 0 792 null] >>",
+        ]
+        var out: [UInt8] = []
+        func append(_ s: String) { out.append(contentsOf: s.utf8) }
+        append("%PDF-1.4\n")
+        var offsets: [Int] = []
+        for (index, body) in bodies.enumerated() {
+            offsets.append(out.count)
+            append("\(index + 1) 0 obj\n\(body)\nendobj\n")
+        }
+        let xref = out.count
+        append("xref\n0 17\n0000000000 65535 f \n")
+        for offset in offsets { append(String(format: "%010d 00000 n \n", offset)) }
+        append("trailer\n<< /Size 17 /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n")
+        return Data(out)
+    }
+
+    func testHandWrittenOutlinePDFReflowsToOutlineChapters() throws {
+        let data = makeOutlinedPDF()
+
+        // Fixture sanity: PDFKit really sees the outline, so the
+        // assertions below exercise outline→chapter slicing, not the
+        // no-outline fallback.
+        let document = try XCTUnwrap(PDFDocument(data: data))
+        XCTAssertNotNil(document.outlineRoot)
+        let boundaries = PdfIngestor.chapterBoundaries(document: document)
+        XCTAssertEqual(boundaries.map(\.startPageIndex), [0, 1, 2, 3])
+        XCTAssertEqual(boundaries.map(\.title),
+                       [nil, "Alpha Opening", "Alpha Detail", "Beta Closing"])
+
+        let ingest = try PdfIngestor.ingest(pdf: data)
+        guard case .reflow(let result) = ingest else {
+            XCTFail("Expected .reflow, got \(ingest.classification.path)")
+            return
+        }
+        XCTAssertEqual(result.classification.pageCount, 4)
+
+        // Chapters: untitled preface + 3 outline chapters; the
+        // same-page duplicate bookmark is dropped (first wins).
+        XCTAssertEqual(result.chapters.map(\.title),
+                       [nil, "Alpha Opening", "Alpha Detail", "Beta Closing"])
+        XCTAssertEqual(result.chapters.map(\.startPageIndex), [0, 1, 2, 3])
+        XCTAssertEqual(result.chapters.map(\.endPageIndex), [0, 1, 2, 3])
+        XCTAssertEqual(result.chapters.map(\.tokenCount), [17, 19, 19, 19])
+        XCTAssertEqual(result.bookSheetDescription, "Reflowed · 4 pages → 4 chapters")
+
+        // No text lost to slicing: chapter counts sum to the stream.
+        XCTAssertEqual(result.wordCount, 74)
+        XCTAssertEqual(result.chapters.reduce(0) { $0 + $1.tokenCount }, result.wordCount)
+        XCTAssertEqual(result.pageList.count, 4)
+
+        // Known sentence lands at an exact (chapter, token) position:
+        // "Alpha chapter body sentence one stands here today." opens
+        // chapter 1's body, right after its 2-token heading line.
+        let alphaTokens = result.tokens(inChapter: 1)
+        XCTAssertEqual(Array(alphaTokens.prefix(2)).map(\.text), ["Alpha", "Opening"])
+        XCTAssertTrue(alphaTokens[0].isHeading)
+        let known = try XCTUnwrap(alphaTokens.first { $0.text == "Alpha" && $0.tokenIndex == 2 })
+        XCTAssertEqual(known.chapterIndex, 1)
+        XCTAssertEqual(Array(alphaTokens[2...9]).map(\.text),
+                       ["Alpha", "chapter", "body", "sentence", "one", "stands", "here", "today."])
+
+        // Per-chapter tokenIndex restarts at 0 and stays sequential.
+        for chapter in result.chapters {
+            let chapterTokens = result.tokens(inChapter: chapter.index)
+            XCTAssertEqual(chapterTokens.map(\.tokenIndex), Array(0..<chapterTokens.count))
+        }
+    }
+
     // MARK: - Errors
 
     func testCorruptDataThrowsPlainLanguageError() {
@@ -490,6 +630,122 @@ final class PdfIngestionTests: XCTestCase {
         } catch {
             throw XCTSkip("Vision OCR unavailable in this environment: \(error)")
         }
+    }
+
+    // MARK: - Scanned fixture 5 OCR quality (issue #43, SPEC §13/§17.7)
+
+    /// Real scanned-style fixture leg: an image-only PDF (no text layer)
+    /// generated locally OUTSIDE the repo by
+    /// `scripts/generate_scanned_fixture.swift`, plus its
+    /// `<pdf>.ground-truth.txt` sidecar. No PDF bytes are committed.
+    ///
+    /// Skips cleanly unless `QR_SCANNED_FIXTURE_PDF` points at a local
+    /// file with its sidecar. When present it verifies the full Path B
+    /// contract — classification, page-mode badge, page rendering — then
+    /// runs manual OCR (`makeReadable`) and measures word accuracy
+    /// against ground truth (multiset-matched, case/punctuation-folded):
+    /// recall = matched / ground-truth words, precision = matched /
+    /// OCR words. Thresholds sit below the 2026-12-22 measured values
+    /// recorded in ACCEPTANCE.md (fixture 5).
+    func testLocalScannedFixtureOCRQuality() async throws {
+        guard let path = ProcessInfo.processInfo.environment["QR_SCANNED_FIXTURE_PDF"],
+              !path.isEmpty else {
+            throw XCTSkip(
+                "Set QR_SCANNED_FIXTURE_PDF to a locally generated image-only scanned PDF "
+                + "(scripts/generate_scanned_fixture.swift) to run the fixture-5 OCR quality check.")
+        }
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw XCTSkip("QR_SCANNED_FIXTURE_PDF not found at \(path); skipping fixture-5 check.")
+        }
+        let sidecar = URL(fileURLWithPath: path + ".ground-truth.txt")
+        guard let groundTruthText = try? String(contentsOf: sidecar, encoding: .utf8),
+              !groundTruthText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw XCTSkip(
+                "Missing or empty ground-truth sidecar \(sidecar.lastPathComponent); "
+                + "regenerate the fixture with scripts/generate_scanned_fixture.swift.")
+        }
+
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+
+        // Path B classification + badge (SPEC §7.2), before any OCR.
+        let classification = try PdfIngestor.classify(pdf: data)
+        XCTAssertEqual(classification.path, .pageModeScanned, classification.reason)
+        XCTAssertEqual(classification.pageCount, 3)
+        XCTAssertEqual(classification.fractionOfPagesWithText, 0, accuracy: 0.001)
+        guard case .pageMode(let pageMode) = try PdfIngestor.ingest(pdf: data) else {
+            XCTFail("Expected .pageMode for an image-only PDF")
+            return
+        }
+        XCTAssertEqual(
+            pageMode.bookSheetDescription,
+            "Scanned · 3 pages — page view, OCR not run")
+
+        // Page rendering works on the image-only pages.
+        let png = try PdfIngestor.renderPageData(pdf: data, pageIndex: 0, scale: 1)
+        XCTAssertGreaterThan(png.count, 100)
+        XCTAssertEqual([png[0], png[1]], [0x89, 0x50], "PNG magic bytes")
+
+        // Manual OCR: badged Path-A stream with per-page confidences.
+        let result: PdfReflowResult
+        do {
+            result = try await PdfIngestor.makeReadable(
+                pdf: data, options: PdfOCROptions(renderScale: 3))
+        } catch {
+            throw XCTSkip("Vision OCR unavailable in this environment: \(error)")
+        }
+        XCTAssertTrue(result.isOCR)
+        XCTAssertEqual(result.ocrPageConfidences.count, classification.pageCount)
+        XCTAssertTrue(
+            result.ocrPageConfidences.allSatisfy { $0 > 0.3 },
+            "per-page OCR confidences: \(result.ocrPageConfidences)")
+        XCTAssertTrue(
+            result.bookSheetDescription.hasPrefix("OCR"),
+            result.bookSheetDescription)
+        XCTAssertEqual(result.pageList.count, classification.pageCount)
+
+        // Word accuracy vs ground truth.
+        func normalisedWord(_ word: String) -> String {
+            var w = word.lowercased()
+            while let first = w.first, first.isPunctuation { w.removeFirst() }
+            while let last = w.last, last.isPunctuation { w.removeLast() }
+            return w
+        }
+        func normalisedWords(_ text: String) -> [String] {
+            text.split(whereSeparator: { $0.isWhitespace })
+                .map { normalisedWord(String($0)) }
+                .filter { !$0.isEmpty }
+        }
+        let groundTruthWords = normalisedWords(groundTruthText)
+        let ocrWords = result.tokens.map { normalisedWord($0.text) }.filter { !$0.isEmpty }
+
+        var remaining = ocrWords.reduce(into: [String: Int]()) { counts, word in
+            counts[word, default: 0] += 1
+        }
+        var matched = 0
+        for word in groundTruthWords where (remaining[word] ?? 0) > 0 {
+            remaining[word]! -= 1
+            matched += 1
+        }
+        let recall = groundTruthWords.isEmpty
+            ? 0 : Double(matched) / Double(groundTruthWords.count)
+        let precision = ocrWords.isEmpty
+            ? 0 : Double(matched) / Double(ocrWords.count)
+        print("[Fixture5] ground-truth words=\(groundTruthWords.count) "
+            + "ocr words=\(ocrWords.count) matched=\(matched) "
+            + "recall=\(String(format: "%.3f", recall)) "
+            + "precision=\(String(format: "%.3f", precision)) "
+            + "confidences=\(result.ocrPageConfidences) "
+            + "description=\(result.bookSheetDescription)")
+        print("[Fixture5] first OCR tokens: \(ocrWords.prefix(20).joined(separator: " "))")
+
+        // Measured 2026-12-22 (this Mac, Vision accurate): recall and
+        // precision both 409/410 = 0.998 on the generated fixture.
+        // Gates sit well below that to absorb Vision-version variance
+        // while still catching real OCR regressions.
+        XCTAssertGreaterThanOrEqual(recall, 0.90,
+                                    "fixture-5 OCR word recall \(recall) below 0.90")
+        XCTAssertGreaterThanOrEqual(precision, 0.90,
+                                    "fixture-5 OCR word precision \(precision) below 0.90")
     }
 
     // MARK: - Tokenizer unit checks (via @testable internals)

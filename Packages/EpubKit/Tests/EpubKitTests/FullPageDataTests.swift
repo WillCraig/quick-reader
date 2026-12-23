@@ -50,6 +50,35 @@ final class FullPageDataTests: XCTestCase {
         XCTAssertTrue(texts[code.lines[1].startToken].contains("print"))
     }
 
+    // Issue #27: a full parse merges the placement's alt text onto the
+    // manifest ref for the same href, so `EpubBook.images` is directly
+    // listable in the cover picker.
+    func testFullParseMergesPlacementAltOntoManifestImageRef() throws {
+        let book = try EpubParser.parse(data: makeFixture(), fileName: "fullpage.epub")
+        XCTAssertEqual(book.images.count, 1)
+        XCTAssertEqual(book.images[0].href, "OEBPS/images/diagram.png")
+        XCTAssertEqual(book.images[0].altText, "A diagram")
+        XCTAssertEqual(book.images[0].alt, "A diagram")
+        XCTAssertFalse(book.images[0].isDeclaredCover)
+        XCTAssertNil(book.declaredCoverHref)
+    }
+
+    // Issue #27 additive Codable: refs persisted before `altText` /
+    // `isDeclaredCover` existed must still decode.
+    func testManifestImageRefDecodesPreAltJSON() throws {
+        let json = #"{"id":"diagram-img","href":"OEBPS/images/diagram.png","mediaType":"image/png"}"#
+        let decoded = try JSONDecoder().decode(EpubImageRef.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.id, "diagram-img")
+        XCTAssertEqual(decoded.href, "OEBPS/images/diagram.png")
+        XCTAssertEqual(decoded.mediaType, "image/png")
+        XCTAssertNil(decoded.altText)
+        XCTAssertFalse(decoded.isDeclaredCover)
+
+        let roundTrip = try JSONDecoder().decode(
+            EpubImageRef.self, from: JSONEncoder().encode(decoded))
+        XCTAssertEqual(roundTrip, decoded)
+    }
+
     func testTableRefDecodesPreRowsJSON() throws {
         let json = #"{"chapterIndex":0,"tokenIndex":3}"#
         let decoded = try JSONDecoder().decode(TableRef.self, from: Data(json.utf8))
