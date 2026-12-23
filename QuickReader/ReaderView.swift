@@ -83,6 +83,8 @@ struct ReaderView: View {
     @State private var pacer = SessionPacer(wpm: 450)
     @State private var frameDuration: Double = 60.0 / 450
     @State private var showsTitleCard = false
+    // #20 remainder (§5): chapter-end table card awaiting its dwell+advance.
+    @State private var pendingEndTableCard: TokenCacheFile.TableMarker?
     @State private var showsPeek = false
     @State private var showsControls = true
     @State private var speedFlash: String?
@@ -204,6 +206,11 @@ struct ReaderView: View {
     }
     private var peekModel: SentencePeekModel? {
         SentencePeekModel.peek(in: currentChapterTokens, around: position.tokenIndex)
+    }
+    // #20 remainder (§5): table insertion at the current token, else the
+    // chapter-end table whose dwell is pending (see `advanceFrame`).
+    private var currentTableMarker: TokenCacheFile.TableMarker? {
+        pendingEndTableCard ?? RsvpTableCardPolicy.marker(at: position, in: tableRefs)
     }
     private var stripStyle: RsvpStripStyle {
         let palette = ThemePalette.palette(for: effectiveStripTheme)
@@ -513,6 +520,11 @@ struct ReaderView: View {
             titleCardDurationSeconds: titleCardDuration,
             reduceMotionEnabled: reduceMotion, // [a11y #36] §12
             showsTitleCard: showsTitleCard,
+            // #20 remainder (§5): strip shows the tappable table card while
+            // playback is at an insertion point; tap switches like double-tap.
+            tableCardCaption: currentTableMarker.map { $0.caption ?? "" },
+            tableCardID: currentTableMarker.map(RsvpTableCardPolicy.cardID(for:)) ?? "",
+            onTableCardTap: { openTableCard() },
             onAdvance: { advanceFrame() },
             onTapPlayPause: { togglePlay() },
             onDoubleTap: {
@@ -786,6 +798,9 @@ struct ReaderView: View {
 
     private func setPosition(_ newPosition: BookPosition) {
         guard !chapters.isEmpty else { position = newPosition; return }
+        // #20 remainder: any explicit move cancels a pending chapter-end
+        // table dwell (`advanceFrame` clears it itself before setPosition).
+        pendingEndTableCard = nil
         let normalized = cursorAt(newPosition).position
         let old = position
         position = normalized
@@ -799,6 +814,12 @@ struct ReaderView: View {
 
     private func advanceFrame() {
         let usedDuration = frameDuration
+        // #20 remainder (§5): a pending chapter-end table card has dwelled
+        // (the strip gates onAdvance until its hold expires); consume it
+        // and fall through to exactly one normal advance — the card never
+        // moves position itself, so no word is double-skipped.
+        let consumedEndTableCard = pendingEndTableCard != nil
+        pendingEndTableCard = nil
         // §5/#21 line-step: inside a verse/code block with the per-book
         // "line" choice, one frame moves to the next line start (and
         // past the last line exits the block) instead of one word.
@@ -816,6 +837,14 @@ struct ReaderView: View {
                 setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: last.end))
                 return
             }
+        }
+        // #20 remainder (§5): last token of a chapter with a table inserted
+        // at its end — dwell the card here instead of advancing; the next
+        // advanceFrame (after the strip's hold) clears it above and moves on.
+        if !consumedEndTableCard,
+           let endMarker = RsvpTableCardPolicy.endOfChapterMarker(at: position, chapterTokenCount: currentChapterTokens.count, in: tableRefs) {
+            pendingEndTableCard = endMarker
+            return
         }
         var cursor = cursorAt(position)
         let oldChapter = position.chapterIndex
@@ -871,6 +900,18 @@ struct ReaderView: View {
         var cursor = cursorAt(position)
         let moved = delta > 0 ? cursor.goToNextChapter() : cursor.goToPreviousChapter()
         if moved { setPosition(cursor.position) }
+    }
+
+    /// #20 remainder (§5): the strip's table card opens Full Page at the
+    /// table via the same mode switch as double-tap (highlight + mode).
+    /// Chapter-end markers highlight the chapter's last token (positions
+    /// clamp there; the table block follows it in Full Page).
+    private func openTableCard() {
+        guard let marker = currentTableMarker else { return }
+        pendingEndTableCard = nil
+        let lastToken = max(0, currentChapterTokens.count - 1)
+        highlightToken = min(max(marker.tokenIndex, 0), lastToken)
+        mode = .fullPage
     }
 
     private func togglePlay() {

@@ -465,6 +465,65 @@ struct TokenCacheBackcompatTests {
     }
 }
 
+@Suite("RSVP table card decision (§5, #20 remainder)")
+struct RsvpTableCardTests {
+    private var markers: [TokenCacheFile.TableMarker] {
+        [
+            .init(chapterIndex: 0, tokenIndex: 4, rows: [["A"]], caption: "Tides"),
+            .init(chapterIndex: 0, tokenIndex: 10, rows: [["B"]]),
+            .init(chapterIndex: 1, tokenIndex: 4, rows: [["C"]], caption: "Other"),
+        ]
+    }
+
+    @Test("Exact insertion-token match; neighbours and other chapters miss")
+    func exactMatch() {
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 0, tokenIndex: 4), in: markers)?.caption == "Tides")
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 0, tokenIndex: 3), in: markers) == nil)
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 0, tokenIndex: 5), in: markers) == nil)
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 1, tokenIndex: 4), in: markers)?.caption == "Other")
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 0, tokenIndex: 4), in: []) == nil)
+    }
+
+    @Test("End-of-chapter marker matches only at the chapter's last token")
+    func endOfChapter() {
+        let endOnly = [TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 10, rows: [["B"]])]
+        #expect(RsvpTableCardPolicy.endOfChapterMarker(at: BookPosition(chapterIndex: 0, tokenIndex: 9), chapterTokenCount: 10, in: endOnly) != nil)
+        #expect(RsvpTableCardPolicy.endOfChapterMarker(at: BookPosition(chapterIndex: 0, tokenIndex: 8), chapterTokenCount: 10, in: endOnly) == nil)
+        #expect(RsvpTableCardPolicy.endOfChapterMarker(at: BookPosition(chapterIndex: 1, tokenIndex: 9), chapterTokenCount: 10, in: endOnly) == nil)
+        #expect(RsvpTableCardPolicy.endOfChapterMarker(at: BookPosition(chapterIndex: 0, tokenIndex: 9), chapterTokenCount: 0, in: endOnly) == nil)
+        // A mid-chapter marker at the last token is not an end marker.
+        let mid = [TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 9, rows: [["B"]])]
+        #expect(RsvpTableCardPolicy.endOfChapterMarker(at: BookPosition(chapterIndex: 0, tokenIndex: 9), chapterTokenCount: 10, in: mid) == nil)
+        #expect(RsvpTableCardPolicy.marker(at: BookPosition(chapterIndex: 0, tokenIndex: 9), in: mid) != nil)
+    }
+
+    @Test("Card IDs are stable per marker and distinct across insertions")
+    func cardIDs() {
+        let a = TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 4, rows: [["A"]], caption: "Tides")
+        let b = TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 10, rows: [["B"]])
+        #expect(RsvpTableCardPolicy.cardID(for: a) == RsvpTableCardPolicy.cardID(for: a))
+        #expect(RsvpTableCardPolicy.cardID(for: a) != RsvpTableCardPolicy.cardID(for: b))
+    }
+
+    @Test("Advance visits every token once; card fires exactly at insertion (no double-skip)")
+    func noDoubleSkip() {
+        let chapter = (0..<10).map { token("w\($0)", $0) }
+        let table = TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 4, rows: [["A", "B"]], caption: "T")
+        var cursor = RsvpCursor(chapters: [chapter], position: BookPosition(chapterIndex: 0, tokenIndex: 0), chunkSize: 1)
+        var visited: [BookPosition] = [cursor.position]
+        var cardPositions: [BookPosition] = []
+        if RsvpTableCardPolicy.marker(at: cursor.position, in: [table]) != nil { cardPositions.append(cursor.position) }
+        while cursor.advanceByChunk() != 0 {
+            visited.append(cursor.position)
+            if RsvpTableCardPolicy.marker(at: cursor.position, in: [table]) != nil { cardPositions.append(cursor.position) }
+        }
+        #expect(visited.map(\.tokenIndex) == Array(0..<10))
+        #expect(cardPositions == [BookPosition(chapterIndex: 0, tokenIndex: 4)])
+        // Table cell text is not in the token stream (#58) — card ≠ tokens.
+        #expect(!chapter.map(\.text).contains("A"))
+    }
+}
+
 // MARK: - Accessibility & edge cases (SPEC §12, #36) — pure helpers
 
 @Suite("RTL language detection (§12, #36)")
