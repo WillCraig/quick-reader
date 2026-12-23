@@ -701,9 +701,9 @@ struct ReaderView: View {
             }
         }
         try? modelContext.save()
-        // §9/§4.6: every save (pause, mode change, disappear, background)
-        // also writes the crash-safe local position file, flushed
-        // immediately so no batch window can lose it.
+        // §9/§4.6: every save (pause, disappear, background, finish —
+        // plus the periodic task above) also writes the crash-safe local
+        // position file, flushed immediately so no batch window loses it.
         persistPositionToFile(flush: true)
         lastBookID = book.id.uuidString
         lastReaderMode = mode.rawValue
