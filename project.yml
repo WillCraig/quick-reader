@@ -112,9 +112,13 @@ targets:
     info:
       path: QuickReaderWidget/Info.plist
       properties:
+        # NOTE: no NSExtensionPrincipalClass — the iOS 27 simulator
+        # installer rejects it for com.apple.widgetkit-extension
+        # ("defines either an NSExtensionMainStoryboard or
+        # NSExtensionPrincipalClass key, which is not allowed");
+        # the @main WidgetBundle is discovered automatically.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
-          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).QuickReaderWidgetBundle
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.QuickReader.QuickReaderWidget
