@@ -11,24 +11,105 @@ import RsvpEngine
 // the regenerable token cache JSON ([[Token]] per chapter, plus footnotes /
 // table markers the Full Page reader needs, §5).
 
-public struct TokenCacheFile: Codable, Sendable {
+public struct TokenCacheFile: Codable, Equatable, Sendable {
     public var chapters: [[Token]]
     public var chapterTitles: [String]
     public var footnotes: [FootnoteRef]
     /// (chapterIndex, tokenIndex) insertion points — tables render as
-    /// "Table — view" markers in Full Page, skipped in RSVP (§5).
+    /// real grids in Full Page, skipped in RSVP (§5, issue #20).
     public var tableRefs: [TableMarker]
+    /// Placed chapter images with bytes (issue #19, additive).
+    public var imagePlacements: [ImagePlacementData]
+    /// Detected poetry/code blocks with line token ranges (issue #21, additive).
+    public var verseBlocks: [VerseBlockData]
 
     public struct TableMarker: Codable, Equatable, Sendable {
         public var chapterIndex: Int
         public var tokenIndex: Int
+        /// Grid rows (issue #20); empty in pre-#20 caches.
+        public var rows: [[String]]
+        public var caption: String?
+
+        public init(chapterIndex: Int, tokenIndex: Int, rows: [[String]] = [], caption: String? = nil) {
+            self.chapterIndex = chapterIndex
+            self.tokenIndex = tokenIndex
+            self.rows = rows
+            self.caption = caption
+        }
+
+        private enum CodingKeys: String, CodingKey { case chapterIndex, tokenIndex, rows, caption }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            chapterIndex = try c.decode(Int.self, forKey: .chapterIndex)
+            tokenIndex = try c.decode(Int.self, forKey: .tokenIndex)
+            rows = try c.decodeIfPresent([[String]].self, forKey: .rows) ?? []
+            caption = try c.decodeIfPresent(String.self, forKey: .caption)
+        }
     }
 
-    public init(chapters: [[Token]], chapterTitles: [String], footnotes: [FootnoteRef] = [], tableRefs: [TableMarker] = []) {
+    /// One placed chapter image + its bytes (issue #19). `data` is nil
+    /// when the EPUB entry was unreadable — Full Page then shows the
+    /// alt caption placeholder instead of breaking layout.
+    public struct ImagePlacementData: Codable, Equatable, Sendable {
+        public var chapterIndex: Int
+        public var tokenIndex: Int
+        public var href: String
+        public var altText: String?
+        public var data: Data?
+
+        public init(chapterIndex: Int, tokenIndex: Int, href: String, altText: String? = nil, data: Data? = nil) {
+            self.chapterIndex = chapterIndex
+            self.tokenIndex = tokenIndex
+            self.href = href
+            self.altText = altText
+            self.data = data
+        }
+    }
+
+    /// One detected poetry/code block (issue #21): preserved lines as
+    /// token ranges within the chapter stream.
+    public struct VerseBlockData: Codable, Equatable, Sendable {
+        public struct LineSpan: Codable, Equatable, Sendable {
+            public var start: Int
+            public var end: Int
+            public init(start: Int, end: Int) { self.start = start; self.end = end }
+        }
+
+        public var chapterIndex: Int
+        public var startTokenIndex: Int
+        /// `"verse"` or `"code"` (EpubKit `VerseKind` raw value).
+        public var kind: String
+        public var lines: [LineSpan]
+
+        public init(chapterIndex: Int, startTokenIndex: Int, kind: String, lines: [LineSpan]) {
+            self.chapterIndex = chapterIndex
+            self.startTokenIndex = startTokenIndex
+            self.kind = kind
+            self.lines = lines
+        }
+    }
+
+    public init(chapters: [[Token]], chapterTitles: [String], footnotes: [FootnoteRef] = [], tableRefs: [TableMarker] = [], imagePlacements: [ImagePlacementData] = [], verseBlocks: [VerseBlockData] = []) {
         self.chapters = chapters
         self.chapterTitles = chapterTitles
         self.footnotes = footnotes
         self.tableRefs = tableRefs
+        self.imagePlacements = imagePlacements
+        self.verseBlocks = verseBlocks
+    }
+
+    // Backcompatible decoding: pre-#19/#20/#21 caches lack the new keys.
+    private enum CodingKeys: String, CodingKey {
+        case chapters, chapterTitles, footnotes, tableRefs, imagePlacements, verseBlocks
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        chapters = try c.decode([[Token]].self, forKey: .chapters)
+        chapterTitles = try c.decode([String].self, forKey: .chapterTitles)
+        footnotes = try c.decodeIfPresent([FootnoteRef].self, forKey: .footnotes) ?? []
+        tableRefs = try c.decodeIfPresent([TableMarker].self, forKey: .tableRefs) ?? []
+        imagePlacements = try c.decodeIfPresent([ImagePlacementData].self, forKey: .imagePlacements) ?? []
+        verseBlocks = try c.decodeIfPresent([VerseBlockData].self, forKey: .verseBlocks) ?? []
     }
 }
 
@@ -55,6 +136,9 @@ public struct PreparedBook: Sendable {
     public var fileHash: String
     public var sourceFileName: String
     public var tokenCacheFileName: String
+    /// Full Page assets (issues #19/#21, additive; PDF paths leave empty).
+    public var imagePlacements: [TokenCacheFile.ImagePlacementData] = []
+    public var verseBlocks: [TokenCacheFile.VerseBlockData] = []
 
     public var wordCount: Int { chapters.reduce(0) { $0 + $1.tokens.count } }
     public func tokenCache() -> TokenCacheFile {
@@ -62,7 +146,9 @@ public struct PreparedBook: Sendable {
             chapters: chapters.map(\.tokens),
             chapterTitles: chapters.map(\.title),
             footnotes: footnotes,
-            tableRefs: tableRefs
+            tableRefs: tableRefs,
+            imagePlacements: imagePlacements,
+            verseBlocks: verseBlocks
         )
     }
 }
@@ -126,9 +212,23 @@ public actor BookImporter {
                 ingestionDescription: book.warnings.first,
                 chapters: book.chapters.map { PreparedChapter(title: $0.title, tokens: $0.tokens) },
                 footnotes: book.footnotes,
-                tableRefs: book.tableRefs.map { TokenCacheFile.TableMarker(chapterIndex: $0.chapterIndex, tokenIndex: $0.tokenIndex) },
+                tableRefs: book.tableRefs.map { TokenCacheFile.TableMarker(chapterIndex: $0.chapterIndex, tokenIndex: $0.tokenIndex, rows: $0.rows, caption: $0.caption) },
                 coverData: book.coverData,
-                fileHash: hash, sourceFileName: sourceName, tokenCacheFileName: cacheName
+                fileHash: hash, sourceFileName: sourceName, tokenCacheFileName: cacheName,
+                imagePlacements: book.chapters.flatMap { chapter in
+                    chapter.imagePlacements.map {
+                        TokenCacheFile.ImagePlacementData(chapterIndex: $0.chapterIndex, tokenIndex: $0.tokenIndex,
+                                                          href: $0.href, altText: $0.altText,
+                                                          data: book.imageDataByHref[$0.href])
+                    }
+                },
+                verseBlocks: book.chapters.flatMap { chapter in
+                    chapter.verseBlocks.map {
+                        TokenCacheFile.VerseBlockData(chapterIndex: $0.chapterIndex, startTokenIndex: $0.startTokenIndex,
+                                                      kind: $0.kind.rawValue,
+                                                      lines: $0.lines.map { .init(start: $0.startToken, end: $0.endToken) })
+                    }
+                }
             )
         case "pdf":
             let result: PdfIngestResult
