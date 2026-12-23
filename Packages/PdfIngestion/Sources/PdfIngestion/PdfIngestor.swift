@@ -12,6 +12,16 @@ public enum PdfIngestor {
 
     // MARK: - Document opening
 
+    /// A password-protected PDF opens in PDFKit as a locked document
+    /// whose pages yield no text — without this check it would be
+    /// misclassified as scanned/page-mode and render blank. Refuse it
+    /// with a plain-language error instead (SPEC §12).
+    static func checkNotLocked(_ document: PDFDocument) throws {
+        guard !document.isLocked else {
+            throw PdfIngestionError.passwordProtected
+        }
+    }
+
     static func openDocument(data: Data) throws -> PDFDocument {
         guard !data.isEmpty else {
             throw PdfIngestionError.corrupt(reason: "The file is empty.")
@@ -20,6 +30,7 @@ public enum PdfIngestor {
             throw PdfIngestionError.corrupt(
                 reason: "The file may be damaged, truncated, or not really a PDF.")
         }
+        try checkNotLocked(document)
         return document
     }
 
@@ -50,21 +61,41 @@ public enum PdfIngestor {
     }
 
     static func classify(document: PDFDocument) throws -> PdfClassification {
+        try checkNotLocked(document)
         let pageCount = document.pageCount
         guard pageCount > 0 else { throw PdfIngestionError.emptyDocument }
 
-        var totalCharacters = 0
-        var textPageCount = 0
+        var characterCounts: [Int] = []
+        characterCounts.reserveCapacity(pageCount)
         for index in 0..<pageCount {
-            let chars = document.page(at: index)?.string?.count ?? 0
+            characterCounts.append(document.page(at: index)?.string?.count ?? 0)
+        }
+        return try classify(pageCharacterCounts: characterCounts)
+    }
+
+    /// Classification from per-page embedded-text character counts.
+    /// Pure (no PDFKit) so the threshold math is unit-testable exactly.
+    ///
+    /// The density gate is the mean characters **across text pages**,
+    /// summed over text pages only: characters on sub-threshold pages
+    /// (a stray page number, a near-blank page) must not inflate it.
+    static func classify(pageCharacterCounts: [Int]) throws -> PdfClassification {
+        let pageCount = pageCharacterCounts.count
+        guard pageCount > 0 else { throw PdfIngestionError.emptyDocument }
+
+        var totalCharacters = 0
+        var textPageCharacters = 0
+        var textPageCount = 0
+        for chars in pageCharacterCounts {
             totalCharacters += chars
             if chars >= ClassificationThresholds.minimumCharactersForTextPage {
                 textPageCount += 1
+                textPageCharacters += chars
             }
         }
         let fraction = Double(textPageCount) / Double(pageCount)
         let meanPerTextPage = textPageCount > 0
-            ? Double(totalCharacters) / Double(textPageCount) : 0
+            ? Double(textPageCharacters) / Double(textPageCount) : 0
         let overallAverage = Double(totalCharacters) / Double(pageCount)
 
         let isReflow = fraction >= ClassificationThresholds.minimumFractionOfPagesWithText
@@ -437,6 +468,9 @@ public enum PdfIngestor {
             pageList: pageList,
             isOCR: isOCR,
             ocrPageConfidences: ocrPageConfidences,
+            // Intentional: PDF footnotes stay inline in the token stream
+            // (PDFKit gives no reliable footnote boundaries — see
+            // PdfReflowResult.footnotes). Never promise PDF popovers.
             footnotes: [],
             bookSheetDescription: isOCR
                 ? "OCR · \(pageCount) page\(pageCount == 1 ? "" : "s") → \(chapterInfos.count) chapter\(chapterInfos.count == 1 ? "" : "s")"
