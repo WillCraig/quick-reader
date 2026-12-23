@@ -1129,7 +1129,7 @@ struct ReaderView: View {
     }
 
     private func beginPlayback() {
-        guard !isPlaying, !chapters.isEmpty else { return }
+        guard !isPlaying, !showsPeek, !chapters.isEmpty else { return }
         pacer.resume()
         // Recompute current frame under the resume ramp (§4.3).
         frameDuration = computeDuration(at: position)
