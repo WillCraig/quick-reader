@@ -39,16 +39,59 @@ public struct EpubMetadata: Codable, Equatable, Sendable {
 /// One manifest image. Only the cover's bytes are loaded into
 /// `EpubBook.coverData`; other images stay references (href + media type)
 /// so a 500-page novel's illustrations are not all held in memory (§13).
+/// Bytes for any manifest image can be fetched on demand after a parse
+/// (`EpubBook.imageData(forHref:)`) or without a full chapter parse via
+/// the lightweight `EpubParser` image APIs / ``EpubImageArchive`` —
+/// the cover picker (§7.5, issue #27) uses those, so picking a cover
+/// never re-imports a book.
 public struct EpubImageRef: Codable, Equatable, Sendable {
     public var id: String
     /// Book-internal path resolved against the OPF directory.
     public var href: String
     public var mediaType: String
+    /// `alt` text of the first `<img>` placement of this image in a
+    /// chapter body, when a full parse saw one; nil for manifest-only
+    /// listings (the OPF manifest carries no alt text) and for images
+    /// never placed. Additive in #27: pre-existing JSON without this
+    /// key still decodes (nil).
+    public var altText: String?
+    /// True when this item is the book's declared cover (EPUB 3
+    /// `cover-image` property, EPUB 2 `<meta name="cover">`, or the
+    /// `cover` id fallback — same resolution as `EpubBook.coverData`).
+    /// Additive in #27: pre-existing JSON decodes as false.
+    public var isDeclaredCover: Bool
 
-    public init(id: String, href: String, mediaType: String) {
+    public init(id: String, href: String, mediaType: String, altText: String? = nil, isDeclaredCover: Bool = false) {
         self.id = id
         self.href = href
         self.mediaType = mediaType
+        self.altText = altText
+        self.isDeclaredCover = isDeclaredCover
+    }
+
+    /// Short alias for `altText` (the manifest/`alt` vocabulary of §7.5).
+    public var alt: String? { altText }
+
+    private enum CodingKeys: String, CodingKey { case id, href, mediaType, altText, isDeclaredCover }
+
+    /// Tolerant decode: caches written before #27 have no
+    /// `altText`/`isDeclaredCover` keys.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        href = try c.decode(String.self, forKey: .href)
+        mediaType = try c.decode(String.self, forKey: .mediaType)
+        altText = try c.decodeIfPresent(String.self, forKey: .altText)
+        isDeclaredCover = try c.decodeIfPresent(Bool.self, forKey: .isDeclaredCover) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(href, forKey: .href)
+        try c.encode(mediaType, forKey: .mediaType)
+        try c.encodeIfPresent(altText, forKey: .altText)
+        try c.encode(isDeclaredCover, forKey: .isDeclaredCover)
     }
 }
 
@@ -249,5 +292,60 @@ public struct EpubBook: Codable, Equatable, Sendable {
     /// See ``FullTextIndex/search(_:)``.
     public func search(_ query: String) -> [BookPosition] {
         fullTextIndex.search(query)
+    }
+
+    /// Href of the declared cover image, when the parse identified one
+    /// (issue #27). Nil for books parsed before the flag existed and
+    /// for books with no declared cover.
+    public var declaredCoverHref: String? {
+        images.first(where: { $0.isDeclaredCover })?.href
+    }
+
+    /// Bytes for a manifest image href already loaded by this parse
+    /// (issue #27): placed chapter images from `imageDataByHref`, plus
+    /// the declared cover from `coverData`. Returns nil for manifest
+    /// images a full parse deliberately did not load (unplaced
+    /// illustrations stay in the source file, §7.1 step 5) — use
+    /// ``EpubParser/imageData(data:href:fileName:)`` /
+    /// ``EpubImageArchive`` for those.
+    public func imageData(forHref href: String) -> Data? {
+        if let data = imageDataByHref[href] { return data }
+        if let coverData, href == declaredCoverHref { return coverData }
+        return nil
+    }
+}
+
+/// A parsed book's manifest images plus on-demand bytes, opened from
+/// the source EPUB without tokenising any chapter (issue #27, §7.5
+/// cover picker). Holds the source archive, so one open serves a
+/// whole picker grid instead of re-reading the file per image.
+///
+/// `images` are manifest references only (`altText` is nil — alt text
+/// lives on `<img>` placements, which a full parse surfaces on
+/// `EpubBook.images`); `data(forHref:)` inflates the named manifest
+/// image on demand and throws the same plain-language `EpubError`s
+/// as a full parse.
+public struct EpubImageArchive: Sendable {
+    /// Manifest images (`mediaType` starting with `image/`), in
+    /// manifest order, hrefs resolved against the OPF directory.
+    public let images: [EpubImageRef]
+
+    let archive: ZipArchive
+
+    init(images: [EpubImageRef], archive: ZipArchive) {
+        self.images = images
+        self.archive = archive
+    }
+
+    /// Bytes of the manifest image with this resolved `href` (as in
+    /// `EpubImageRef.href`). Throws `EpubError.missingFile` when the
+    /// href is not a manifest image of this book.
+    public func data(forHref href: String) throws -> Data {
+        let candidates = [href, EpubBookPath.resolve(baseDir: "", href: href)]
+        guard candidates.contains(where: { wanted in images.contains { $0.href == wanted } }) else {
+            throw EpubError.missingFile(file: archive.fileName, path: href)
+        }
+        let resolved = candidates.first { wanted in images.contains { $0.href == wanted } } ?? href
+        return try archive.data(forBookPath: resolved)
     }
 }
