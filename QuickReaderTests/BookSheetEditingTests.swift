@@ -4,6 +4,7 @@ import SwiftData
 import Testing
 import UIKit
 import RsvpEngine
+import EpubKit
 @testable import QuickReader
 
 // #27 (SPEC §7.5 metadata editing) + #28 (SPEC §3/§5/§8 highlights & bookmarks):
@@ -330,5 +331,90 @@ struct MetadataAnnotationPersistenceTests {
         let verify = ModelContext(container)
         let fetched = try verify.fetch(FetchDescriptor<Book>()).first
         #expect(fetched?.bookPosition == BookPosition(chapterIndex: 2, tokenIndex: 41))
+    }
+}
+
+// #27 remainder (SPEC §7.5): the book-images cover picker shows only
+// for EPUB, labels cells from alt/file name, puts the declared cover
+// first, and preps the pick through the same downscale as photos.
+@Suite("Cover-from-book-images picker logic (§7.5, #27 remainder)")
+struct CoverImagePickerLogicTests {
+
+    private func ref(_ href: String, alt: String? = nil, cover: Bool = false, mediaType: String = "image/png") -> EpubImageRef {
+        EpubImageRef(id: href, href: href, mediaType: mediaType, altText: alt, isDeclaredCover: cover)
+    }
+
+    @Test("Picker entry point is EPUB-only; PDFs keep the photo path")
+    func epubOnly() {
+        #expect(CoverImagePickerLogic.showsBookImagePicker(format: .epub))
+        #expect(!CoverImagePickerLogic.showsBookImagePicker(format: .pdf))
+    }
+
+    @Test("Cell label prefers trimmed alt text, then file name, then href")
+    func displayLabels() {
+        #expect(CoverImagePickerLogic.displayLabel(for: ref("OEBPS/images/diagram.png", alt: "  A diagram ")) == "A diagram")
+        #expect(CoverImagePickerLogic.displayLabel(for: ref("OEBPS/images/diagram.png", alt: "   ")) == "diagram.png")
+        #expect(CoverImagePickerLogic.displayLabel(for: ref("OEBPS/images/diagram.png")) == "diagram.png")
+        #expect(CoverImagePickerLogic.displayLabel(for: ref("diagram.png")) == "diagram.png")
+    }
+
+    @Test("Declared cover sorts first; the rest keep manifest order")
+    func ordering() {
+        let refs = [
+            ref("OEBPS/images/frontispiece.png"),
+            ref("OEBPS/images/cover.png", cover: true),
+            ref("OEBPS/images/map.png"),
+        ]
+        #expect(CoverImagePickerLogic.sortedForDisplay(refs).map(\.href) == [
+            "OEBPS/images/cover.png",
+            "OEBPS/images/frontispiece.png",
+            "OEBPS/images/map.png",
+        ])
+        #expect(CoverImagePickerLogic.sortedForDisplay([]).isEmpty)
+    }
+
+    @Test("Picked image bytes are downscaled like photo covers; garbage yields nil")
+    func preparedCoverData() {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2400, height: 1200))
+        let big = renderer.image { ctx in
+            UIColor.blue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 2400, height: 1200))
+        }
+        guard let raw = big.jpegData(compressionQuality: 0.9) else {
+            Issue.record("fixture JPEG encode failed")
+            return
+        }
+        let prepared = CoverImagePickerLogic.preparedCoverData(from: raw)
+        #expect(prepared != nil)
+        let decoded = prepared.flatMap { UIImage(data: $0) }
+        #expect(decoded != nil)
+        if let decoded {
+            #expect(max(decoded.size.width, decoded.size.height) <= 1200)
+        }
+        #expect(CoverImagePickerLogic.preparedCoverData(from: Data([0, 1, 2])) == nil)
+    }
+
+    @Test("Parsed-book accessor serves placed bytes and the declared cover by href")
+    func parsedBookAccessor() {
+        let coverBytes = Data([0x89, 0x50, 0x4E, 0x47, 1])
+        let diagramBytes = Data([0x89, 0x50, 0x4E, 0x47, 2])
+        let book = EpubBook(
+            metadata: EpubMetadata(title: "T", authors: ["A"]),
+            chapters: [],
+            images: [
+                ref("OEBPS/images/cover.png", cover: true),
+                ref("OEBPS/images/diagram.png", alt: "A diagram"),
+                ref("OEBPS/images/unplaced.png"),
+            ],
+            coverData: coverBytes,
+            imageDataByHref: ["OEBPS/images/diagram.png": diagramBytes]
+        )
+        #expect(book.declaredCoverHref == "OEBPS/images/cover.png")
+        #expect(book.imageData(forHref: "OEBPS/images/diagram.png") == diagramBytes)
+        #expect(book.imageData(forHref: "OEBPS/images/cover.png") == coverBytes)
+        // Unplaced manifest images stay in the source file (§7.1 step
+        // 5); the lightweight EpubImageArchive API serves those.
+        #expect(book.imageData(forHref: "OEBPS/images/unplaced.png") == nil)
+        #expect(book.imageData(forHref: "OEBPS/images/absent.png") == nil)
     }
 }

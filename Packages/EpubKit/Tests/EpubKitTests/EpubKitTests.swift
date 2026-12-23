@@ -257,6 +257,69 @@ final class EpubKitTests: XCTestCase {
         XCTAssertTrue(allTokenText.contains("Opening"), allTokenText)
     }
 
+    // MARK: - Lightweight manifest-image API (issue #27, §7.5 cover picker)
+
+    func testManifestImagesAPIListsRefsAndBytesWithoutParsingChapters() throws {
+        let epub = makeEPUB3Fixture()
+
+        let refs = try EpubParser.manifestImages(data: epub, fileName: "images.epub")
+        XCTAssertEqual(refs.map(\.id), ["cover-img", "diagram-img"])
+        XCTAssertEqual(refs.map(\.href), ["OEBPS/images/cover.png", "OEBPS/images/diagram.png"])
+        XCTAssertEqual(refs.map(\.mediaType), ["image/png", "image/png"])
+        XCTAssertEqual(refs.map(\.isDeclaredCover), [true, false])
+        // The manifest carries no alt text; alt arrives only via a
+        // full parse's `<img>` placements (see FullPageDataTests).
+        XCTAssertTrue(refs.allSatisfy { $0.altText == nil && $0.alt == nil })
+
+        XCTAssertEqual(
+            try EpubParser.imageData(data: epub, href: "OEBPS/images/cover.png", fileName: "images.epub"),
+            coverBytes)
+        XCTAssertEqual(
+            try EpubParser.imageData(data: epub, href: "OEBPS/images/diagram.png", fileName: "images.epub"),
+            Data([0x89, 0x50, 0x4E, 0x47, 5, 6, 7, 8]))
+
+        // One open serves repeated reads (picker grid shape).
+        let archive = try EpubParser.imageArchive(data: epub, fileName: "images.epub")
+        XCTAssertEqual(archive.images.map(\.href), refs.map(\.href))
+        XCTAssertEqual(try archive.data(forHref: "OEBPS/images/diagram.png"), Data([0x89, 0x50, 0x4E, 0x47, 5, 6, 7, 8]))
+
+        // Unknown hrefs and non-image manifest entries are not images.
+        XCTAssertThrowsError(
+            try EpubParser.imageData(data: epub, href: "OEBPS/images/nope.png", fileName: "images.epub")
+        ) { error in
+            guard let epubError = error as? EpubError, case .missingFile = epubError else {
+                return XCTFail("expected EpubError.missingFile, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(
+            try archive.data(forHref: "OEBPS/chapter1.xhtml"))
+    }
+
+    func testFullParseImagesCarryCoverFlagAndDataAccessor() throws {
+        let book = try EpubParser.parse(data: makeEPUB3Fixture(), fileName: "fixture.epub")
+        XCTAssertEqual(book.images.map(\.isDeclaredCover), [true, false])
+        XCTAssertEqual(book.declaredCoverHref, "OEBPS/images/cover.png")
+        // Placed image: bytes from imageDataByHref; declared cover:
+        // bytes from coverData via the same accessor.
+        XCTAssertEqual(book.imageData(forHref: "OEBPS/images/diagram.png"), Data([0x89, 0x50, 0x4E, 0x47, 5, 6, 7, 8]))
+        XCTAssertEqual(book.imageData(forHref: "OEBPS/images/cover.png"), coverBytes)
+        XCTAssertNil(book.imageData(forHref: "OEBPS/images/absent.png"))
+    }
+
+    func testManifestImagesFromURL() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cover-picker-fixture-\(UUID().uuidString).epub")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try makeEPUB3Fixture().write(to: url)
+
+        let refs = try EpubParser.manifestImages(url: url)
+        XCTAssertEqual(refs.map(\.href), ["OEBPS/images/cover.png", "OEBPS/images/diagram.png"])
+        XCTAssertEqual(try EpubParser.imageData(url: url, href: "OEBPS/images/cover.png"), coverBytes)
+        XCTAssertEqual(
+            try EpubParser.imageArchive(url: url).data(forHref: "OEBPS/images/diagram.png"),
+            Data([0x89, 0x50, 0x4E, 0x47, 5, 6, 7, 8]))
+    }
+
     // MARK: - ZIP reader units (@testable)
 
     func testZipArchiveStoreDeflateAndCRC() throws {

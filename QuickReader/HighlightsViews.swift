@@ -287,6 +287,8 @@ struct BookMetadataEditorView: View {
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var pendingCoverData: Data?
     @State private var coverChanged = false
+    // #27 remainder: cover-from-book-images picker (EPUB only).
+    @State private var showsBookImagePicker = false
 
     init(book: Book) {
         self.book = book
@@ -322,6 +324,15 @@ struct BookMetadataEditorView: View {
                         Label(pendingCoverData == nil ? "Choose a cover photo" : "Choose a different photo",
                               systemImage: "photo")
                     }
+                    // #27 remainder: pick from images inside the book
+                    // (EPUB only; PDF keeps the photo path above).
+                    if CoverImagePickerLogic.showsBookImagePicker(format: book.format) {
+                        Button {
+                            showsBookImagePicker = true
+                        } label: {
+                            Label("Choose from book images", systemImage: "photo.stack")
+                        }
+                    }
                     if pendingCoverData != nil {
                         Button(role: .destructive) {
                             pendingCoverData = nil
@@ -333,7 +344,11 @@ struct BookMetadataEditorView: View {
                 } header: {
                     Text("Cover")
                 } footer: {
-                    Text("Picking a cover from inside the book isn't available yet — photo covers only (SPEC §7.5 follow-up).")
+                    if book.format == .epub {
+                        Text("Or pick a cover from images already inside the book (SPEC §7.5).")
+                    } else {
+                        Text("Photo covers only for PDF books.")
+                    }
                 }
             }
             .navigationTitle("Edit Details")
@@ -355,6 +370,14 @@ struct BookMetadataEditorView: View {
                         pendingCoverData = prepared
                         coverChanged = true
                     }
+                }
+            }
+            // #27 remainder: stage the picked book image like a photo;
+            // it lands on the book only when Save runs (save() below).
+            .sheet(isPresented: $showsBookImagePicker) {
+                BookCoverImagePickerView(book: book) { prepared in
+                    pendingCoverData = prepared
+                    coverChanged = true
                 }
             }
         }
