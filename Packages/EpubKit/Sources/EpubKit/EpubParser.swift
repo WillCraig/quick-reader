@@ -184,13 +184,31 @@ public enum EpubParser {
             let title = titleByHref[document.href]
                 ?? document.headingTitle
                 ?? "Chapter \(retainedIndex + 1)"
+            let count = tokens.count
+            let placements = document.result.images.map {
+                ImagePlacement(chapterIndex: retainedIndex,
+                               tokenIndex: min($0.tokenIndex, count),
+                               href: $0.href, altText: $0.altText)
+            }
+            let verses = document.result.verseBlocks.compactMap { block -> VerseBlockRef? in
+                let lines = block.lines.compactMap { line -> VerseLineSpan? in
+                    let start = min(line.start, count), end = min(line.end, count)
+                    return end > start ? VerseLineSpan(startToken: start, endToken: end) : nil
+                }
+                guard !lines.isEmpty else { return nil }
+                return VerseBlockRef(chapterIndex: retainedIndex,
+                                     startTokenIndex: min(block.startTokenIndex, count),
+                                     kind: block.kind, lines: lines)
+            }
             chapters.append(EpubChapter(
                 index: retainedIndex,
                 title: title,
                 href: document.href,
                 tokens: tokens,
                 text: document.result.text,
-                imageHrefs: document.result.imageHrefs))
+                imageHrefs: document.result.imageHrefs,
+                imagePlacements: placements,
+                verseBlocks: verses))
         }
 
         // --- footnotes: anchor definitions at their references ------------
@@ -250,7 +268,24 @@ public enum EpubParser {
         for document in walked {
             for table in document.result.tables {
                 let mapped = mapPosition(spineIndex: table.spineIndex, tokenIndex: table.tokenIndex)
-                tableRefs.append(TableRef(chapterIndex: mapped.chapterIndex, tokenIndex: mapped.tokenIndex))
+                tableRefs.append(TableRef(chapterIndex: mapped.chapterIndex, tokenIndex: mapped.tokenIndex,
+                                          rows: table.rows, caption: table.caption))
+            }
+        }
+
+        // --- placed image bytes (issue #19) -------------------------------
+        // Only hrefs referenced from retained chapter bodies are loaded;
+        // the rest of the manifest stays metadata-only (§7.1 step 5).
+        var imageDataByHref: [String: Data] = [:]
+        var warnedHrefs: Set<String> = []
+        for chapter in chapters {
+            for placement in chapter.imagePlacements where imageDataByHref[placement.href] == nil && !warnedHrefs.contains(placement.href) {
+                do {
+                    imageDataByHref[placement.href] = try archive.data(forBookPath: placement.href)
+                } catch let error as EpubError {
+                    warnings.append(error.message + " That image will show its caption instead.")
+                    warnedHrefs.insert(placement.href)
+                }
             }
         }
 
@@ -276,7 +311,8 @@ public enum EpubParser {
             images: images,
             coverData: coverData,
             toc: toc,
-            warnings: warnings)
+            warnings: warnings,
+            imageDataByHref: imageDataByHref)
     }
 
     /// Parses an EPUB file at `url`. Read failures are plain-language

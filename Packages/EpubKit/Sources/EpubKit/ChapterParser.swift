@@ -23,6 +23,23 @@ struct NoterefCollected: Sendable {
 struct TableCollected: Sendable {
     var spineIndex: Int
     var tokenIndex: Int
+    var rows: [[String]]
+    var caption: String?
+}
+
+struct ImageCollected: Sendable {
+    var spineIndex: Int
+    var tokenIndex: Int
+    var href: String
+    var altText: String?
+}
+
+struct VerseCollected: Sendable {
+    var spineIndex: Int
+    var startTokenIndex: Int
+    var kind: VerseKind
+    /// (startToken, endToken) per preserved line.
+    var lines: [(start: Int, end: Int)]
 }
 
 struct ChapterWalkResult: Sendable {
@@ -35,6 +52,8 @@ struct ChapterWalkResult: Sendable {
     /// used to resolve footnote backlinks to their reference anchor.
     var bodyIDPositions: [String: (spineIndex: Int, tokenIndex: Int)]
     var imageHrefs: [String]
+    var images: [ImageCollected]
+    var verseBlocks: [VerseCollected]
 }
 
 /// Heuristics deciding what counts as a footnote definition, a notes
@@ -210,6 +229,86 @@ final class ChapterWalker {
     private(set) var tables: [TableCollected] = []
     private(set) var bodyIDPositions: [String: (spineIndex: Int, tokenIndex: Int)] = [:]
     private(set) var imageHrefs: [String] = []
+    private(set) var images: [ImageCollected] = []
+    private(set) var verseBlocks: [VerseCollected] = []
+
+    // Verse/code line tracking (SPEC §5, issue #21). Explicit contexts
+    // (`<pre>`, verse-classed containers) and a `<br>`-density heuristic
+    // for unmarked line-broken blocks both record line-start token
+    // indices while walking; `emitVerse` turns a finished context into
+    // token line ranges.
+    private struct VerseContext {
+        var kind: VerseKind
+        var startToken: Int
+        var lineStarts: [Int]
+    }
+    private var verseStack: [VerseContext] = []
+    private struct BlockFrame {
+        var startToken: Int
+        var lineStarts: [Int] = []
+    }
+    private var blockFrames: [BlockFrame] = []
+
+    private func recordLineBoundary(includeFrames: Bool = true) {
+        let index = currentTokenIndex()
+        for i in verseStack.indices where verseStack[i].lineStarts.last != index {
+            verseStack[i].lineStarts.append(index)
+        }
+        if includeFrames {
+            for i in blockFrames.indices where blockFrames[i].lineStarts.last != index {
+                blockFrames[i].lineStarts.append(index)
+            }
+        }
+    }
+
+    @discardableResult
+    private func emitVerse(kind: VerseKind, startToken: Int, lineStarts: [Int], endToken: Int) -> Bool {
+        var starts = lineStarts.filter { $0 >= startToken && $0 < endToken }
+        if starts.first != startToken { starts.insert(startToken, at: 0) }
+        var lines: [(start: Int, end: Int)] = []
+        for (i, start) in starts.enumerated() {
+            let end = i + 1 < starts.count ? starts[i + 1] : endToken
+            if end > start { lines.append((start, end)) }
+        }
+        guard !lines.isEmpty else { return false }
+        verseBlocks.append(VerseCollected(
+            spineIndex: spineIndex, startTokenIndex: startToken, kind: kind, lines: lines))
+        return true
+    }
+
+    /// `<br>`-density heuristic: a plain block broken into ≥3 short
+    /// lines by `<br>` reads as verse, not prose (SPEC §5).
+    private func emitHeuristicVerse(frame: BlockFrame, endToken: Int) {
+        guard verseStack.isEmpty else { return }
+        let lines = frame.lineStarts.filter { $0 > frame.startToken }
+        guard lines.count >= 2, endToken > frame.startToken else { return }
+        let appended = emitVerse(kind: .verse, startToken: frame.startToken,
+                                 lineStarts: [frame.startToken] + lines, endToken: endToken)
+        guard appended, let last = verseBlocks.last else { return }
+        let total = last.lines.reduce(0) { $0 + ($1.end - $1.start) }
+        let avg = Double(total) / Double(last.lines.count)
+        if last.lines.count < 3 || avg > 14 { verseBlocks.removeLast() }
+    }
+
+    /// Drops verse blocks contained in a larger one (a `<div>` frame and
+    /// its child `<p>` can both qualify); largest range wins.
+    private func deduplicatedVerseBlocks() -> [VerseCollected] {
+        let sorted = verseBlocks.sorted {
+            let lhsLen = ($0.lines.last?.end ?? $0.startTokenIndex) - $0.startTokenIndex
+            let rhsLen = ($1.lines.last?.end ?? $1.startTokenIndex) - $1.startTokenIndex
+            return lhsLen != rhsLen ? lhsLen > rhsLen : $0.startTokenIndex < $1.startTokenIndex
+        }
+        var kept: [VerseCollected] = []
+        for block in sorted {
+            let end = block.lines.last?.end ?? block.startTokenIndex
+            let overlaps = kept.contains {
+                let keptEnd = $0.lines.last?.end ?? $0.startTokenIndex
+                return block.startTokenIndex < keptEnd && $0.startTokenIndex < end
+            }
+            if !overlaps { kept.append(block) }
+        }
+        return kept.sorted { $0.startTokenIndex < $1.startTokenIndex }
+    }
 
     init(spineIndex: Int, baseDirectory: String, knownFootnoteIDs: Set<String>) {
         self.spineIndex = spineIndex
@@ -227,7 +326,9 @@ final class ChapterWalker {
             noterefs: noterefs,
             tables: tables,
             bodyIDPositions: bodyIDPositions,
-            imageHrefs: imageHrefs)
+            imageHrefs: imageHrefs,
+            images: images,
+            verseBlocks: deduplicatedVerseBlocks())
     }
 
     // MARK: - Character accumulation
@@ -360,7 +461,10 @@ final class ChapterWalker {
         if FootnoteHeuristics.isBacklink(element) { return }
 
         if tag == "table" {
-            tables.append(TableCollected(spineIndex: spineIndex, tokenIndex: currentTokenIndex()))
+            let collected = collectTable(element)
+            tables.append(TableCollected(
+                spineIndex: spineIndex, tokenIndex: currentTokenIndex(),
+                rows: collected.rows, caption: collected.caption))
             return
         }
 
@@ -387,13 +491,38 @@ final class ChapterWalker {
 
         if tag == "img" {
             if let src = element.attribute("src"), !src.isEmpty {
-                imageHrefs.append(EpubBookPath.resolve(baseDir: baseDirectory, href: src))
+                let resolved = EpubBookPath.resolve(baseDir: baseDirectory, href: src)
+                imageHrefs.append(resolved)
+                let alt = element.attribute("alt")?
+                    .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                images.append(ImageCollected(
+                    spineIndex: spineIndex, tokenIndex: currentTokenIndex(),
+                    href: resolved, altText: (alt?.isEmpty == false) ? alt : nil))
             }
             appendBoundary()
             return
         }
-        if tag == "br" || tag == "hr" {
+        if tag == "br" {
+            recordLineBoundary()
             appendBoundary(paragraphStart: true)
+            return
+        }
+        if tag == "hr" {
+            appendBoundary(paragraphStart: true)
+            return
+        }
+
+        if tag == "pre" {
+            // Preserved lines (SPEC §5): newline = new line + paragraph
+            // start for the next token; explicit code/verse context.
+            let kind: VerseKind = isVerseMarked(element) ? .verse : .code
+            let saved = enterBlock()
+            verseStack.append(VerseContext(kind: kind, startToken: currentTokenIndex(), lineStarts: [currentTokenIndex()]))
+            walkPreChildren(of: element, environment: environment)
+            let context = verseStack.removeLast()
+            emitVerse(kind: context.kind, startToken: context.startToken,
+                      lineStarts: context.lineStarts, endToken: currentTokenIndex())
+            exitBlock(saved)
             return
         }
 
@@ -405,13 +534,97 @@ final class ChapterWalker {
         if styleIndicatesBold(style) { styled.isBold = true }
         if isHeadingTag(tag) { styled.isHeading = true }
 
+        let verseMarked = isVerseMarked(element)
+        if verseMarked {
+            verseStack.append(VerseContext(kind: .verse, startToken: currentTokenIndex(), lineStarts: [currentTokenIndex()]))
+        }
         if blockTags.contains(tag) {
+            // A fresh block inside a verse context starts a new line;
+            // every block also opens a `<br>`-heuristic frame.
+            if !verseStack.isEmpty { recordLineBoundary(includeFrames: false) }
+            blockFrames.append(BlockFrame(startToken: currentTokenIndex()))
             let saved = enterBlock()
             walkChildren(of: element, environment: styled)
             exitBlock(saved)
+            let frame = blockFrames.removeLast()
+            emitHeuristicVerse(frame: frame, endToken: currentTokenIndex())
         } else {
             walkChildren(of: element, environment: styled)
         }
+        if verseMarked {
+            let context = verseStack.removeLast()
+            emitVerse(kind: context.kind, startToken: context.startToken,
+                      lineStarts: context.lineStarts, endToken: currentTokenIndex())
+        }
+    }
+
+    /// Explicit verse marking: verse/poetry classes or `epub:type`
+    /// containing `poetry` (SPEC §5 detection, strongest signals only).
+    private func isVerseMarked(_ element: XMLElement) -> Bool {
+        if FootnoteHeuristics.epubTypes(of: element).contains("poetry") { return true }
+        return FootnoteHeuristics.classes(of: element).contains {
+            $0.contains("verse") || $0 == "poetry" || $0 == "poem"
+        }
+    }
+
+    /// `<pre>` subtree walk: text newlines become line boundaries.
+    private func walkPreChildren(of element: XMLElement, environment: Environment) {
+        for child in element.children {
+            switch child {
+            case .text(let string):
+                let segments = string.components(separatedBy: "\n")
+                for (i, segment) in segments.enumerated() {
+                    if i > 0 {
+                        recordLineBoundary()
+                        appendBoundary(paragraphStart: true)
+                    }
+                    appendText(segment, environment: environment)
+                }
+            case .element(let childElement):
+                if childElement.name == "br" {
+                    recordLineBoundary()
+                    appendBoundary(paragraphStart: true)
+                } else if childElement.name == "code" || childElement.name == "span" {
+                    walkPreChildren(of: childElement, environment: environment)
+                } else {
+                    walkPreChildren(of: childElement, environment: environment)
+                }
+            }
+        }
+    }
+
+    /// Table grid extraction (issue #20): rows in document order,
+    /// header/cell text whitespace-collapsed, `colspan` expanded so
+    /// the grid stays rectangular. Nested tables flatten into the
+    /// outer row text (rare; acceptable for a reader grid).
+    private func collectTable(_ element: XMLElement) -> (rows: [[String]], caption: String?) {
+        var rows: [[String]] = []
+        var caption: String?
+        func visit(_ el: XMLElement) {
+            for child in el.elementChildren {
+                switch child.name {
+                case "caption":
+                    if caption == nil {
+                        let text = child.textContent
+                        caption = text.isEmpty ? nil : text
+                    }
+                case "tr":
+                    var row: [String] = []
+                    for cell in child.elementChildren where cell.name == "td" || cell.name == "th" {
+                        let span = max(1, Int(cell.attribute("colspan") ?? "") ?? 1)
+                        let text = cell.textContent
+                        for _ in 0..<span { row.append(text) }
+                    }
+                    if !row.isEmpty { rows.append(row) }
+                case "thead", "tbody", "tfoot":
+                    visit(child)
+                default:
+                    break
+                }
+            }
+        }
+        visit(element)
+        return (rows, caption)
     }
 
     private func isNoteref(_ element: XMLElement, fragment: String) -> Bool {

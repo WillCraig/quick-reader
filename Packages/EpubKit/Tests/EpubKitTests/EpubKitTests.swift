@@ -105,9 +105,10 @@ final class EpubKitTests: XCTestCase {
         XCTAssertFalse(allTokenText.contains("oranges"), "footnote text must not be in the token stream")
         XCTAssertFalse(allTokenText.contains("[1]"), "reference marker must not be a token")
 
-        // Table (§5): skipped from tokens, recorded as a marker.
+        // Table (§5): skipped from tokens, recorded as a marker carrying
+        // its grid rows for Full Page (issue #20).
         XCTAssertFalse(allTokenText.contains("tidal"))
-        XCTAssertEqual(book.tableRefs, [TableRef(chapterIndex: 0, tokenIndex: 26)])
+        XCTAssertEqual(book.tableRefs, [TableRef(chapterIndex: 0, tokenIndex: 26, rows: [["tidal figures cannot be read aloud"]])])
 
         // Full-text index (§7.1 step 6).
         XCTAssertEqual(book.search("harbor"), [BookPosition(chapterIndex: 0, tokenIndex: 16)])
