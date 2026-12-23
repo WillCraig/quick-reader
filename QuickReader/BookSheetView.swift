@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import SwiftData
+import RsvpEngine
 
 /// Book Sheet (SPEC §3): cover, author, progress, chapters, highlights,
 /// per-book settings, Start / Resume into the reader.
@@ -8,8 +9,16 @@ import SwiftData
 /// sheets land with their workstreams.
 struct BookSheetView: View {
     let book: Book
+    @Environment(\.modelContext) private var modelContext
     @State private var showsReader = false
     @State private var showsPerBookSettings = false
+
+    // #27/#28 additive state (metadata editor, create + edit annotation sheets).
+    @State private var showsMetadataEditor = false
+    @State private var showsCreateHighlight = false
+    @State private var showsCreateBookmark = false
+    @State private var editingHighlight: Highlight?
+    @State private var editingBookmark: Bookmark?
 
     var body: some View {
         List {
@@ -61,6 +70,11 @@ struct BookSheetView: View {
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
+                        if let language = book.language, !language.isEmpty {
+                            Text(language)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Text("\(book.format.badgeText)\(book.isOCR ? " · OCR" : "")")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 6)
@@ -100,8 +114,8 @@ struct BookSheetView: View {
                 .listRowSeparator(.hidden)
             }
 
-            // Per-book settings (§3/§10–§11, #29): additive hook into the
-            // sheet UI owned here; the sheet itself is PerBookSettingsView.
+            // Per-book settings (§3/§10–§11, #29): additive hook; the
+            // sheet itself is PerBookSettingsView.
             Section("Reading Settings") {
                 Button {
                     showsPerBookSettings = true
@@ -116,36 +130,238 @@ struct BookSheetView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach((book.chapters ?? []).sorted { $0.chapterIndex < $1.chapterIndex }, id: \.id) { chapter in
-                        HStack {
-                            Text(chapter.title).lineLimit(1)
-                            Spacer()
-                            Text("\(chapter.tokenCount.formatted()) words")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        // Steering: tap a chapter to open the reader at its
+                        // first token (same saved-position jump as #28 rows).
+                        Button {
+                            navigate(to: BookPosition(chapterIndex: chapter.chapterIndex, tokenIndex: 0))
+                        } label: {
+                            HStack {
+                                Text(chapter.title).lineLimit(1)
+                                Spacer()
+                                Text("\(chapter.tokenCount.formatted()) words")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // #28: highlights grouped by chapter; tap jumps to the exact
+            // (chapterIndex, tokenIndex) via the saved position (§4.2/§5).
+            if highlightGroups.isEmpty {
+                Section("Highlights & Notes") {
+                    Text("No highlights yet.")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(highlightGroups) { group in
+                    Section("Highlights · \(group.chapterTitle)") {
+                        ForEach(group.items, id: \.id) { highlight in
+                            highlightRow(highlight)
                         }
                     }
                 }
             }
 
-            Section("Highlights & Notes") {
-                if (book.highlights ?? []).isEmpty {
-                    Text("No highlights yet.")
+            if bookmarkGroups.isEmpty {
+                Section("Bookmarks") {
+                    Text("No bookmarks yet.")
                         .foregroundStyle(.secondary)
-                } else {
-                    ForEach(book.highlights ?? [], id: \.id) { highlight in
-                        Text(highlight.text).lineLimit(2)
+                }
+            } else {
+                ForEach(bookmarkGroups) { group in
+                    Section("Bookmarks · \(group.chapterTitle)") {
+                        ForEach(group.items, id: \.id) { bookmark in
+                            bookmarkRow(bookmark)
+                        }
                     }
                 }
             }
+
+            Section {
+                Button {
+                    showsCreateHighlight = true
+                } label: {
+                    Label("Highlight current sentence", systemImage: "highlighter")
+                }
+                Button {
+                    showsCreateBookmark = true
+                } label: {
+                    Label("Bookmark here", systemImage: "bookmark")
+                }
+                if book.isPdfPageMode {
+                    Text("Highlights and bookmarks need a readable text stream — tap “Make readable” in the book first (SPEC §7.2).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(book.isPdfPageMode)
         }
         .navigationTitle("Book")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Edit") { showsMetadataEditor = true }
+                    .accessibilityLabel("Edit book details")
+            }
+        }
         .fullScreenCover(isPresented: $showsReader) {
             ReaderView(book: book)
         }
         .sheet(isPresented: $showsPerBookSettings) {
             NavigationStack {
                 PerBookSettingsView(book: book)
+            }
+        }
+        // #27/#28 additive sheets.
+        .sheet(isPresented: $showsMetadataEditor) {
+            BookMetadataEditorView(book: book)
+        }
+        .sheet(isPresented: $showsCreateHighlight) {
+            CreateHighlightView(book: book)
+        }
+        .sheet(isPresented: $showsCreateBookmark) {
+            CreateBookmarkView(book: book)
+        }
+        .sheet(item: $editingHighlight) { highlight in
+            NoteEditorView(
+                title: "Highlight Note",
+                prompt: "Saved with the highlight and synced (§9). Empty clears the note.",
+                initialText: highlight.note ?? ""
+            ) { newNote in
+                highlight.note = newNote
+                try? modelContext.save()
+            }
+        }
+        .sheet(item: $editingBookmark) { bookmark in
+            NoteEditorView(
+                title: "Bookmark Label",
+                prompt: "Saved with the bookmark and synced (§9). Empty clears the label.",
+                initialText: bookmark.label ?? ""
+            ) { newLabel in
+                bookmark.label = newLabel
+                try? modelContext.save()
+            }
+        }
+    }
+
+    // MARK: - #27/#28 annotation helpers (additive)
+
+    private var highlightGroups: [ChapterAnnotationGroup<Highlight>] {
+        AnnotationGrouping.groupHighlights(book.highlights ?? []) { chapterTitle(for: $0) }
+    }
+
+    private var bookmarkGroups: [ChapterAnnotationGroup<Bookmark>] {
+        AnnotationGrouping.groupBookmarks(book.bookmarks ?? []) { chapterTitle(for: $0) }
+    }
+
+    private func chapterTitle(for chapterIndex: Int) -> String {
+        (book.chapters ?? []).first { $0.chapterIndex == chapterIndex }?.title
+            ?? "Chapter \(chapterIndex + 1)"
+    }
+
+    /// §4.2/§5 exact jump: save the target as the book position, then open
+    /// the reader — ReaderView initializes from `bookPosition`, so RSVP and
+    /// Full Page both land on the exact token.
+    private func navigate(to position: BookPosition) {
+        let record = book.position ?? PositionRecord(chapterIndex: 0, tokenIndex: 0)
+        if book.position == nil { book.position = record }
+        record.chapterIndex = position.chapterIndex
+        record.tokenIndex = position.tokenIndex
+        record.updatedAt = Date()
+        try? modelContext.save()
+        showsReader = true
+    }
+
+    private func deleteHighlight(_ highlight: Highlight) {
+        modelContext.delete(highlight)
+        try? modelContext.save()
+    }
+
+    private func deleteBookmark(_ bookmark: Bookmark) {
+        modelContext.delete(bookmark)
+        try? modelContext.save()
+    }
+
+    @ViewBuilder
+    private func highlightRow(_ highlight: Highlight) -> some View {
+        Button {
+            navigate(to: highlight.targetPosition)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(highlight.text).lineLimit(2)
+                Text("Word \(highlight.tokenIndex + 1)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let note = highlight.note, !note.isEmpty {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) { deleteHighlight(highlight) } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            Button { editingHighlight = highlight } label: {
+                Label("Note", systemImage: "note.text")
+            }
+            .tint(.blue)
+        }
+        .contextMenu {
+            Button { navigate(to: highlight.targetPosition) } label: {
+                Label("Go to highlight", systemImage: "arrow.right.circle")
+            }
+            Button { editingHighlight = highlight } label: {
+                Label(highlight.note == nil ? "Add note" : "Edit note", systemImage: "note.text")
+            }
+            Button(role: .destructive) { deleteHighlight(highlight) } label: {
+                Label("Delete highlight", systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bookmarkRow(_ bookmark: Bookmark) -> some View {
+        Button {
+            navigate(to: bookmark.targetPosition)
+        } label: {
+            HStack {
+                Image(systemName: "bookmark.fill")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(bookmark.label ?? "Bookmark")
+                        .lineLimit(1)
+                    Text("Word \(bookmark.tokenIndex + 1)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) { deleteBookmark(bookmark) } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            Button { editingBookmark = bookmark } label: {
+                Label("Label", systemImage: "tag")
+            }
+            .tint(.blue)
+        }
+        .contextMenu {
+            Button { navigate(to: bookmark.targetPosition) } label: {
+                Label("Go to bookmark", systemImage: "arrow.right.circle")
+            }
+            Button { editingBookmark = bookmark } label: {
+                Label(bookmark.label == nil ? "Add label" : "Edit label", systemImage: "tag")
+            }
+            Button(role: .destructive) { deleteBookmark(bookmark) } label: {
+                Label("Delete bookmark", systemImage: "trash")
             }
         }
     }
