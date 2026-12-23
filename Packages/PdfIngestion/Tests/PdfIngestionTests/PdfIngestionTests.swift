@@ -2,6 +2,7 @@ import XCTest
 import Foundation
 import CoreGraphics
 import CoreText
+import EpubKit
 @testable import PdfIngestion
 import RsvpEngine
 
@@ -382,5 +383,56 @@ final class PdfIngestionTests: XCTestCase {
         XCTAssertFalse(L.isStandalonePageNumber("Page seven"))
         XCTAssertFalse(L.isStandalonePageNumber("Chapter 7 begins"))
         XCTAssertFalse(L.isStandalonePageNumber("1,000"))
+    }
+
+    // MARK: - Full-text index over reflow tokens (#24, SPEC §7.2 Path A)
+
+    func testReflowTokensBuildExactFullTextIndex() throws {
+        let data = try bornDigitalPDF()
+        let result = try PdfIngestor.reflow(pdf: data)
+
+        // Path A behaves exactly like an EPUB: the flat stamped token
+        // stream inverts to exact §4.2 positions.
+        let index = FullTextIndex(tokens: result.tokens)
+
+        let hyphenatedIndex = try XCTUnwrap(result.tokens.firstIndex { $0.text == "hyphenated" })
+        let hyphenated = result.tokens[hyphenatedIndex]
+        XCTAssertEqual(index.search("hyphenated"),
+                       [BookPosition(chapterIndex: hyphenated.chapterIndex, tokenIndex: hyphenated.tokenIndex)])
+
+        // Phrase search over the index lands on real consecutive tokens.
+        let phraseHits = index.search("quick brown")
+        XCTAssertFalse(phraseHits.isEmpty)
+        for hit in phraseHits {
+            XCTAssertEqual(result.tokens[hit.tokenIndex].chapterIndex, hit.chapterIndex)
+            XCTAssertEqual(FullTextIndex.normalisedTerm(result.tokens[hit.tokenIndex].text), "quick")
+            XCTAssertEqual(FullTextIndex.normalisedTerm(result.tokens[hit.tokenIndex + 1].text), "brown")
+        }
+
+        // Ranked search agrees on the phrase hit and stays in reading order.
+        let ranked = index.rankedSearch("computing machinery")
+        XCTAssertEqual(ranked.first?.position,
+                       BookPosition(chapterIndex: 0,
+                                    tokenIndex: try XCTUnwrap(result.tokens.firstIndex { $0.text == "Computing" })))
+        XCTAssertEqual(ranked.first?.isPhraseMatch, true)
+
+        // Header/footer words were stripped before indexing (§7.2), so
+        // they must not be findable.
+        XCTAssertEqual(index.search("header"), [])
+        XCTAssertEqual(index.search("footer"), [])
+    }
+
+    func testPageModePDFHasNoIndexableText() throws {
+        // Path B scanned PDFs carry no token stream until OCR runs, so
+        // there is honestly nothing to index (the search UI says so).
+        let data = try makePDF(pages: [[], []])
+        guard case .pageMode = try PdfIngestor.ingest(pdf: data) else {
+            XCTFail("Expected .pageMode")
+            return
+        }
+        let emptyIndex = FullTextIndex(tokens: [])
+        XCTAssertEqual(emptyIndex.termCount, 0)
+        XCTAssertEqual(emptyIndex.search("anything"), [])
+        XCTAssertEqual(emptyIndex.rankedSearch("anything"), [])
     }
 }

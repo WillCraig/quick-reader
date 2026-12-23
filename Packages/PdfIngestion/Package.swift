@@ -12,12 +12,15 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../RsvpEngine"),
+        // Test-only (#24): index tests build a FullTextIndex over reflow
+        // tokens. The PdfIngestion library target stays RsvpEngine-only.
+        .package(path: "../EpubKit"),
     ],
     targets: [
         .target(name: "PdfIngestion", dependencies: ["RsvpEngine"]),
         .testTarget(
             name: "PdfIngestionTests",
-            dependencies: ["PdfIngestion", "RsvpEngine"]
+            dependencies: ["PdfIngestion", "RsvpEngine", "EpubKit"]
         ),
     ],
     swiftLanguageModes: [.v6]
