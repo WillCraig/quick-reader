@@ -78,6 +78,8 @@ _Decisions locked: (1) fast reader first — RSVP with red focal letter and upco
 | Show/hide controls | Single tap on empty strip area | Esc hides | Tap |
 Controls bar auto-hides after 2.5 s of playback. While paused, controls stay.
 
+**Push-to-Read mode (opt-in, Settings → Reading):** with an external keyboard in the RSVP strip, holding Space plays while the key is down and releasing pauses instantly (auto-repeat is ignored). When the mode is off, Space keeps the standard press-to-toggle mapping above.
+
 ### 4.5 Sentence Peek & Context
 - Long-press (or P) freezes playback and shows, in place: the full current sentence highlighted with the current word bold, plus one sentence before and after, in a card that grows the strip upward (Half shape on iPad; overlay sheet on iPhone).
 - From Peek: tap any word to move the RSVP position there; scroll to read normally; "Resume" returns to the exact word.
@@ -142,7 +144,7 @@ Title, author, series + number, cover (pick from book images or a photo) — edi
 
 ## 11. Settings (exhaustive list, grouped)
 - **RSVP:** default wpm, per-book speed memory on/off, chunk size, preview trail length, ORP color + style (color/bold/underline), Smart Pacing on/off + advanced multipliers, ramp-in on/off, pause at chapter end, title-card duration.
-- **Reading:** default mode (RSVP/Teleprompter/Full Page), pagination vs scroll, keep screen awake while playing (on), session recap on/off.
+- **Reading:** default mode (RSVP/Teleprompter/Full Page), pagination vs scroll, keep screen awake while playing (on), session recap on/off, Push-to-Read hold-Space mode (off by default).
 - **Appearance:** fonts (page/strip), sizes, themes, auto-dark.
 - **Library:** iCloud on/off, local-only books, auto-mark Finished threshold (≥ 98%), duplicate behavior (ask/replace).
 - **Data:** storage used, rebuild caches, export highlights (all), backup library, delete all.

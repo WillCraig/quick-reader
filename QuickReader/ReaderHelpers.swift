@@ -417,6 +417,10 @@ public enum ImportedFontStore {
     /// PostScript name (what `UIFont(name:)` needs) from the font file's
     /// own descriptors; nil when CoreText can't read the file.
     public static func postScriptName(for url: URL) -> String? {
+        // CoreText's FontParser crashes the simulator process on a missing
+        // path instead of returning nil; unreadable/missing files simply
+        // have no PostScript name so callers fall back to the file stem.
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL)
         guard CFArrayGetCount(descriptors) > 0,
               let first = CFArrayGetValueAtIndex(descriptors, 0) else { return nil }
