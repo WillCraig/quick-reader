@@ -214,6 +214,17 @@ Normalisation: lower-cased, leading/trailing non-alphanumerics trimmed
 is a **phrase** search (consecutive tokens, same chapter). Footnote
 and table text is not indexed (§5/§7.1 step 4).
 
+Since #24 the index is also **persisted**: `FullTextIndexStore` writes
+a versioned `FullTextIndexFile` (`currentVersion` 1) beside the
+per-book token cache (`<id>.tokens.json` → `<id>.searchindex.json`),
+regenerable and excluded from sync like the cache (§9) — a missing,
+corrupt, or future-version file loads as nil and is rebuilt from the
+tokens. Generic builders `init(tokenChapters:)` (a `[[Token]]` cache,
+array coordinates are truth) and `init(tokens:)` (a flat stamped
+stream, e.g. PDF reflow) feed any ingest path, and
+`rankedSearch(_:limit:)` ranks phrase hits before scattered
+all-terms-in-chapter hits for search-in-book (§5).
+
 ## Limitations (deliberate, v1)
 
 - Chapters must be **well-formed XML**. A malformed chapter is skipped
