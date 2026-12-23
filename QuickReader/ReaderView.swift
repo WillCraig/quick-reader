@@ -1,3 +1,4 @@
+import EpubKit
 import PdfIngestion
 import RsvpEngine
 import SwiftData
@@ -87,6 +88,9 @@ struct ReaderView: View {
     @State private var teleStartToken: Int = 0
     @State private var firstVisibleToken: Int = 0
     @State private var searchResults: [BookPosition] = []
+    // #24: search-in-book sheet + lazily loaded persisted index (nil until first search).
+    @State private var showsSearchInBook = false
+    @State private var searchIndex: FullTextIndex?
     @State private var playingSeconds: Double = 0
     /// §9 crash-safe local position file, batched writes (§4.6). Owned here
     /// so the pause path flushes it and `advanceFrame` schedules periodic
@@ -353,6 +357,21 @@ struct ReaderView: View {
                 .presentationDetents([.medium, .large])
             }
         }
+        // #24 hook: search-in-book sheet over the persisted index. A tap
+        // sets the shared §4.2 position, so it jumps in RSVP and Full
+        // Page alike; highlighting applies when Full Page is showing.
+        .sheet(isPresented: $showsSearchInBook) {
+            SearchInBookView(
+                chapterTitles: chapterTitles,
+                tokenCacheFileName: book.tokenCacheFileName,
+                isPdfPageMode: book.isPdfPageMode,
+                preloadedChapters: chapters.isEmpty ? nil : chapters
+            ) { pos in
+                isPlaying = false
+                setPosition(pos)
+                highlightToken = pos.tokenIndex
+            }
+        }
         }
     }
 
@@ -380,6 +399,11 @@ struct ReaderView: View {
                 Image(systemName: showsControls ? "eye.slash" : "eye")
             }
             .accessibilityLabel("Toggle controls")
+            // #24 hook: present search-in-book (see SearchInBookView.swift).
+            Button { showsSearchInBook = true } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .accessibilityLabel("Search in Book")
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
@@ -431,7 +455,7 @@ struct ReaderView: View {
                     },
                     searchResults: searchResults,
                     onSearch: { query in
-                        searchResults = LinearSearch.search(query: query, chapters: chapters)
+                        searchResults = indexedSearch(query) // #24: persisted index, was LinearSearch
                     },
                     onJumpToPosition: { pos in
                         setPosition(pos); highlightToken = pos.tokenIndex
@@ -538,6 +562,20 @@ struct ReaderView: View {
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
+    // MARK: - Indexed search (#24 hook, SPEC §5/§7.1 step 6)
+
+    /// Search via the persisted index — loaded lazily on first use, then
+    /// held for this reader session; pre-#24 imports (no index file)
+    /// build from the in-memory chapters instead. Returns the index's
+    /// exact §4.2 postings; no linear scan.
+    private func indexedSearch(_ query: String) -> [BookPosition] {
+        if let searchIndex { return searchIndex.search(query) }
+        let loaded = BookImporter.loadSearchIndex(tokenCacheFileName: book.tokenCacheFileName)
+            ?? FullTextIndex(tokenChapters: chapters)
+        searchIndex = loaded
+        return loaded.search(query)
+    }
+
     // MARK: - Loading
 
     private func loadBook() async {
@@ -587,6 +625,7 @@ struct ReaderView: View {
     }
 
     private func apply(cache: TokenCacheFile) {
+        searchIndex = nil // chapters changed: reload/rebuild lazily on next search (#24)
         chapters = cache.chapters
         chapterTitles = cache.chapterTitles
         footnotes = cache.footnotes
