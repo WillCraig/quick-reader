@@ -6,9 +6,10 @@ criteria), §4.5 (Sentence Peek). Issue #7.
 **Honest headline:** this workstream delivers the acceptance *harness* and a
 legally clean, generated/benched corpus — it does **not** make §17 fully
 green. Generated-fixture legs are automated and passing; real-file legs are
-measured where public-domain (Mill, generated scan-like fixture 5) or
-honestly blocked (real outlined Chalmers PDF, real-world degraded scans);
-device legs (kill/relaunch timing, strip window,
+measured on locally supplied copies where legally reachable (Mill public
+domain; Turing and Chalmers hosted copies measured 2026-12-22, issue #42;
+generated scan-like fixture 5 OCR quality measured 2026-12-22, issue #43)
+or honestly blocked (real-world degraded scans); device legs (kill/relaunch timing, strip window,
 cross-device sync, proxy log) remain manual/blocked as itemised below.
 Nothing copyrighted is committed anywhere in this workstream.
 
@@ -38,10 +39,10 @@ scripts/run_all_tests.sh            # all suites, teed logs, PASS/FAIL summary
 |---|---:|---|
 | `Packages/RsvpEngine` | 101 | Tokenizer/Pacing/ORP.orpIndex/Chunker/RsvpCursor/SessionPacer units |
 | `Packages/EpubKit` | 9 | EPUB3/2 parsing, footnotes, tables, index, partial import |
-| `Packages/PdfIngestion` | 17 | PDF reflow/Path B/OCR, headers, columns, emphasis, fixture-5 OCR quality (env-guarded; skips without `QR_SCANNED_FIXTURE_PDF`) |
+| `Packages/PdfIngestion` | 19 | PDF reflow/Path B/OCR, headers, columns, emphasis, outline→chapters (hand-written outline PDF + env-guarded real-Turing check, skips without `LOCAL_TURING_PDF`), fixture-5 OCR quality (env-guarded; skips without `QR_SCANNED_FIXTURE_PDF`) |
 | `Packages/Acceptance` | 21 | This harness (below) |
 | App (`QuickReaderTests`) | 3 | SwiftData/token-contract smoke tests on simulator |
-| **Total** | **151** | |
+| **Total** | **153** | |
 
 Acceptance suite (`Packages/Acceptance/Tests/AcceptanceTests/`):
 
@@ -65,9 +66,9 @@ entries to the in-code generators so the JSON can never silently drift.
 | # | Fixture | Source | How verified here |
 |---|---|---|---|
 | 1 | Mill, *Utilitarianism* (Gutenberg #11224 EPUB/TXT) | gutenberg (public domain) | **Measured** 2026-12-22 with EpubKit on the locally fetched EPUB (debug Mac): 3 spine chapters, 30,632 tokens, 0 warnings, import 1.758 s vs 3.0 s budget. Known sentence recorded (ch. 1, token 1). Bytes deleted after the bench; counts only in the manifest. TXT stripping is v1.1 (§7.3). |
-| 2 | Turing, *Computing Machinery and Intelligence* (PDF) | public (local only) | Generated Turing-like stand-in (`PdfAcceptanceTests`): reflow, headers/footers/page-numbers stripped, 120/120 words. Real outline chapters: manual (generated PDFs cannot carry outlines). |
+| 2 | Turing, *Computing Machinery and Intelligence* (PDF) | public (local only) | **Measured** 2026-12-22 (#42, debug Mac): UMBC born-digital copy reflows 22 pp → 11,768 tokens in 0.40 s vs 3.0 s budget, 1 fallback chapter (that copy has no outline), known sentence ch. 0 token 23. JSTOR-scan mirror carries a real 28-entry per-page outline (`p. 433`–`p. 460`) but scanned pages → correctly Path B. Outline→chapters on born-digital text verified via a `/tmp`-only section-outlined derivative (7 chapters, token total identical) and pinned in CI by a hand-written outline PDF in `PdfIngestionTests`; generated Turing-like stand-in still covers header/footer stripping (`PdfAcceptanceTests`). |
 | 3 | Vinge, *The Coming Technological Singularity* (HTML) | public (URL only) | **Blocked** on v1.1 HTML import (§7.3/§16); line-rejoin logic specified only. |
-| 4 | Chalmers, *The Singularity: A Philosophical Analysis* (PDF) | public (local only) | **Blocked** on supplying a local copy to measure its outline chapters. |
+| 4 | Chalmers, *The Singularity: A Philosophical Analysis* (PDF) | public (local only) | **Measured** 2026-12-22 (#42, debug Mac): Gwern-hosted 2016 reprint reflows 54 pp → 26,381 tokens in 1.30 s vs 3.0 s budget, 1 fallback chapter (that copy has no outline; no heading-based chapter splitting), known sentence ch. 0 token 10. |
 | 5 | Scanned-page PDF | generated | **Measured** 2026-12-22: locally generated image-only PDF (`scripts/generate_scanned_fixture.swift`; original prose rendered to page images, JPEG-re-encoded, embedded with no text layer — written outside the repo, never committed) → Path B ("Scanned · 3 pages — page view, OCR not run"), page render OK, `makeReadable` OCR word recall/precision **409/410 words (99.8%)**, per-page confidences 1.0, badge "OCR · 3 pages → 1 chapter" (`PdfIngestionTests.testLocalScannedFixtureOCRQuality`, env-guarded by `QR_SCANNED_FIXTURE_PDF` + ground-truth sidecar; skips cleanly without the local file). Blank-PDF Path B classification also covered in `PdfAcceptanceTests`. Real-world degraded scans + the on-device leg remain manual. |
 | 6 | 500+ page novel EPUB, footnotes + images | generated | Automated exactly: 520-page synthetic novel, 26 chapters, 52,053 tokens, 26 footnotes with **0** marker words in the stream, cover + per-chapter images, known sentence at ch. 0 token 2. |
 
@@ -85,10 +86,16 @@ entries to the in-code generators so the JSON can never silently drift.
 1. **Import fixtures 1, 2, 4, 6 …** — *Partially automated.*
    Automated: fixture 6 generated-exact and fixture 2 generated stand-in
    (`EpubAcceptanceTests`, `PdfAcceptanceTests`, timing below). Measured:
-   fixture 1 (Mill, counts above). **Blocked-on:** fixture 4 needs a locally
-   supplied copy of the outlined PDF; fixture 2's real outline chapters are
-   manual for the same reason (CoreGraphics cannot write outlines, so
-   generated PDFs exercise only the 1-chapter + page-list fallback).
+   fixture 1 (Mill, counts above) and, 2026-12-22 (#42), fixtures 2 and 4 on
+   locally supplied hosted copies (Turing UMBC copy 11,768 tokens; Turing
+   JSTOR copy correctly Path B; Chalmers reprint 26,381 tokens — counts
+   above). **Remaining gap:** neither measured hosted copy combines a text
+   layer with a semantic section outline (JSTOR's outline is per-page over
+   scans; the UMBC/Chalmers copies have no outline), so outline→chapters on
+   real text was verified via a `/tmp`-only section-outlined derivative and
+   is pinned in CI by a hand-written outline PDF (`PdfIngestionTests`); a
+   born-digital copy with a native section outline would close the last
+   real-file leg.
    Manual (once app import is wired end-to-end): fetch fixture 1 with
    `scripts/fetch_gutenberg.sh`, import EPUB+TXT locally, confirm chapters/
    word counts against the manifest ranges above.
@@ -186,9 +193,14 @@ never as the device budget met.
 - **PDF footnotes stay inline** (documented PdfIngestion limitation):
   reference markers/note text remain tokens; only EPUB footnotes are
   excluded from the stream. `PdfAcceptanceTests` pins this behaviour.
-- **Generated PDFs cannot carry outlines** (CoreGraphics limitation), so
-  outline→chapter detection on real PDFs (fixtures 2/4) has no automated
-  leg until a locally supplied outlined file is measured.
+- **CoreGraphics cannot write outlines, but hand-written bytes can.**
+  Outline→chapter detection (fixtures 2/4) is now pinned in CI by a
+  hand-written `/Outlines` PDF generated in code (`PdfIngestionTests`),
+  and real hosted copies were measured 2026-12-22 (#42): no freely hosted
+  copy found combines a text layer with a semantic outline — the JSTOR
+  Turing mirror's outline is per-page (`p. 433`…) over scanned images
+  (correctly Path B), while the UMBC Turing and Gwern Chalmers copies are
+  born-digital with no outline (1 fallback chapter each).
 - **Fixture 5 OCR measured on a generated scan-like PDF** (issue #43,
   2026-12-22): clean ~216-dpi-style pages with JPEG artifacts OCR at
   99.8% word recall/precision (409/410). That is a ceiling for clean
@@ -205,5 +217,8 @@ Generated fixtures are built in code at test time (words from a fixed
 built-in list; drawn PDF text). The only real book ever fetched is Mill
 from Project Gutenberg (public domain), into the gitignored
 `Packages/Acceptance/FixturesLocal/`; after counting it, the bytes were
-deleted. `scripts/fetch_gutenberg.sh` re-fetches on demand. No other
-real book text, PDF, or HTML appears in this repository.
+deleted. `scripts/fetch_gutenberg.sh` re-fetches on demand. Turing and
+Chalmers copies (#42) were fetched into the opencode tmp dir outside the
+repo, measured locally (`LOCAL_TURING_PDF`-guarded test), and only counts
+recorded here — no other real book text, PDF, or HTML appears in this
+repository.
