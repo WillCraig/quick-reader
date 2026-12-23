@@ -81,6 +81,9 @@ struct ReaderView: View {
     @State private var positionFileWriter = BatchedPositionWriter(store: PositionFileStore())
     @State private var playingSecondsAtLastPeriodicSave: Double = 0
     @State private var wordsThisSession = 0
+    // [stats #32] Reading-stats recorder (SPEC §8/§9): turns the two counters
+    // above into ReadingSession records at pause/background/disappear ends.
+    @State private var statsRecorder = StatsRecorder()
     @State private var isMakingReadable = false
     @State private var wasPlayingBeforeResize = false
     @State private var resizeSettleCounter = 0
@@ -197,6 +200,10 @@ struct ReaderView: View {
         }
         .task { await loadBook() }
         .onDisappear {
+            // [stats #32] Flush even mid-play (isPlaying may still be true here).
+            _ = statsRecorder.flush(book: book, context: modelContext,
+                                    currentWords: wordsThisSession, currentSeconds: playingSeconds,
+                                    endPosition: position)
             savePosition()
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -208,7 +215,11 @@ struct ReaderView: View {
         }
         .onChange(of: isPlaying) { _, playing in
             UIApplication.shared.isIdleTimerDisabled = playing && keepScreenAwake
-            if playing { scheduleControlsAutoHide() }
+            if playing {
+                // [stats #32] Open a stats segment at the resume position.
+                statsRecorder.beginSegmentIfNeeded(position: position, at: Date())
+                scheduleControlsAutoHide()
+            }
             else { showsControls = true; savePosition() }
         }
         .onChange(of: mode) { old, new in
@@ -699,6 +710,15 @@ struct ReaderView: View {
                 for i in 0..<position.chapterIndex where chapters.indices.contains(i) { read += chapters[i].count }
                 book.progressFraction = min(1, Double(read) / Double(total))
             }
+        }
+        // [stats #32] Record a ReadingSession at real session ends. The 5 s
+        // batched save above only runs while playing, so the !isPlaying
+        // guard keeps this to pause/background/finish boundaries; repeat
+        // calls are no-ops (recorder baselines already advanced).
+        if !isPlaying {
+            _ = statsRecorder.flush(book: book, context: modelContext,
+                                    currentWords: wordsThisSession, currentSeconds: playingSeconds,
+                                    endPosition: position)
         }
         try? modelContext.save()
         // §9/§4.6: every save (pause, disappear, background, finish —
