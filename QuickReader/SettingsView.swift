@@ -1,6 +1,7 @@
 import RsvpEngine
 import SwiftData
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Global Settings (SPEC §11), grouped RSVP / Reading / Appearance /
 /// Library / Data. Controls bind to @AppStorage (UserDefaults, the live
@@ -50,6 +51,10 @@ struct SettingsView: View {
     @State private var storageUsedText = "—"
     @State private var isRebuildingCaches = false
     @State private var showsDeleteConfirm = false
+    // §10 imported fonts (#30): PostScript names already in the Fonts
+    // directory (re-registered at launch by QuickReaderApp).
+    @State private var showsFontImporter = false
+    @State private var importedFontNames: [String] = ImportedFontStore.availablePostScriptNames()
 
     private var defaultWPMBinding: Binding<Double> {
         Binding(
@@ -70,6 +75,10 @@ struct SettingsView: View {
         .sheet(isPresented: $showsAdvancedPacing) {
             AdvancedPacingView()
         }
+        // §10 imported fonts (#30): .ttf/.otf via the Files picker.
+        .fileImporter(isPresented: $showsFontImporter, allowedContentTypes: [.trueTypeFont, .openTypeFont]) { result in
+            handleFontImport(result)
+        }
         .alert("Quick Reader", isPresented: $showsDataAlert) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -80,7 +89,10 @@ struct SettingsView: View {
         .onChange(of: smartPacing) { _, _ in syncPacingMirror() }
         .onChange(of: rampIn) { _, _ in syncPacingMirror() }
         .onChange(of: iCloudEnabled) { _, _ in syncICloudGateMirror() }
-        .task { refreshStorageUsed() }
+        .task {
+            refreshStorageUsed()
+            importedFontNames = ImportedFontStore.availablePostScriptNames()
+        }
     }
 
     private func syncPacingMirror() {
@@ -281,18 +293,77 @@ struct SettingsView: View {
         }
     }
 
+    // §10 imported fonts (#30): copy + register a Files-picked font.
+    private func handleFontImport(_ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            do {
+                let tag = try ImportedFontStore.importFont(from: url)
+                if !importedFontNames.contains(tag) { importedFontNames.append(tag) }
+                importedFontNames.sort()
+                dataAlertMessage = "Imported font “\(tag)” — it's now in the Page and Strip font pickers."
+            } catch {
+                dataAlertMessage = "That font couldn't be imported: \(error.localizedDescription)"
+            }
+            showsDataAlert = true
+        case .failure:
+            break // user cancelled the Files picker
+        }
+    }
+
+    private func removeImportedFont(_ tag: String) {
+        ImportedFontStore.removeFont(pickerTag: tag)
+        importedFontNames.removeAll { $0 == tag }
+        if pageFont == tag { pageFont = "New York" }
+        if stripFont == tag { stripFont = "SF Pro" }
+    }
+
     private var appearanceSection: some View {
         Section("Appearance") {
             Picker("Page font", selection: $pageFont) {
                 Text("New York").tag("New York")
                 Text("SF Pro").tag("SF Pro")
+                Text("Charter").tag("Charter")
                 Text("Georgia").tag("Georgia")
                 Text("OpenDyslexic").tag("OpenDyslexic")
+                if !importedFontNames.isEmpty {
+                    Section("Imported") {
+                        ForEach(importedFontNames, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                }
             }
             Picker("Strip font", selection: $stripFont) {
                 Text("SF Pro").tag("SF Pro")
                 Text("New York").tag("New York")
                 Text("Monospaced").tag("Monospaced")
+                Text("OpenDyslexic").tag("OpenDyslexic")
+                if !importedFontNames.isEmpty {
+                    Section("Imported") {
+                        ForEach(importedFontNames, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                }
+            }
+            Button {
+                showsFontImporter = true
+            } label: {
+                Label("Import font from Files…", systemImage: "textformat")
+            }
+            Text("Imports a .ttf or .otf into the app and adds it to both font pickers. OpenDyslexic is not bundled or downloaded — import your own copy to use it; until then that choice falls back to the system font.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ForEach(importedFontNames, id: \.self) { name in
+                HStack {
+                    Text(name)
+                    Spacer()
+                    Button(role: .destructive) { removeImportedFont(name) } label: {
+                        Image(systemName: "trash")
+                    }
+                    .accessibilityLabel("Remove imported font \(name)")
+                }
             }
 
             VStack(alignment: .leading) {
@@ -323,6 +394,7 @@ struct SettingsView: View {
             Picker("Strip theme", selection: $stripTheme) {
                 Text("OLED Black").tag("oledBlack")
                 Text("Paper").tag("paper")
+                Text("Pure White").tag("pureWhite")
                 Text("Sepia").tag("sepia")
                 Text("Dim").tag("dim")
             }

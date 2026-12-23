@@ -1,3 +1,4 @@
+import CoreText
 import Foundation
 import RsvpEngine
 
@@ -255,6 +256,152 @@ public enum ThemePalette {
         case "paper", "pureWhite", "sepia": return "dim"
         default: return theme
         }
+    }
+
+    /// Every §10 theme tag, in Settings-picker order (#31: the strip
+    /// picker must offer all five too, defaulting to OLED Black).
+    public static let allThemes: [String] = ["paper", "pureWhite", "sepia", "dim", "oledBlack"]
+}
+
+// MARK: - In-app brightness (§10, #31)
+
+/// Full Page in-app brightness: a dim overlay over the reading surface —
+/// never the system brightness (§10) — and device-specific, not synced
+/// (§11 names brightness alongside strip height as a local-only setting,
+/// so callers persist it with plain @AppStorage, not the synced record).
+public enum InAppBrightness {
+    public static let minimum: Double = 0.2
+    public static let maximum: Double = 1.0
+    public static let `default`: Double = 1.0
+
+    public static func clamped(_ value: Double) -> Double {
+        guard value.isFinite else { return `default` }
+        return min(max(value, minimum), maximum)
+    }
+
+    /// Black-overlay opacity that dims a fully-bright page to `value`.
+    public static func overlayOpacity(forBrightness value: Double) -> Double {
+        1 - clamped(value)
+    }
+}
+
+// MARK: - Imported fonts (§10, #30)
+
+public enum ImportedFontError: Error, LocalizedError {
+    case unsupportedFileType
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedFileType: return "That file isn't a TrueType (.ttf) or OpenType (.otf) font."
+        }
+    }
+}
+
+/// User-imported fonts (§10 "imported fonts (Files)"): .ttf/.otf files
+/// copied into the app's Fonts directory and registered with CoreText
+/// for the process only (`CTFontManager`, `.process` scope), so the
+/// PostScript name becomes usable via `UIFont(name:)` in both readers
+/// and survives relaunch by re-registering the directory at launch.
+/// No font bytes ship with the app — OpenDyslexic can only appear here
+/// if the user imports their own legally-obtained copy via the picker.
+public enum ImportedFontStore {
+    public static let supportedExtensions: [String] = ["ttf", "otf"]
+
+    public static func isSupportedFontFile(_ url: URL) -> Bool {
+        supportedExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    /// Application Support/QuickReader/Fonts (created lazily on import).
+    public static func fontsDirectory(fileManager: FileManager = .default) -> URL {
+        let support = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fileManager.temporaryDirectory
+        return support.appendingPathComponent("QuickReader/Fonts", isDirectory: true)
+    }
+
+    public static func availableFontFiles(fileManager: FileManager = .default) -> [URL] {
+        let directory = fontsDirectory(fileManager: fileManager)
+        let files = (try? fileManager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return files.filter(isSupportedFontFile).sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// PostScript name (what `UIFont(name:)` needs) from the font file's
+    /// own descriptors; nil when CoreText can't read the file.
+    public static func postScriptName(for url: URL) -> String? {
+        let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL)
+        guard CFArrayGetCount(descriptors) > 0,
+              let first = CFArrayGetValueAtIndex(descriptors, 0) else { return nil }
+        let descriptor = unsafeBitCast(first, to: CTFontDescriptor.self)
+        let name = CTFontDescriptorCopyPostScriptName(descriptor) as String
+        return name.isEmpty ? nil : name
+    }
+
+    /// Picker tag for a font file: its PostScript name, falling back to
+    /// the filename stem for unreadable-but-copied files.
+    public static func pickerTag(for url: URL) -> String {
+        postScriptName(for: url) ?? url.deletingPathExtension().lastPathComponent
+    }
+
+    public static func availablePostScriptNames(fileManager: FileManager = .default) -> [String] {
+        availableFontFiles(fileManager: fileManager).map(pickerTag(for:)).sorted()
+    }
+
+    /// Collision-free file name inside the Fonts directory.
+    public static func uniqueFileName(_ preferred: String, existing: [String]) -> String {
+        guard existing.contains(preferred) else { return preferred }
+        let url = URL(fileURLWithPath: preferred)
+        let stem = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        var counter = 2
+        var candidate = "\(stem)-\(counter).\(ext)"
+        while existing.contains(candidate) {
+            counter += 1
+            candidate = "\(stem)-\(counter).\(ext)"
+        }
+        return candidate
+    }
+
+    /// Registers every font already in the Fonts directory (launch hook,
+    /// #30). Returns how many files registered successfully.
+    @discardableResult
+    public static func registerAllImportedFonts(fileManager: FileManager = .default) -> Int {
+        var registered = 0
+        for url in availableFontFiles(fileManager: fileManager) {
+            var error: Unmanaged<CFError>?
+            if CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error) {
+                registered += 1
+            }
+        }
+        return registered
+    }
+
+    /// Copies a picked font file into the Fonts directory, registers it
+    /// for this process, and returns its picker tag (PostScript name).
+    /// Handles the security-scoped access a Files-picked URL needs.
+    @discardableResult
+    public static func importFont(from source: URL, fileManager: FileManager = .default) throws -> String {
+        guard isSupportedFontFile(source) else { throw ImportedFontError.unsupportedFileType }
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        let directory = fontsDirectory(fileManager: fileManager)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let existing = ((try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? [])
+        let destination = directory.appendingPathComponent(uniqueFileName(source.lastPathComponent, existing: existing))
+        if fileManager.fileExists(atPath: destination.path) {
+            try fileManager.removeItem(at: destination)
+        }
+        try fileManager.copyItem(at: source, to: destination)
+        var error: Unmanaged<CFError>?
+        _ = CTFontManagerRegisterFontsForURL(destination as CFURL, .process, &error)
+        return pickerTag(for: destination)
+    }
+
+    /// Removes an imported font file (and unregisters it for this
+    /// process). The file is matched by picker tag.
+    public static func removeFont(pickerTag tag: String, fileManager: FileManager = .default) {
+        guard let url = availableFontFiles(fileManager: fileManager).first(where: { pickerTag(for: $0) == tag }) else { return }
+        var error: Unmanaged<CFError>?
+        _ = CTFontManagerUnregisterFontsForURL(url as CFURL, .process, &error)
+        try? fileManager.removeItem(at: url)
     }
 }
 

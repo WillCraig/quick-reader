@@ -37,21 +37,52 @@ public struct RsvpStripStyle: Equatable, Sendable {
     }
 }
 
+/// Named face lookup with a bold variant when a heavy weight is asked
+/// for (heading measurement at §10 must use the same bold face the
+/// renderer draws); falls back to a symbolic-trait bold, then nil.
+private func qrNamedFont(_ candidates: [String], bold: Bool, size: CGFloat) -> UIFont? {
+    for candidate in candidates where candidate.lowercased().contains("bold") == bold {
+        if let font = UIFont(name: candidate, size: size) { return font }
+    }
+    for candidate in candidates {
+        guard let font = UIFont(name: candidate, size: size) else { continue }
+        guard bold, let descriptor = font.fontDescriptor.withSymbolicTraits(.traitBold) else { return font }
+        return UIFont(descriptor: descriptor, size: size)
+    }
+    return nil
+}
+
 /// Resolves a Settings font name (§10) to a UIFont, falling back to the
 /// system font when the named face is unavailable (e.g. OpenDyslexic
-/// before font import lands). Shared by the strip and Full Page (#35).
+/// when the user hasn't imported a copy — #30; nothing is bundled or
+/// downloaded). Imported fonts arrive by their PostScript name (the
+/// default case), registered process-wide by `ImportedFontStore`.
+/// Shared by the strip and Full Page measurement/rendering (#35/#30).
 func qrFont(name: String, size: CGFloat, weight: UIFont.Weight = .regular) -> UIFont {
+    let bold = weight >= .semibold
     switch name {
+    case "SF Pro", "":
+        return UIFont.systemFont(ofSize: size, weight: weight)
     case "New York":
-        return UIFont(name: "NewYork-Regular", size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
+        return qrNamedFont(["NewYork-Regular", "NewYork-Bold"], bold: bold, size: size)
+            ?? UIFont.systemFont(ofSize: size, weight: weight)
+    case "Charter":
+        // §10 "Charter-like system serif": Charter where the OS ships it,
+        // New York as the serif fallback so the choice still differs
+        // visibly from SF Pro.
+        return qrNamedFont(["Charter", "Charter-Bold", "NewYork-Regular", "NewYork-Bold"], bold: bold, size: size)
+            ?? UIFont.systemFont(ofSize: size, weight: weight)
     case "Georgia":
-        return UIFont(name: "Georgia", size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
+        return qrNamedFont(["Georgia", "Georgia-Bold"], bold: bold, size: size)
+            ?? UIFont.systemFont(ofSize: size, weight: weight)
     case "Monospaced":
         return UIFont.monospacedSystemFont(ofSize: size, weight: weight)
     case "OpenDyslexic":
-        return UIFont(name: "OpenDyslexic", size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
-    default: // "SF Pro" and anything unknown
-        return UIFont.systemFont(ofSize: size, weight: weight)
+        return qrNamedFont(["OpenDyslexic", "OpenDyslexic-Regular", "OpenDyslexic-Bold"], bold: bold, size: size)
+            ?? UIFont.systemFont(ofSize: size, weight: weight)
+    default: // imported font PostScript name, or anything unknown
+        return qrNamedFont([name], bold: bold, size: size)
+            ?? UIFont.systemFont(ofSize: size, weight: weight)
     }
 }
 

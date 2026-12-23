@@ -464,3 +464,74 @@ struct TokenCacheBackcompatTests {
         #expect(decoded == cache)
     }
 }
+
+@Suite("Selected-font measurement (§10, #30)")
+struct SelectedFontMeasurementTests {
+    private func words(_ count: Int) -> [Token] {
+        (0..<count).map { token("measure\($0 % 7)", $0) }
+    }
+
+    @Test("Paragraph height follows the selected font (mono wraps taller than SF)")
+    func paragraphFontSensitivity() {
+        let block = ContentBlock(kind: .paragraph(words(60)), tokenRange: 0..<60)
+        let sf = BlockMeasurer.height(of: block, width: 160, fontSize: 20, maxHeight: 1000, fontName: "SF Pro")
+        let mono = BlockMeasurer.height(of: block, width: 160, fontSize: 20, maxHeight: 1000, fontName: "Monospaced")
+        #expect(mono > sf)
+        // Default parameter is the pre-#30 SF behaviour (call-site compat).
+        #expect(BlockMeasurer.height(of: block, width: 160, fontSize: 20, maxHeight: 1000) == sf)
+    }
+
+    @Test("Heading measurement uses the selected font at bold weight")
+    func headingFontSensitivity() {
+        let block = ContentBlock(kind: .heading(words(24)), tokenRange: 0..<24)
+        let sf = BlockMeasurer.height(of: block, width: 160, fontSize: 18, maxHeight: 1000, fontName: "SF Pro")
+        let mono = BlockMeasurer.height(of: block, width: 160, fontSize: 18, maxHeight: 1000, fontName: "Monospaced")
+        #expect(mono > sf)
+        #expect(qrFont(name: "SF Pro", size: 20, weight: .bold).pointSize == 20)
+    }
+
+    @Test("Verse honours the selected font; code stays monospaced regardless")
+    func verseFontSensitivity() {
+        let lines = [words(12), words(12)]
+        let verse = ContentBlock(kind: .verse(kind: "verse", lines: lines), tokenRange: 0..<24)
+        let sf = BlockMeasurer.height(of: verse, width: 150, fontSize: 18, maxHeight: 1000, fontName: "SF Pro")
+        let mono = BlockMeasurer.height(of: verse, width: 150, fontSize: 18, maxHeight: 1000, fontName: "Monospaced")
+        #expect(mono > sf)
+        let code = ContentBlock(kind: .verse(kind: "code", lines: lines), tokenRange: 0..<24)
+        let codeSF = BlockMeasurer.height(of: code, width: 150, fontSize: 18, maxHeight: 1000, fontName: "SF Pro")
+        let codeGeo = BlockMeasurer.height(of: code, width: 150, fontSize: 18, maxHeight: 1000, fontName: "Georgia")
+        #expect(codeSF == codeGeo)
+    }
+
+    @Test("Table cell height follows the selected font")
+    func tableFontSensitivity() {
+        let rows = [["alpha beta gamma delta epsilon zeta", "one two three four five six seven"]]
+        let sf = BlockMeasurer.tableHeight(rows: rows, width: 240, fontSize: 17, fontName: "SF Pro")
+        let mono = BlockMeasurer.tableHeight(rows: rows, width: 240, fontSize: 17, fontName: "Monospaced")
+        #expect(mono > sf)
+    }
+
+    @Test("Fragmentation in a wide font needs at least as many fragments, all fitting")
+    func fragmentationFontSensitivity() {
+        let many = (0..<300).map { token("word\($0)", $0, paragraphStart: $0 == 0) }
+        let block = ContentBlock(kind: .paragraph(many), tokenRange: 0..<300)
+        let sfFragments = BlockPaginator.fragment([block], width: 260, fontSize: 19, pageHeight: 240, fontName: "SF Pro")
+        let monoFragments = BlockPaginator.fragment([block], width: 260, fontSize: 19, pageHeight: 240, fontName: "Monospaced")
+        #expect(monoFragments.count >= sfFragments.count)
+        for fragment in monoFragments {
+            let height = BlockMeasurer.height(of: fragment, width: 260, fontSize: 19, maxHeight: 240, fontName: "Monospaced")
+            #expect(height <= 240 + 40)
+        }
+        let flattened = monoFragments.flatMap { fragment -> [Token] in
+            if case .paragraph(let tokens) = fragment.kind { return tokens }
+            return []
+        }
+        #expect(flattened.map(\.tokenIndex) == Array(0..<300))
+    }
+
+    @Test("Unknown/imported-missing font names fall back to a sized system font")
+    func unknownFontFallback() {
+        #expect(qrFont(name: "NoSuchImportedFaceXYZ", size: 22).pointSize == 22)
+        #expect(qrFont(name: "OpenDyslexic", size: 22).pointSize == 22)
+    }
+}

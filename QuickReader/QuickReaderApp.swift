@@ -21,6 +21,11 @@ struct QuickReaderApp: App {
     let modelContainer: ModelContainer
 
     init() {
+        // --- fonts-themes #30 delimited hook: imported fonts ---
+        // Re-register user-imported fonts (process scope) from the
+        // Fonts directory so picker choices survive relaunch (§10).
+        _ = ImportedFontStore.registerAllImportedFonts()
+        // --- End fonts-themes #30 delimited hook ---
         do {
             modelContainer = try ModelContainerFactory.makeForLaunch().container
         } catch {
