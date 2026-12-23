@@ -9,6 +9,7 @@ import SwiftData
 struct BookSheetView: View {
     let book: Book
     @State private var showsReader = false
+    @State private var showsPerBookSettings = false
 
     var body: some View {
         List {
@@ -99,6 +100,16 @@ struct BookSheetView: View {
                 .listRowSeparator(.hidden)
             }
 
+            // Per-book settings (§3/§10–§11, #29): additive hook into the
+            // sheet UI owned here; the sheet itself is PerBookSettingsView.
+            Section("Reading Settings") {
+                Button {
+                    showsPerBookSettings = true
+                } label: {
+                    Label("Per-book settings…", systemImage: "slider.horizontal.3")
+                }
+            }
+
             Section("Chapters") {
                 if (book.chapters ?? []).isEmpty {
                     Text("No chapter list yet — TOC arrives with ingestion (SPEC §7).")
@@ -131,6 +142,11 @@ struct BookSheetView: View {
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(isPresented: $showsReader) {
             ReaderView(book: book)
+        }
+        .sheet(isPresented: $showsPerBookSettings) {
+            NavigationStack {
+                PerBookSettingsView(book: book)
+            }
         }
     }
 }

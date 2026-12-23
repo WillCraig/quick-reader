@@ -1,0 +1,283 @@
+import RsvpEngine
+import SwiftData
+import SwiftUI
+
+/// Per-book settings sheet (SPEC §3 Book Sheet, §10–§11; #29): every
+/// control is an override over the global Settings value — toggle off (or
+/// Reset all) leaves the field nil, which means "use global default"
+/// everywhere, including ReaderView's live resolution. Speed, chunk size,
+/// preview trail, fonts sizes and themes bind straight to the existing
+/// `BookSettings` fields; pacing (§23) binds the `pacingConfigJSON`
+/// override added in RUN 2. Saved on Done (also synced with the book via
+/// SwiftData/CloudKit, §9); ReaderView reads the result on next open/play.
+struct PerBookSettingsView: View {
+    let book: Book
+
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.dismiss) private var dismiss
+
+    // Global values (captions + starting points for a fresh override).
+    @AppStorage("defaultWPM") private var globalDefaultWPM = 450
+    @AppStorage("chunkSize") private var globalChunkSize = 1
+    @AppStorage("previewTrailLength") private var globalTrailLength = 4
+    @AppStorage("pageFontSize") private var globalPageFontSize = 17.0
+    @AppStorage("stripFontSize") private var globalStripFontSize = 34.0
+    @AppStorage("pageTheme") private var globalPageTheme = "paper"
+    @AppStorage("stripTheme") private var globalStripTheme = "oledBlack"
+    @AppStorage("perBookSpeedMemory") private var perBookSpeedMemory = true
+
+    // Override state (nil = global). Seeded from the stored BookSettings.
+    @State private var overrideWPM: Int?
+    @State private var chunkSize: Int?
+    @State private var trailLength: Int?
+    @State private var pageTheme: String?
+    @State private var stripTheme: String?
+    @State private var pageFontSize: Double?
+    @State private var stripFontSize: Double?
+    @State private var pacingJSON: String?
+    @State private var showsPacingEditor = false
+
+    init(book: Book) {
+        self.book = book
+        let settings = book.settings
+        _overrideWPM = State(initialValue: settings?.overrideWPM)
+        _chunkSize = State(initialValue: settings?.chunkSize)
+        _trailLength = State(initialValue: settings?.previewTrailLength)
+        _pageTheme = State(initialValue: settings?.pageThemeRaw)
+        _stripTheme = State(initialValue: settings?.stripThemeRaw)
+        _pageFontSize = State(initialValue: settings?.pageFontSize)
+        _stripFontSize = State(initialValue: settings?.stripFontSize)
+        _pacingJSON = State(initialValue: settings?.pacingConfigJSON)
+    }
+
+    var body: some View {
+        Form {
+            Section("Speed") {
+                Toggle("Override speed for this book", isOn: customSpeed)
+                if overrideWPM != nil {
+                    VStack(alignment: .leading) {
+                        HStack {
+                            Text("Speed")
+                            Spacer()
+                            Text("\(overrideWPM ?? globalDefaultWPM) wpm").foregroundStyle(.secondary)
+                        }
+                        Slider(value: speedBinding, in: 100...1000, step: 10)
+                    }
+                }
+                Text(perBookSpeedMemory
+                    ? "Global default is \(globalDefaultWPM) wpm. Changes while reading also land here when per-book speed memory is on."
+                    : "Per-book speed memory is off in Settings (§11), so a stored override speed is not used.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("RSVP") {
+                Toggle("Override chunk size", isOn: customChunk)
+                if chunkSize != nil {
+                    Picker("Chunk size", selection: chunkBinding) {
+                        Text("1 word").tag(1)
+                        Text("2 words").tag(2)
+                        Text("3 words").tag(3)
+                    }
+                }
+                Toggle("Override preview trail", isOn: customTrail)
+                if trailLength != nil {
+                    Picker("Preview trail", selection: trailBinding) {
+                        ForEach(0...6, id: \.self) { count in
+                            Text(count == 0 ? "Off (classic single word)" : "\(count) words").tag(count)
+                        }
+                    }
+                }
+                Text("Global: \(globalChunkSize) word chunk, \(globalTrailLength)-word trail.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Pacing") {
+                Toggle("Override pacing for this book", isOn: customPacing)
+                if pacingJSON != nil {
+                    if let config = PacingSettings.decode(pacingJSON) {
+                        Text(config.smartPacing
+                            ? "Smart Pacing on\(config.rampInEnabled ? ", ramp-in on" : "") — custom multipliers (§4.3)."
+                            : "Smart Pacing off for this book (metronome).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("Edit pacing for this book…") { showsPacingEditor = true }
+                }
+                Text("Off = the global Advanced Pacing values from Settings (§4.3/§23).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Appearance") {
+                Toggle("Override page font size", isOn: customPageFontSize)
+                if pageFontSize != nil {
+                    VStack(alignment: .leading) {
+                        HStack {
+                            Text("Page font size")
+                            Spacer()
+                            Text("\(Int(pageFontSize ?? globalPageFontSize)) pt").foregroundStyle(.secondary)
+                        }
+                        Slider(value: pageFontSizeBinding, in: 12...28, step: 1)
+                    }
+                }
+                Toggle("Override strip font size", isOn: customStripFontSize)
+                if stripFontSize != nil {
+                    VStack(alignment: .leading) {
+                        HStack {
+                            Text("Strip font size")
+                            Spacer()
+                            Text("\(Int(stripFontSize ?? globalStripFontSize)) pt").foregroundStyle(.secondary)
+                        }
+                        Slider(value: stripFontSizeBinding, in: 20...64, step: 1)
+                    }
+                }
+                Toggle("Override page theme", isOn: customPageTheme)
+                if pageTheme != nil {
+                    Picker("Page theme", selection: pageThemeBinding) {
+                        Text("Paper").tag("paper")
+                        Text("Pure White").tag("pureWhite")
+                        Text("Sepia").tag("sepia")
+                        Text("Dim").tag("dim")
+                        Text("OLED Black").tag("oledBlack")
+                    }
+                }
+                Toggle("Override strip theme", isOn: customStripTheme)
+                if stripTheme != nil {
+                    Picker("Strip theme", selection: stripThemeBinding) {
+                        Text("OLED Black").tag("oledBlack")
+                        Text("Paper").tag("paper")
+                        Text("Sepia").tag("sepia")
+                        Text("Dim").tag("dim")
+                    }
+                }
+                Text("Global: page \(globalPageTheme), strip \(globalStripTheme), page \(Int(globalPageFontSize)) pt, strip \(Int(globalStripFontSize)) pt.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Button("Reset all overrides to global defaults", role: .destructive) {
+                    overrideWPM = nil
+                    chunkSize = nil
+                    trailLength = nil
+                    pageTheme = nil
+                    stripTheme = nil
+                    pageFontSize = nil
+                    stripFontSize = nil
+                    pacingJSON = nil
+                }
+                Text("Reset takes effect when you tap Done.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Book Settings")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") {
+                    apply()
+                    dismiss()
+                }
+            }
+        }
+        .sheet(isPresented: $showsPacingEditor) {
+            PacingEditorView(config: pacingBinding)
+        }
+    }
+
+    /// Writes the override state onto the book's `BookSettings` (created
+    /// only when something is actually overridden). All-nil clears every
+    /// field back to "use global".
+    private func apply() {
+        let hasOverrides = overrideWPM != nil || chunkSize != nil || trailLength != nil
+            || pageTheme != nil || stripTheme != nil || pageFontSize != nil
+            || stripFontSize != nil || pacingJSON != nil
+        guard hasOverrides || book.settings != nil else { return }
+        let settings = book.settings ?? {
+            let created = BookSettings()
+            created.book = book
+            book.settings = created
+            modelContext.insert(created)
+            return created
+        }()
+        settings.overrideWPM = overrideWPM
+        settings.chunkSize = chunkSize
+        settings.previewTrailLength = trailLength
+        settings.pageThemeRaw = pageTheme
+        settings.stripThemeRaw = stripTheme
+        settings.pageFontSize = pageFontSize
+        settings.stripFontSize = stripFontSize
+        settings.pacingConfigJSON = pacingJSON
+        try? modelContext.save()
+    }
+
+    // MARK: - Bindings (override toggles seed from the current global value)
+
+    private var customSpeed: Binding<Bool> {
+        Binding(get: { overrideWPM != nil }, set: { overrideWPM = $0 ? globalDefaultWPM : nil })
+    }
+    private var speedBinding: Binding<Double> {
+        Binding(get: { Double(overrideWPM ?? globalDefaultWPM) }, set: { overrideWPM = Int($0) })
+    }
+
+    private var customChunk: Binding<Bool> {
+        Binding(get: { chunkSize != nil }, set: { chunkSize = $0 ? globalChunkSize : nil })
+    }
+    private var chunkBinding: Binding<Int> {
+        Binding(get: { chunkSize ?? globalChunkSize }, set: { chunkSize = $0 })
+    }
+
+    private var customTrail: Binding<Bool> {
+        Binding(get: { trailLength != nil }, set: { trailLength = $0 ? globalTrailLength : nil })
+    }
+    private var trailBinding: Binding<Int> {
+        Binding(get: { trailLength ?? globalTrailLength }, set: { trailLength = $0 })
+    }
+
+    private var customPacing: Binding<Bool> {
+        Binding(
+            get: { pacingJSON != nil },
+            set: { pacingJSON = $0 ? PacingSettings.encode(PacingSettings.globalConfig()) : nil }
+        )
+    }
+    private var pacingBinding: Binding<PacingConfig> {
+        Binding(
+            get: { PacingSettings.decode(pacingJSON) ?? PacingSettings.globalConfig() },
+            set: { pacingJSON = PacingSettings.encode($0) }
+        )
+    }
+
+    private var customPageFontSize: Binding<Bool> {
+        Binding(get: { pageFontSize != nil }, set: { pageFontSize = $0 ? globalPageFontSize : nil })
+    }
+    private var pageFontSizeBinding: Binding<Double> {
+        Binding(get: { pageFontSize ?? globalPageFontSize }, set: { pageFontSize = $0 })
+    }
+
+    private var customStripFontSize: Binding<Bool> {
+        Binding(get: { stripFontSize != nil }, set: { stripFontSize = $0 ? globalStripFontSize : nil })
+    }
+    private var stripFontSizeBinding: Binding<Double> {
+        Binding(get: { stripFontSize ?? globalStripFontSize }, set: { stripFontSize = $0 })
+    }
+
+    private var customPageTheme: Binding<Bool> {
+        Binding(get: { pageTheme != nil }, set: { pageTheme = $0 ? globalPageTheme : nil })
+    }
+    private var pageThemeBinding: Binding<String> {
+        Binding(get: { pageTheme ?? globalPageTheme }, set: { pageTheme = $0 })
+    }
+
+    private var customStripTheme: Binding<Bool> {
+        Binding(get: { stripTheme != nil }, set: { stripTheme = $0 ? globalStripTheme : nil })
+    }
+    private var stripThemeBinding: Binding<String> {
+        Binding(get: { stripTheme ?? globalStripTheme }, set: { stripTheme = $0 })
+    }
+}

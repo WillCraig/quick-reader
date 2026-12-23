@@ -18,21 +18,44 @@ private let rsvpSignposter = OSSignposter(subsystem: "com.willcraig.QuickReader"
 
 public struct RsvpStripStyle: Equatable, Sendable {
     public var fontSize: CGFloat
+    /// Strip font choice (§10/§11 "strip font"); "SF Pro" = system semibold.
+    public var fontName: String
     public var orpColorHex: String // "" = no color (theme text color)
     public var orpBold: Bool
     public var orpUnderline: Bool
     public var trailLength: Int
     public var textColorHex: String
+    /// Strip theme background (§10); default OLED Black.
+    public var backgroundHex: String
 
-    public init(fontSize: CGFloat = 34, orpColorHex: String = "#FF3B30", orpBold: Bool = false,
-                orpUnderline: Bool = false, trailLength: Int = 4, textColorHex: String = "#FFFFFF") {
-        self.fontSize = fontSize; self.orpColorHex = orpColorHex
+    public init(fontSize: CGFloat = 34, fontName: String = "SF Pro", orpColorHex: String = "#FF3B30", orpBold: Bool = false,
+                orpUnderline: Bool = false, trailLength: Int = 4, textColorHex: String = "#FFFFFF", backgroundHex: String = "#000000") {
+        self.fontSize = fontSize; self.fontName = fontName; self.orpColorHex = orpColorHex
         self.orpBold = orpBold; self.orpUnderline = orpUnderline
         self.trailLength = trailLength; self.textColorHex = textColorHex
+        self.backgroundHex = backgroundHex
     }
 }
 
-private func uiColor(hex: String, fallback: UIColor) -> UIColor {
+/// Resolves a Settings font name (§10) to a UIFont, falling back to the
+/// system font when the named face is unavailable (e.g. OpenDyslexic
+/// before font import lands). Shared by the strip and Full Page (#35).
+func qrFont(name: String, size: CGFloat, weight: UIFont.Weight = .regular) -> UIFont {
+    switch name {
+    case "New York":
+        return UIFont(name: "NewYork-Regular", size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
+    case "Georgia":
+        return UIFont(name: "Georgia", size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
+    case "Monospaced":
+        return UIFont.monospacedSystemFont(ofSize: size, weight: weight)
+    case "OpenDyslexic":
+        return UIFont(name: "OpenDyslexic", size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
+    default: // "SF Pro" and anything unknown
+        return UIFont.systemFont(ofSize: size, weight: weight)
+    }
+}
+
+func uiColor(hex: String, fallback: UIColor) -> UIColor {
     let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
     guard cleaned.count == 6, let value = UInt32(cleaned, radix: 16) else { return fallback }
     return UIColor(
@@ -136,7 +159,7 @@ final class RsvpStripUIView: UIView {
     private var lastFrameID = ""
 
     private struct CacheKey: Hashable {
-        var text: String; var size: CGFloat; var hex: String; var bold: Bool; var underline: Bool; var isORP: Bool
+        var text: String; var size: CGFloat; var fontName: String; var hex: String; var bold: Bool; var underline: Bool; var isORP: Bool
     }
     private var cache: [CacheKey: ShapedWord] = [:]
     private var layerPool: [CALayer] = [] // CTLine-backed layers available for reuse
@@ -220,12 +243,12 @@ final class RsvpStripUIView: UIView {
     }
 
     private func font(scale: CGFloat = 1) -> UIFont {
-        UIFont.systemFont(ofSize: style.fontSize * scale, weight: .semibold)
+        qrFont(name: style.fontName, size: style.fontSize * scale, weight: .semibold)
     }
 
     private func shaped(text: String, isORP: Bool, scale: CGFloat = 1) -> ShapedWord {
         let size = font(scale: scale).pointSize
-        let key = CacheKey(text: text, size: size, hex: style.orpColorHex, bold: style.orpBold, underline: style.orpUnderline, isORP: isORP)
+        let key = CacheKey(text: text, size: size, fontName: style.fontName, hex: style.orpColorHex, bold: style.orpBold, underline: style.orpUnderline, isORP: isORP)
         if let cached = cache[key] { return cached }
         let orpColor = style.orpColorHex.isEmpty ? uiColor(hex: style.textColorHex, fallback: .white) : uiColor(hex: style.orpColorHex, fallback: .systemRed)
         let word = WordShaper.shape(
@@ -264,16 +287,17 @@ final class RsvpStripUIView: UIView {
         }
         tickTop.path = tickPath(centerY: height * 0.28)
         tickBottom.path = tickPath(centerY: height * 0.72)
+        let themeTextColor = uiColor(hex: style.textColorHex, fallback: .white)
         for tick in [tickTop, tickBottom] {
-            tick.strokeColor = UIColor.white.withAlphaComponent(0.7).cgColor
+            tick.strokeColor = themeTextColor.withAlphaComponent(0.7).cgColor
             tick.lineWidth = 1.5
             if !isPlaying { tick.opacity = 0.7 }
         }
         // Title card
         titleLayer.frame = bounds.insetBy(dx: 16, dy: 0)
         titleLayer.string = chapterTitle
-        titleLayer.font = UIFont.systemFont(ofSize: max(20, style.fontSize * 0.7), weight: .semibold)
-        titleLayer.foregroundColor = UIColor.white.cgColor
+        titleLayer.font = qrFont(name: style.fontName, size: max(20, style.fontSize * 0.7), weight: .semibold)
+        titleLayer.foregroundColor = themeTextColor.cgColor
         titleLayer.alignmentMode = .center
         // Clean previous word/trail layers
         wordLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
@@ -428,6 +452,7 @@ struct RsvpStripView: UIViewRepresentable {
     }
 
     private func apply(to view: RsvpStripUIView) {
+        view.backgroundColor = uiColor(hex: style.backgroundHex, fallback: .black)
         // Frame/title-card duration changes also reset the deadline, so a
         // pacing or title-card edit lands on the current word, not the next
         // one (§11 live effect; audit #35).

@@ -34,6 +34,7 @@ struct ReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     // Settings (§11) via @AppStorage, same keys as SettingsView.
     @AppStorage("defaultWPM") private var defaultWPM = 450
@@ -48,6 +49,12 @@ struct ReaderView: View {
     @AppStorage("titleCardDuration") private var titleCardDuration = 1.2
     @AppStorage("stripFontSize") private var stripFontSize = 34.0
     @AppStorage("pageFontSize") private var pageFontSize = 17.0
+    @AppStorage("perBookSpeedMemory") private var perBookSpeedMemory = true
+    @AppStorage("pageFont") private var pageFont = "New York"
+    @AppStorage("stripFont") private var stripFont = "SF Pro"
+    @AppStorage("pageTheme") private var pageTheme = "paper"
+    @AppStorage("stripTheme") private var stripTheme = "oledBlack"
+    @AppStorage("autoSwitchDark") private var autoSwitchDark = false
     @AppStorage("keepScreenAwake") private var keepScreenAwake = true
     @AppStorage("paginationMode") private var paginationMode = "paginated"
     @AppStorage("lastReaderMode") private var lastReaderMode = "rsvp"
@@ -91,7 +98,40 @@ struct ReaderView: View {
 
     // MARK: Derived
 
-    private var chunkSize: Int { Chunker.normalizedChunkSize(chunkSizeSetting) }
+    // Effective settings (§29): BookSettings override wins, nil → global
+    // @AppStorage. Recomputed on access, so per-book edits apply live.
+    private var chunkSize: Int {
+        Chunker.normalizedChunkSize(SettingsResolver.resolve(book.settings?.chunkSize, chunkSizeSetting))
+    }
+    private var effectiveTrailLength: Int {
+        SettingsResolver.resolve(book.settings?.previewTrailLength, previewTrailLength)
+    }
+    private var effectivePageFontSize: Double {
+        SettingsResolver.resolve(book.settings?.pageFontSize, pageFontSize)
+    }
+    private var effectiveStripFontSize: Double {
+        SettingsResolver.resolve(book.settings?.stripFontSize, stripFontSize)
+    }
+    private var effectivePageTheme: String {
+        ThemePalette.effectiveTheme(
+            SettingsResolver.resolve(book.settings?.pageThemeRaw, pageTheme),
+            autoSwitchDark: autoSwitchDark, systemDark: colorScheme == .dark
+        )
+    }
+    private var effectiveStripTheme: String {
+        ThemePalette.effectiveTheme(
+            SettingsResolver.resolve(book.settings?.stripThemeRaw, stripTheme),
+            autoSwitchDark: autoSwitchDark, systemDark: colorScheme == .dark
+        )
+    }
+    /// Opening speed for this book (§11 memory toggle honored both ways).
+    private var effectiveInitialWPM: Int {
+        SettingsResolver.speed(
+            memoryEnabled: perBookSpeedMemory,
+            overrideWPM: book.settings?.overrideWPM,
+            globalWPM: defaultWPM
+        )
+    }
     /// Effective §4.3 config (§23/#29): the book's pacing override JSON when
     /// set, else the persisted global config (`PacingSettings`). Rebuilt on
     /// every access and `computeDuration` re-reads it per frame, so pacing
@@ -118,9 +158,13 @@ struct ReaderView: View {
         SentencePeekModel.peek(in: currentChapterTokens, around: position.tokenIndex)
     }
     private var stripStyle: RsvpStripStyle {
-        RsvpStripStyle(fontSize: CGFloat(stripFontSize), orpColorHex: orpColorHex,
-                       orpBold: orpBold, orpUnderline: orpUnderline,
-                       trailLength: previewTrailLength, textColorHex: "#FFFFFF")
+        let palette = ThemePalette.palette(for: effectiveStripTheme)
+        return RsvpStripStyle(
+            fontSize: CGFloat(effectiveStripFontSize), fontName: stripFont,
+            orpColorHex: orpColorHex, orpBold: orpBold, orpUnderline: orpUnderline,
+            trailLength: effectiveTrailLength, textColorHex: palette.textHex,
+            backgroundHex: palette.backgroundHex
+        )
     }
 
     private func cursorAt(_ pos: BookPosition) -> RsvpCursor {
@@ -314,7 +358,10 @@ struct ReaderView: View {
                                                    tableMarkers: tableRefs, chapterIndex: position.chapterIndex),
                     chapterTitles: chapterTitles.isEmpty ? chapters.indices.map { "Chapter \($0 + 1)" } : chapterTitles,
                     chapterIndex: position.chapterIndex,
-                    fontSize: CGFloat(pageFontSize),
+                    fontSize: CGFloat(effectivePageFontSize),
+                    fontName: pageFont,
+                    backgroundHex: ThemePalette.palette(for: effectivePageTheme).backgroundHex,
+                    textColorHex: ThemePalette.palette(for: effectivePageTheme).textHex,
                     isPaginated: paginationMode == "paginated",
                     highlightToken: highlightToken,
                     onPositionChange: { token in firstVisibleToken = token },
@@ -341,7 +388,7 @@ struct ReaderView: View {
                     chapterIndex: position.chapterIndex,
                     startTokenIndex: teleStartToken,
                     wpm: pacer.wpm,
-                    fontSize: CGFloat(pageFontSize) + 4,
+                    fontSize: CGFloat(effectivePageFontSize) + 4,
                     onPositionApprox: { pos in setPosition(pos) }
                 )
                 .id("tele-\(position.chapterIndex)-\(teleStartToken)")
@@ -376,9 +423,8 @@ struct ReaderView: View {
                 showsControls = true
             },
             onPinchFont: { delta in
-                let base = CGFloat(stripFontSize)
-                let next = min(72, max(16, base * delta))
-                stripFontSize = Double(next.rounded())
+                let next = min(72, max(16, CGFloat(effectiveStripFontSize) * delta))
+                setStripFontSize(next)
             },
             onShowControls: {
                 showsControls = true
@@ -440,7 +486,7 @@ struct ReaderView: View {
 
     private func loadBook() async {
         if loaded { return }
-        pacer = SessionPacer(wpm: defaultWPM, config: pacingConfig)
+        pacer = SessionPacer(wpm: effectiveInitialWPM, config: pacingConfig)
         if book.isPdfPageMode {
             loaded = true
             return
@@ -483,7 +529,7 @@ struct ReaderView: View {
         position = normalized
         firstVisibleToken = normalized.tokenIndex
         teleStartToken = normalized.tokenIndex
-        pacer = SessionPacer(wpm: pacer.wpm == 0 ? defaultWPM : pacer.wpm, config: pacingConfig)
+        pacer = SessionPacer(wpm: pacer.wpm == 0 ? effectiveInitialWPM : pacer.wpm, config: pacingConfig)
         frameDuration = computeDuration(at: normalized)
     }
 
@@ -628,7 +674,35 @@ struct ReaderView: View {
     private func setWpm(_ value: Int, flash: Bool = true) {
         let snapped = Pacing.snappedWpm(value)
         pacer.wpm = snapped
+        // §11 per-book speed memory: persist the chosen speed on this book
+        // (and only then — the toggle off means global default always wins).
+        if perBookSpeedMemory {
+            ensureBookSettings().overrideWPM = snapped
+            try? modelContext.save()
+        }
         if flash { flashSpeed(snapped) }
+    }
+
+    /// The book's settings record, created on first write (§29).
+    private func ensureBookSettings() -> BookSettings {
+        if let existing = book.settings { return existing }
+        let created = BookSettings()
+        created.book = book
+        book.settings = created
+        modelContext.insert(created)
+        return created
+    }
+
+    /// Pinch / ⌘± strip size (§4.4): writes the per-book override when one
+    /// is in effect, otherwise the global strip size as before.
+    private func setStripFontSize(_ points: CGFloat) {
+        let value = Double(points.rounded())
+        if book.settings?.stripFontSize != nil {
+            ensureBookSettings().stripFontSize = value
+            try? modelContext.save()
+        } else {
+            stripFontSize = value
+        }
     }
 
     private func changeSpeed(by delta: Int) {
@@ -696,10 +770,10 @@ struct ReaderView: View {
             peekButtonTapped(); return .handled
         }
         if press.key == KeyEquivalent("+"), press.modifiers.contains(.command) {
-            stripFontSize = min(72, stripFontSize + 2); return .handled
+            setStripFontSize(min(72, CGFloat(effectiveStripFontSize) + 2)); return .handled
         }
         if press.key == KeyEquivalent("-"), press.modifiers.contains(.command) {
-            stripFontSize = max(16, stripFontSize - 2); return .handled
+            setStripFontSize(max(16, CGFloat(effectiveStripFontSize) - 2)); return .handled
         }
         switch press.key {
         case .upArrow:

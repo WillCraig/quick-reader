@@ -70,6 +70,10 @@ struct FullPageTextView: UIViewRepresentable {
     var highlightTokenIndex: Int?
     var targetTokenIndex: Int? // scroll to this token on appear/change
     var fontSize: CGFloat
+    /// §10/§11 page font + theme colors (defaults = previous hardcoding).
+    var fontName: String = "SF Pro"
+    var backgroundHex: String = ""
+    var textColorHex: String = ""
     var isPaginated: Bool
     var onFirstVisibleToken: (Int) -> Void
     var onFootnote: (String) -> Void
@@ -97,17 +101,18 @@ struct FullPageTextView: UIViewRepresentable {
     }
 
     private func apply(to textView: UITextView, coordinator: Coordinator) {
-        let signature = "\(content.built.text.hashValue)|\(highlightTokenIndex ?? -1)|\(Int(fontSize))|\(content.tokens.count)"
+        let signature = "\(content.built.text.hashValue)|\(highlightTokenIndex ?? -1)|\(Int(fontSize))|\(content.tokens.count)|\(fontName)|\(backgroundHex)|\(textColorHex)"
         if coordinator.appliedSignature != signature {
             coordinator.appliedSignature = signature
             coordinator.appliedContent = content
-            let font = UIFont.systemFont(ofSize: fontSize)
+            let font = qrFont(name: fontName, size: fontSize)
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineSpacing = fontSize * 0.35
             paragraph.paragraphSpacing = fontSize * 0.7
             let attributed = NSMutableAttributedString(string: content.built.text)
             attributed.addAttribute(.font, value: font, range: NSRange(location: 0, length: (content.built.text as NSString).length))
-            attributed.addAttribute(.foregroundColor, value: UIColor.label, range: NSRange(location: 0, length: (content.built.text as NSString).length))
+            let textColor = textColorHex.isEmpty ? UIColor.label : uiColor(hex: textColorHex, fallback: .label)
+            attributed.addAttribute(.foregroundColor, value: textColor, range: NSRange(location: 0, length: (content.built.text as NSString).length))
             attributed.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: (content.built.text as NSString).length))
             // Italic/bold runs from tokens (§4.2 emphasis preserved for Full Page)
             let nsText = content.built.text as NSString
@@ -123,13 +128,16 @@ struct FullPageTextView: UIViewRepresentable {
                 }
             }
             // Heading tokens larger (§4.2)
+            let headingFont = font.fontDescriptor.withSymbolicTraits(.traitBold)
+                .map { UIFont(descriptor: $0, size: fontSize * 1.4) }
+                ?? UIFont.systemFont(ofSize: fontSize * 1.4, weight: .bold)
             for token in content.tokens where token.isHeading {
                 guard let range = content.characterRange(ofToken: token.tokenIndex) else { continue }
-                attributed.addAttribute(.font, value: UIFont.systemFont(ofSize: fontSize * 1.4, weight: .bold),
+                attributed.addAttribute(.font, value: headingFont,
                                         range: NSRange(location: range.lowerBound, length: range.upperBound - range.lowerBound))
             }
             textView.attributedText = attributed
-            textView.backgroundColor = .systemBackground
+            textView.backgroundColor = backgroundHex.isEmpty ? .systemBackground : uiColor(hex: backgroundHex, fallback: .systemBackground)
         }
         // Highlight current token briefly (§5 double-tap-in opens highlighted)
         if let highlightTokenIndex, coordinator.lastHighlightToken != highlightTokenIndex,
@@ -230,6 +238,10 @@ struct FullPageReaderView: View {
     var chapterTitles: [String]
     var chapterIndex: Int
     var fontSize: CGFloat
+    /// §10/§11 page font + theme (defaults = previous system look).
+    var fontName: String = "SF Pro"
+    var backgroundHex: String = ""
+    var textColorHex: String = ""
     var isPaginated: Bool
     var highlightToken: Int?
     var onPositionChange: (Int) -> Void // tokenIndex within chapter
@@ -253,6 +265,9 @@ struct FullPageReaderView: View {
                 highlightTokenIndex: highlightToken,
                 targetTokenIndex: targetToken ?? (highlightToken != nil ? highlightToken : nil),
                 fontSize: fontSize,
+                fontName: fontName,
+                backgroundHex: backgroundHex,
+                textColorHex: textColorHex,
                 isPaginated: isPaginated,
                 onFirstVisibleToken: { firstVisibleToken = $0; onPositionChange($0) },
                 onFootnote: { footnoteText = $0 },
