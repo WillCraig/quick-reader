@@ -77,15 +77,19 @@
       "name": "Scanned-page PDF (Path B + OCR)",
       "source": "generated",
       "licenseBasis": "Generated at test time; contains no third-party material.",
-      "expectedChapters": null,
-      "expectedWordCountRange": null,
-      "knownSentence": null,
+      "expectedChapters": 1,
+      "expectedWordCountRange": [406, 414],
+      "knownSentence": {
+        "text": "The old lighthouse stood above the harbour where the fishing boats gathered each morning in all weathers.",
+        "chapterIndex": 0,
+        "tokenIndex": 0
+      },
       "importTimeBudgetSec": 3.0,
-      "generatedBy": "PdfIngestionTests.makePDF (blank pages, no text layer) + PdfAcceptanceTests manifest cross-check",
+      "generatedBy": "scripts/generate_scanned_fixture.swift (original prose rendered to page images, JPEG-re-encoded, embedded as an image-only PDF written outside the repo, plus ground-truth sidecar) + PdfIngestionTests.testLocalScannedFixtureOCRQuality (env-guarded by QR_SCANNED_FIXTURE_PDF); blank-page Path B leg in PdfIngestionTests.makePDF + PdfAcceptanceTests",
       "generatedAtTestTime": true,
       "standIn": null,
-      "status": "manual",
-      "notes": "SPEC §13 fixture 5. Path B classification, page rendering, and OCR badging are automated in PdfIngestionTests; expectedChapters/word counts are null because Path B has no token stream until the user runs OCR. OCR quality on a real scan is a manual device check (ACCEPTANCE.md §17)."
+      "status": "measured",
+      "notes": "SPEC §13 fixture 5. Path B classification, page rendering, and OCR badging are automated in PdfIngestionTests. Measured 2026-12-22 (M1 Max Mac, debug) on the locally generated image-only fixture (3 pages, no text layer, 410 ground-truth words): classification pageModeScanned with book-sheet line 'Scanned · 3 pages — page view, OCR not run'; rendering OK; makeReadable produced an OCR-badged stream ('OCR · 3 pages → 1 chapter', isOCR=true, per-page confidences 1.0) with word recall/precision 409/410 (99.8%, case/punctuation-folded multiset match). expectedWordCountRange is the 410-word ground truth ±1%; expectedChapters=1 is the no-outline fallback chapter. The generated pages are clean (~216 dpi, JPEG artifacts only): degraded real-world scans and the on-device leg remain manual (ACCEPTANCE.md §17.7). Reproduce: swift scripts/generate_scanned_fixture.swift <outside-repo.pdf>, then QR_SCANNED_FIXTURE_PDF=<outside-repo.pdf> swift test --package-path Packages/PdfIngestion --filter testLocalScannedFixtureOCRQuality. No PDF bytes or page images are ever committed."
     },
     {
       "id": "synthetic-novel-520-page-epub",

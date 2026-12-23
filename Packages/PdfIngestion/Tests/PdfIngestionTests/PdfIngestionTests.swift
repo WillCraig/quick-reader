@@ -632,6 +632,122 @@ final class PdfIngestionTests: XCTestCase {
         }
     }
 
+    // MARK: - Scanned fixture 5 OCR quality (issue #43, SPEC §13/§17.7)
+
+    /// Real scanned-style fixture leg: an image-only PDF (no text layer)
+    /// generated locally OUTSIDE the repo by
+    /// `scripts/generate_scanned_fixture.swift`, plus its
+    /// `<pdf>.ground-truth.txt` sidecar. No PDF bytes are committed.
+    ///
+    /// Skips cleanly unless `QR_SCANNED_FIXTURE_PDF` points at a local
+    /// file with its sidecar. When present it verifies the full Path B
+    /// contract — classification, page-mode badge, page rendering — then
+    /// runs manual OCR (`makeReadable`) and measures word accuracy
+    /// against ground truth (multiset-matched, case/punctuation-folded):
+    /// recall = matched / ground-truth words, precision = matched /
+    /// OCR words. Thresholds sit below the 2026-12-22 measured values
+    /// recorded in ACCEPTANCE.md (fixture 5).
+    func testLocalScannedFixtureOCRQuality() async throws {
+        guard let path = ProcessInfo.processInfo.environment["QR_SCANNED_FIXTURE_PDF"],
+              !path.isEmpty else {
+            throw XCTSkip(
+                "Set QR_SCANNED_FIXTURE_PDF to a locally generated image-only scanned PDF "
+                + "(scripts/generate_scanned_fixture.swift) to run the fixture-5 OCR quality check.")
+        }
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw XCTSkip("QR_SCANNED_FIXTURE_PDF not found at \(path); skipping fixture-5 check.")
+        }
+        let sidecar = URL(fileURLWithPath: path + ".ground-truth.txt")
+        guard let groundTruthText = try? String(contentsOf: sidecar, encoding: .utf8),
+              !groundTruthText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw XCTSkip(
+                "Missing or empty ground-truth sidecar \(sidecar.lastPathComponent); "
+                + "regenerate the fixture with scripts/generate_scanned_fixture.swift.")
+        }
+
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+
+        // Path B classification + badge (SPEC §7.2), before any OCR.
+        let classification = try PdfIngestor.classify(pdf: data)
+        XCTAssertEqual(classification.path, .pageModeScanned, classification.reason)
+        XCTAssertEqual(classification.pageCount, 3)
+        XCTAssertEqual(classification.fractionOfPagesWithText, 0, accuracy: 0.001)
+        guard case .pageMode(let pageMode) = try PdfIngestor.ingest(pdf: data) else {
+            XCTFail("Expected .pageMode for an image-only PDF")
+            return
+        }
+        XCTAssertEqual(
+            pageMode.bookSheetDescription,
+            "Scanned · 3 pages — page view, OCR not run")
+
+        // Page rendering works on the image-only pages.
+        let png = try PdfIngestor.renderPageData(pdf: data, pageIndex: 0, scale: 1)
+        XCTAssertGreaterThan(png.count, 100)
+        XCTAssertEqual([png[0], png[1]], [0x89, 0x50], "PNG magic bytes")
+
+        // Manual OCR: badged Path-A stream with per-page confidences.
+        let result: PdfReflowResult
+        do {
+            result = try await PdfIngestor.makeReadable(
+                pdf: data, options: PdfOCROptions(renderScale: 3))
+        } catch {
+            throw XCTSkip("Vision OCR unavailable in this environment: \(error)")
+        }
+        XCTAssertTrue(result.isOCR)
+        XCTAssertEqual(result.ocrPageConfidences.count, classification.pageCount)
+        XCTAssertTrue(
+            result.ocrPageConfidences.allSatisfy { $0 > 0.3 },
+            "per-page OCR confidences: \(result.ocrPageConfidences)")
+        XCTAssertTrue(
+            result.bookSheetDescription.hasPrefix("OCR"),
+            result.bookSheetDescription)
+        XCTAssertEqual(result.pageList.count, classification.pageCount)
+
+        // Word accuracy vs ground truth.
+        func normalisedWord(_ word: String) -> String {
+            var w = word.lowercased()
+            while let first = w.first, first.isPunctuation { w.removeFirst() }
+            while let last = w.last, last.isPunctuation { w.removeLast() }
+            return w
+        }
+        func normalisedWords(_ text: String) -> [String] {
+            text.split(whereSeparator: { $0.isWhitespace })
+                .map { normalisedWord(String($0)) }
+                .filter { !$0.isEmpty }
+        }
+        let groundTruthWords = normalisedWords(groundTruthText)
+        let ocrWords = result.tokens.map { normalisedWord($0.text) }.filter { !$0.isEmpty }
+
+        var remaining = ocrWords.reduce(into: [String: Int]()) { counts, word in
+            counts[word, default: 0] += 1
+        }
+        var matched = 0
+        for word in groundTruthWords where (remaining[word] ?? 0) > 0 {
+            remaining[word]! -= 1
+            matched += 1
+        }
+        let recall = groundTruthWords.isEmpty
+            ? 0 : Double(matched) / Double(groundTruthWords.count)
+        let precision = ocrWords.isEmpty
+            ? 0 : Double(matched) / Double(ocrWords.count)
+        print("[Fixture5] ground-truth words=\(groundTruthWords.count) "
+            + "ocr words=\(ocrWords.count) matched=\(matched) "
+            + "recall=\(String(format: "%.3f", recall)) "
+            + "precision=\(String(format: "%.3f", precision)) "
+            + "confidences=\(result.ocrPageConfidences) "
+            + "description=\(result.bookSheetDescription)")
+        print("[Fixture5] first OCR tokens: \(ocrWords.prefix(20).joined(separator: " "))")
+
+        // Measured 2026-12-22 (this Mac, Vision accurate): recall and
+        // precision both 409/410 = 0.998 on the generated fixture.
+        // Gates sit well below that to absorb Vision-version variance
+        // while still catching real OCR regressions.
+        XCTAssertGreaterThanOrEqual(recall, 0.90,
+                                    "fixture-5 OCR word recall \(recall) below 0.90")
+        XCTAssertGreaterThanOrEqual(precision, 0.90,
+                                    "fixture-5 OCR word precision \(precision) below 0.90")
+    }
+
     // MARK: - Tokenizer unit checks (via @testable internals)
 
     func testPunctuationClassesAndAbbreviations() {
