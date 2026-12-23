@@ -98,18 +98,104 @@ public struct TokenCacheFile: Codable, Equatable, Sendable {
         self.verseBlocks = verseBlocks
     }
 
-    // Backcompatible decoding: pre-#19/#20/#21 caches lack the new keys.
+    // MARK: Compact on-disk token form
+    //
+    // A synthesized `[[Token]]` cache is ~175 bytes/word in JSON (every
+    // field name repeated per token): 38 MB and >1 s to encode for a
+    // 215k-word novel. The packed form stores only what cannot be
+    // re-derived from position — text, a flags bitfield (paragraph
+    // start / heading / italic / bold / punctuation class) and the
+    // character offset — at ~28 bytes/word. `chapterIndex` and
+    // `tokenIndex` are positional (array coordinates) and are restored
+    // on decode. Decoding accepts both forms, so caches written by
+    // older builds keep loading (SPEC §9 caches are regenerable, but a
+    // reader must never lose its place over a format upgrade).
+
+    /// One token in packed form: `t` text, `f` flags, `o` offset.
+    /// Flags: bit0 paragraphStart, bit1 heading, bit2 italic, bit3
+    /// bold, bits4+ punctuation-class index (see `punctuationOrder`).
+    struct PackedToken: Codable, Equatable, Sendable {
+        var t: String
+        var f: Int
+        var o: Int
+        private enum CodingKeys: String, CodingKey { case t, f, o }
+    }
+
+    static let punctuationOrder: [PunctuationClass] =
+        [.none, .comma, .semicolonColon, .sentenceEnd, .paragraphEnd, .other]
+
+    static func packedFlags(for token: Token) -> Int {
+        var flags = punctuationOrder.firstIndex(of: token.punctuationClass).map { $0 << 4 } ?? 0
+        if token.isParagraphStart { flags |= 1 }
+        if token.isHeading { flags |= 2 }
+        if token.isItalic { flags |= 4 }
+        if token.isBold { flags |= 8 }
+        return flags
+    }
+
+    static func unpack(_ packed: PackedToken, chapterIndex: Int, tokenIndex: Int) -> Token {
+        let punctIndex = packed.f >> 4
+        return Token(
+            text: packed.t,
+            chapterIndex: chapterIndex,
+            tokenIndex: tokenIndex,
+            characterOffset: packed.o,
+            isParagraphStart: packed.f & 1 != 0,
+            isHeading: packed.f & 2 != 0,
+            isItalic: packed.f & 4 != 0,
+            isBold: packed.f & 8 != 0,
+            punctuationClass: punctuationOrder.indices.contains(punctIndex)
+                ? punctuationOrder[punctIndex] : .none)
+    }
+
+    // Backcompatible decoding: pre-packed caches carry `chapters` as
+    // full `[[Token]]`; pre-#19/#20/#21 caches lack the newest keys.
     private enum CodingKeys: String, CodingKey {
-        case chapters, chapterTitles, footnotes, tableRefs, imagePlacements, verseBlocks
+        case chapters, chaptersPacked, chapterTitles, footnotes, tableRefs, imagePlacements, verseBlocks
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        chapters = try c.decode([[Token]].self, forKey: .chapters)
+        if let packed = try? c.decode([[PackedToken]].self, forKey: .chaptersPacked) {
+            var decodedChapters: [[Token]] = []
+            decodedChapters.reserveCapacity(packed.count)
+            for (chapterIndex, chapter) in packed.enumerated() {
+                var tokens: [Token] = []
+                tokens.reserveCapacity(chapter.count)
+                for (tokenIndex, token) in chapter.enumerated() {
+                    tokens.append(Self.unpack(token, chapterIndex: chapterIndex, tokenIndex: tokenIndex))
+                }
+                decodedChapters.append(tokens)
+            }
+            chapters = decodedChapters
+        } else {
+            chapters = try c.decode([[Token]].self, forKey: .chapters)
+        }
         chapterTitles = try c.decode([String].self, forKey: .chapterTitles)
         footnotes = try c.decodeIfPresent([FootnoteRef].self, forKey: .footnotes) ?? []
         tableRefs = try c.decodeIfPresent([TableMarker].self, forKey: .tableRefs) ?? []
         imagePlacements = try c.decodeIfPresent([ImagePlacementData].self, forKey: .imagePlacements) ?? []
         verseBlocks = try c.decodeIfPresent([VerseBlockData].self, forKey: .verseBlocks) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        var packed: [[PackedToken]] = []
+        packed.reserveCapacity(chapters.count)
+        for chapter in chapters {
+            var packedChapter: [PackedToken] = []
+            packedChapter.reserveCapacity(chapter.count)
+            for token in chapter {
+                packedChapter.append(PackedToken(
+                    t: token.text, f: Self.packedFlags(for: token), o: token.characterOffset))
+            }
+            packed.append(packedChapter)
+        }
+        try c.encode(packed, forKey: .chaptersPacked)
+        try c.encode(chapterTitles, forKey: .chapterTitles)
+        try c.encode(footnotes, forKey: .footnotes)
+        try c.encode(tableRefs, forKey: .tableRefs)
+        try c.encode(imagePlacements, forKey: .imagePlacements)
+        try c.encode(verseBlocks, forKey: .verseBlocks)
     }
 }
 
@@ -273,9 +359,10 @@ public actor BookImporter {
         do {
             try data.write(to: store.sourceDirectory.appendingPathComponent(sourceName), options: [.atomic])
             try writeCache(prepared.tokenCache(), name: cacheName, directory: store.cacheDirectory)
-            // #24: persist the full-text index beside the token cache (§9).
-            // Regenerable — a failed write must not lose the import.
-            try? persistSearchIndex(for: prepared, directory: store.cacheDirectory)
+            // #24: no search index here — prepare returns as soon as the
+            // cache is written (indexing a novel takes a noticeable
+            // slice of a second). The caller schedules it after the
+            // book is inserted via `scheduleSearchIndexPersist(for:)`.
         } catch {
             Self.removeFiles(sourceFileName: sourceName, tokenCacheFileName: nil, directory: store.sourceDirectory)
             Self.removeFiles(sourceFileName: nil, tokenCacheFileName: cacheName, directory: store.cacheDirectory)
@@ -504,7 +591,6 @@ public actor BookImporter {
                                      fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent)
         prepared.isOCR = true
         try writeCache(prepared.tokenCache(), name: prepared.tokenCacheFileName, directory: store.cacheDirectory)
-        try? persistSearchIndex(for: prepared, directory: store.cacheDirectory) // #24, as in prepare()
         return prepared
     }
 
@@ -535,8 +621,23 @@ public actor BookImporter {
             cacheName: UUID().uuidString + ".tokens.json"
         )
         try writeCache(prepared.tokenCache(), name: prepared.tokenCacheFileName, directory: store.cacheDirectory)
-        try? persistSearchIndex(for: prepared, directory: store.cacheDirectory) // #24
         return prepared
+    }
+
+    /// Fire-and-forget search-index build (§7.1 step 6): indexing a
+    /// 200k-word novel takes a noticeable slice of a second, and the
+    /// book is fully readable before it finishes — search falls back to
+    /// the in-memory token stream until the persisted file appears.
+    /// Callers schedule this after the book is safely in the library
+    /// (never from `prepare` itself, so discarded imports can never
+    /// resurrect an index file after `discard` has cleaned up).
+    public static func scheduleSearchIndexPersist(
+        for prepared: PreparedBook,
+        directory: URL = BookImporter.containerDirectory()
+    ) {
+        Task.detached(priority: .utility) {
+            try? await BookImporter().persistSearchIndex(for: prepared, directory: directory)
+        }
     }
 
     /// Finds the source across locations and waits (bounded) for an

@@ -637,10 +637,18 @@ struct ReaderView: View {
             loaded = true
             return
         }
-        if let cache = TokenCacheStore.load(fileName: book.tokenCacheFileName), !cache.chapters.isEmpty {
-            apply(cache: cache)
-            loaded = true
-            return
+        // Decode off the main actor: a novel-sized cache is megabytes
+        // of JSON, and decoding it synchronously here froze the UI for
+        // seconds on open (the spinner never even got to spin).
+        if let fileName = book.tokenCacheFileName {
+            let cache = await Task.detached(priority: .userInitiated) {
+                TokenCacheStore.load(fileName: fileName)
+            }.value
+            if let cache, !cache.chapters.isEmpty {
+                apply(cache: cache)
+                loaded = true
+                return
+            }
         }
         // Regenerate from stored source (§9 caches are regenerable).
         // — delimited #33 edit (steering 2 item 7): a book that just
@@ -656,6 +664,7 @@ struct ReaderView: View {
             }
             do {
                 let prepared = try await BookImporter().rebuild(sourceFileName: source)
+                BookImporter.scheduleSearchIndexPersist(for: prepared)
                 apply(cache: prepared.tokenCache())
                 book.tokenCacheFileName = prepared.tokenCacheFileName
                 book.fileHash = prepared.fileHash
@@ -768,6 +777,7 @@ struct ReaderView: View {
             }
             book.position = PositionRecord(chapterIndex: 0, tokenIndex: 0)
             try? modelContext.save()
+            BookImporter.scheduleSearchIndexPersist(for: prepared)
             apply(cache: prepared.tokenCache())
         } catch {
             loadError = "OCR couldn't finish. \(error.localizedDescription)"

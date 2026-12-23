@@ -155,13 +155,21 @@ public enum ChapterTextBuilder {
         var text = ""
         var ranges: [Range<Int>] = []
         ranges.reserveCapacity(tokens.count)
+        // Track the running offset instead of `text.count` per token:
+        // String.count is O(text length), which made this O(chapter²)
+        // on long chapters (a 18k-token chunk rebuilt on every Full
+        // Page render stalled for seconds).
+        var offset = 0
         for (index, token) in tokens.enumerated() {
             if index > 0 {
-                text += (token.isParagraphStart || token.isHeading) ? "\n\n" : " "
+                let separator = (token.isParagraphStart || token.isHeading) ? "\n\n" : " "
+                text += separator
+                offset += separator.count
             }
-            let start = text.count
+            let start = offset
             text += token.text
-            ranges.append(start..<text.count)
+            offset += token.text.count
+            ranges.append(start..<offset)
         }
         return Built(text: text, ranges: ranges)
     }

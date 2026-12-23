@@ -195,6 +195,7 @@ struct SettingsView: View {
                     book.fileHash = prepared.fileHash
                     book.wordCount = prepared.wordCount
                     book.chapterCount = prepared.chapters.count
+                    BookImporter.scheduleSearchIndexPersist(for: prepared)
                     rebuilt += 1
                 } catch {
                     failed += 1

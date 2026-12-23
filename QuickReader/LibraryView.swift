@@ -298,14 +298,14 @@ struct LibraryView: View {
             let decision = planner.decision(for: candidate)
             switch decision {
             case .none:
-                let book = BookInserter.insert(prepared, into: modelContext)
+                let book = insertAndScheduleIndex(prepared)
                 batchKnownBooks.append(book)
                 if prepared.isRTLLanguage { rtlImported = true } // [a11y #36]
             case .duplicate(let index, let sameHash):
                 guard batchKnownBooks.indices.contains(index) else {
                     // Planner/library drift (should not happen): import as
                     // new rather than lose the file.
-                    let book = BookInserter.insert(prepared, into: modelContext)
+                    let book = insertAndScheduleIndex(prepared)
                     batchKnownBooks.append(book)
                     if prepared.isRTLLanguage { rtlImported = true } // [a11y #36]
                     continue
@@ -314,7 +314,7 @@ struct LibraryView: View {
                 // §11 duplicate behavior "replace" skips the prompt and
                 // replaces in place (place kept when the stream matches).
                 if duplicateBehavior == "replace" {
-                    let book = BookInserter.insert(prepared, into: modelContext, replacing: existing)
+                    let book = insertAndScheduleIndex(prepared, replacing: existing)
                     batchKnownBooks[index] = book
                     if prepared.isRTLLanguage { rtlImported = true } // [a11y #36]
                     continue
@@ -325,11 +325,11 @@ struct LibraryView: View {
                 )
                 switch choice {
                 case .replace:
-                    let book = BookInserter.insert(prepared, into: modelContext, replacing: existing)
+                    let book = insertAndScheduleIndex(prepared, replacing: existing)
                     batchKnownBooks[index] = book
                     if prepared.isRTLLanguage { rtlImported = true } // [a11y #36]
                 case .keepBoth:
-                    let book = BookInserter.insert(prepared, into: modelContext)
+                    let book = insertAndScheduleIndex(prepared)
                     batchKnownBooks.append(book)
                 case .cancel, .importWhatParsed:
                     await BookImporter().discard(prepared)
@@ -345,6 +345,18 @@ struct LibraryView: View {
         } else if !errors.isEmpty {
             importError = errors.joined(separator: "\n\n")
         }
+    }
+
+    /// Inserts a prepared book and kicks off its deferred search-index
+    /// build (§7.1 step 6 / #24): the book opens immediately; indexing
+    /// lands in the background and search falls back to the token
+    /// stream until then. Discarded imports never reach here, so a
+    /// cancelled prompt can't resurrect files after cleanup.
+    @MainActor
+    private func insertAndScheduleIndex(_ prepared: PreparedBook, replacing existing: Book? = nil) -> Book {
+        let book = BookInserter.insert(prepared, into: modelContext, replacing: existing)
+        BookImporter.scheduleSearchIndexPersist(for: prepared)
+        return book
     }
 
     /// Shows one prompt and suspends the import loop until the user

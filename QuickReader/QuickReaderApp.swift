@@ -115,6 +115,7 @@ private struct RootView: View {
         }
         book.position = PositionRecord(chapterIndex: 0, tokenIndex: 0)
         try? modelContext.save()
+        BookImporter.scheduleSearchIndexPersist(for: prepared)
     }
     // --- End steering RUN 2 (#6) delimited block ---
 
