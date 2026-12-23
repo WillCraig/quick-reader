@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
+import OSLog
 
 /// Library home (SPEC §3, §8): Currently Reading shelf first, then All Books,
 /// cover grid / list toggle, and a title/author search filter.
@@ -25,10 +26,10 @@ struct LibraryView: View {
     @State private var pendingPrompt: PendingImportPrompt?
     @State private var promptBox = PromptContinuationBox()
     @State private var isDropTargeted = false
-    /// Batch duplicate planning state (§7.4): `batchPlanner.existing`
-    /// stays parallel to `batchKnownBooks` (index i in one is index i in
-    /// the other) for the duration of a batch.
-    @State private var batchPlanner = ImportBatchPlanner(existing: [])
+    /// Books known to the running batch (§7.4): seeded from the live
+    /// `@Query` list at batch start and updated on every insert, so
+    /// per-file duplicate checks always run against the current
+    /// library — including files imported earlier in the same batch.
     @State private var batchKnownBooks: [Book] = []
     /// URLs handed in from "Open in Quick Reader" (Mail/Files/AirDrop,
     /// §7.4) via RootView's onOpenURL. Consumed on appear/change.
@@ -57,8 +58,21 @@ struct LibraryView: View {
         case importWhatParsed
     }
 
+    /// Picker types (§7.4): explicit UTIs matching the
+    /// CFBundleDocumentTypes declaration — never the filename-extension
+    /// lookup, whose `.data` fallback would silently degrade the
+    /// picker to all-files. Fallbacks exist only if construction
+    /// fails, and say so in the log.
     private var importContentTypes: [UTType] {
-        [UTType(filenameExtension: "epub") ?? .data, UTType(filenameExtension: "pdf") ?? .data]
+        var types: [UTType] = []
+        if let epub = UTType("org.idpf.epub-container") {
+            types.append(epub)
+        } else {
+            Logger.library.error("EPUB UTI org.idpf.epub-container unavailable; falling back to extension lookup")
+            types.append(UTType(filenameExtension: "epub") ?? .data)
+        }
+        types.append(.pdf)
+        return types
     }
 
     private var filteredBooks: [Book] {
@@ -211,9 +225,6 @@ struct LibraryView: View {
         guard !isImporting else { return }
         isImporting = true
         batchKnownBooks = books
-        batchPlanner = ImportBatchPlanner(existing: books.map {
-            ExistingBookIdentity(hash: $0.fileHash, title: $0.title, author: $0.author)
-        })
         Task { @MainActor in
             await runImportQueue()
         }
@@ -241,19 +252,25 @@ struct LibraryView: View {
                 }
             }
 
+            // Re-check duplicates against the LIVE batch library for
+            // this file: identities rebuilt from batchKnownBooks
+            // (updated on every insert above), never a batch-start
+            // snapshot — so the same file twice in one multi-select
+            // prompts on the second pass instead of importing twice (#34).
+            let planner = ImportBatchPlanner(existing: batchKnownBooks.map {
+                ExistingBookIdentity(hash: $0.fileHash, title: $0.title, author: $0.author)
+            })
             let candidate = ImportCandidateIdentity(prepared: prepared)
-            let decision = batchPlanner.decision(for: candidate)
+            let decision = planner.decision(for: candidate)
             switch decision {
             case .none:
                 let book = BookInserter.insert(prepared, into: modelContext)
-                batchPlanner.commit(candidate: candidate, decision: decision, choice: .keepBoth)
                 batchKnownBooks.append(book)
             case .duplicate(let index, let sameHash):
                 guard batchKnownBooks.indices.contains(index) else {
                     // Planner/library drift (should not happen): import as
                     // new rather than lose the file.
                     let book = BookInserter.insert(prepared, into: modelContext)
-                    batchPlanner.commit(candidate: candidate, decision: decision, choice: .keepBoth)
                     batchKnownBooks.append(book)
                     continue
                 }
@@ -265,11 +282,9 @@ struct LibraryView: View {
                 switch choice {
                 case .replace:
                     let book = BookInserter.insert(prepared, into: modelContext, replacing: existing)
-                    batchPlanner.commit(candidate: candidate, decision: decision, choice: .replace)
                     batchKnownBooks[index] = book
                 case .keepBoth:
                     let book = BookInserter.insert(prepared, into: modelContext)
-                    batchPlanner.commit(candidate: candidate, decision: decision, choice: .keepBoth)
                     batchKnownBooks.append(book)
                 case .cancel, .importWhatParsed:
                     await BookImporter().discard(prepared)
@@ -527,6 +542,10 @@ private func previewContainer() -> ModelContainer {
 @MainActor
 private final class PromptContinuationBox {
     var continuation: CheckedContinuation<LibraryView.PromptDecision, Never>?
+}
+
+private extension Logger {
+    static let library = Logger(subsystem: "com.willcraig.QuickReader", category: "library")
 }
 
 /// Thread-safe scratch box for URLs resolved by concurrent

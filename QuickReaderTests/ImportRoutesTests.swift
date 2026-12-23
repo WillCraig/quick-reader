@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import UniformTypeIdentifiers
 @testable import QuickReader
 
 // Import routes + batch duplicates + broken-file handling
@@ -70,6 +71,32 @@ struct ImportBatchPlannerTests {
         #expect(planner.decision(for: copy) == .duplicate(existingIndex: 1, sameHash: true))
     }
 
+    @Test("Same file twice in one batch: second occurrence goes through the duplicate flow, never a silent double-import")
+    func sameFileTwiceInBatch() {
+        // The exact multi-select accident: identical candidate twice.
+        let same = ImportCandidateIdentity(fileHash: "hash-same", title: "Same Book", author: "Same Author")
+
+        // Via plan(): first is new, second is a same-hash duplicate of
+        // the first (index 0 of the evolving library).
+        let steps = ImportBatchPlanner.plan(
+            existing: [],
+            candidates: [same, same],
+            choices: [.keepBoth, .cancel]
+        )
+        #expect(steps[0].decision == .none)
+        #expect(steps[1].decision == .duplicate(existingIndex: 0, sameHash: true))
+
+        // Via the sequential planner the view drives: importing the
+        // first and cancelling the second leaves exactly one copy.
+        var planner = ImportBatchPlanner(existing: [])
+        let first = planner.decision(for: same)
+        planner.commit(candidate: same, decision: first, choice: .keepBoth)
+        let second = planner.decision(for: same)
+        #expect(second == .duplicate(existingIndex: 0, sameHash: true))
+        planner.commit(candidate: same, decision: second, choice: .cancel)
+        #expect(planner.existing.count == 1)
+    }
+
     @Test("plan() walks a whole batch sequentially with per-file choices")
     func planBatch() {
         let candidates = [
@@ -108,6 +135,12 @@ struct ImportRouteURLTests {
         #expect(!ImportRouteURLs.isBookURL(url("notes.txt")))
         #expect(!ImportRouteURLs.isBookURL(url("noextension")))
         #expect(!ImportRouteURLs.isBookURL(url("archive.zip")))
+    }
+
+    @Test("Explicit picker UTIs resolve (no silent .data fallback)")
+    func explicitUTIsResolve() {
+        #expect(UTType("org.idpf.epub-container") != nil)
+        #expect(UTType.pdf.identifier == "com.adobe.pdf")
     }
 
     @Test("bookURLs filters, preserves order, and drops exact repeats")

@@ -147,10 +147,13 @@ public actor BookImporter {
             let book: EpubBook
             do { book = try EpubParser.parse(data: data, fileName: fileName) }
             catch let error as EpubError {
-                // EpubError messages already name the file and the problem (§12).
+                // EpubError messages already name the file and the problem
+                // (§12) — pass through plainly, including future cases
+                // (e.g. DRM-locked books); never rewrite into a generic
+                // "couldn't be opened".
                 throw ImporterError.unreadable(error.message)
             } catch {
-                throw ImporterError.unreadable("“\(fileName)” couldn't be opened as an EPUB. \(error.localizedDescription)")
+                throw ImporterError.unreadable(Self.plainMessage(for: error, fileName: fileName))
             }
             prepared = PreparedBook(
                 title: book.metadata.title.isEmpty ? url.deletingPathExtension().lastPathComponent : book.metadata.title,
@@ -171,9 +174,11 @@ public actor BookImporter {
             let result: PdfIngestResult
             do { result = try PdfIngestor.ingest(pdf: data) }
             catch let error as PdfIngestionError {
+                // Plain-language package message (incl. future cases
+                // like locked PDFs), prefixed with the file name.
                 throw ImporterError.unreadable("“\(fileName)” — \(error.plainLanguageMessage)")
             } catch {
-                throw ImporterError.unreadable("“\(fileName)” couldn't be opened as a PDF. \(error.localizedDescription)")
+                throw ImporterError.unreadable(Self.plainMessage(for: error, fileName: fileName))
             }
             switch result {
             case .reflow(let r):
@@ -201,6 +206,15 @@ public actor BookImporter {
             throw ImporterError.unreadable("“\(fileName)” was read but couldn't be saved into your library. \(error.localizedDescription)")
         }
         return prepared
+    }
+
+    /// Catch-all error mapping (§12): pass a package error's
+    /// plain-language description through untouched (adding the file
+    /// name only if it is not already there) instead of rewriting it
+    /// into a generic "couldn't be opened".
+    private static func plainMessage(for error: Error, fileName: String) -> String {
+        let message = error.localizedDescription
+        return message.contains(fileName) ? message : "“\(fileName)” — \(message)"
     }
 
     private static func sniffsAsPDF(_ data: Data) -> Bool {
