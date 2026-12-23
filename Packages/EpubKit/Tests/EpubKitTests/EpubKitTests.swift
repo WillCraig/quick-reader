@@ -226,6 +226,36 @@ final class EpubKitTests: XCTestCase {
         XCTAssertEqual(book.footnotes.count, 1)
     }
 
+    // MARK: - DRM + non-linear spine (issue #37 ingestion halves)
+
+    func testDRMProtectedEPUBThrowsDedicatedError() {
+        // Otherwise-valid EPUB + META-INF/encryption.xml: must fail as
+        // DRM-protected (SPEC §1 non-goal), not "no chapters parsed".
+        let data = makeEPUB3Fixture(includeEncryptionXML: true)
+        XCTAssertThrowsError(try EpubParser.parse(data: data, fileName: "drm.epub")) { error in
+            guard let epubError = error as? EpubError,
+                  case .drmProtected(let file) = epubError else {
+                return XCTFail("expected EpubError.drmProtected, got \(error)")
+            }
+            XCTAssertEqual(file, "drm.epub")
+            XCTAssertTrue(epubError.message.contains("DRM-protected"), epubError.message)
+            XCTAssertTrue(epubError.message.contains("DRM-free"), epubError.message)
+        }
+    }
+
+    func testNonLinearSpineItemIsExcludedFromChapters() throws {
+        let book = try EpubParser.parse(
+            data: makeNonLinearSpineFixture(), fileName: "nonlinear.epub")
+        // The linear="no" cover page (with real text) is not a chapter;
+        // the two linear chapters keep their order and titles.
+        XCTAssertEqual(book.chapters.count, 2)
+        XCTAssertEqual(book.chapters.map(\.title), ["Opening Chapter", "Closing Chapter"])
+        XCTAssertEqual(book.chapters.map(\.index), [0, 1])
+        let allTokenText = book.chapters.flatMap(\.tokens).map(\.text).joined(separator: " ")
+        XCTAssertFalse(allTokenText.contains("Coverword"), allTokenText)
+        XCTAssertTrue(allTokenText.contains("Opening"), allTokenText)
+    }
+
     // MARK: - ZIP reader units (@testable)
 
     func testZipArchiveStoreDeflateAndCRC() throws {
@@ -261,7 +291,7 @@ final class EpubKitTests: XCTestCase {
         Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4])
     }
 
-    private func makeEPUB3Fixture(deflate: Bool = false, spineIncludesMissingChapter: Bool = false) -> Data {
+    private func makeEPUB3Fixture(deflate: Bool = false, spineIncludesMissingChapter: Bool = false, includeEncryptionXML: Bool = false) -> Data {
         let missingItem = spineIncludesMissingChapter
             ? "<item id=\"chX\" href=\"missing.xhtml\" media-type=\"application/xhtml+xml\"/>"
             : ""
@@ -325,7 +355,7 @@ final class EpubKitTests: XCTestCase {
             + "</body></html>\n"
 
         let diagramBytes = Data([0x89, 0x50, 0x4E, 0x47, 5, 6, 7, 8])
-        return makeZip(files: [
+        var files: [(name: String, data: Data, deflate: Bool)] = [
             ("mimetype", Data("application/epub+zip".utf8), false),
             ("META-INF/container.xml", Data(container.utf8), deflate),
             ("OEBPS/content.opf", Data(opf.utf8), deflate),
@@ -334,7 +364,19 @@ final class EpubKitTests: XCTestCase {
             ("OEBPS/chapter2.xhtml", Data(chapter2.utf8), deflate),
             ("OEBPS/images/cover.png", coverBytes, deflate),
             ("OEBPS/images/diagram.png", diagramBytes, deflate),
-        ])
+        ]
+        if includeEncryptionXML {
+            // Fake Adobe-style encryption declaration: presence alone is
+            // the DRM signal — the chapters here are readable, so only
+            // the dedicated check can catch this fixture.
+            let encryption = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                + "<encryption xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                + "<EncryptedData xmlns=\"http://www.w3.org/2001/04/xmlenc#\">"
+                + "<EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes128-cbc\"/>"
+                + "</EncryptedData></encryption>"
+            files.append(("META-INF/encryption.xml", Data(encryption.utf8), false))
+        }
+        return makeZip(files: files)
     }
 
     private func makeEPUB2Fixture() -> Data {
@@ -421,6 +463,54 @@ final class EpubKitTests: XCTestCase {
             ("content.opf", Data(opf.utf8), false),
             ("chapter1.xhtml", Data(chapter1.utf8), false),
             ("endnotes.xhtml", Data(endnotes.utf8), false),
+        ])
+    }
+
+    /// Spine: cover page (linear="no", carries text), then two linear
+    /// chapters. Root-level OPF like the endnotes fixture (no nav/NCX,
+    /// so titles fall back to in-document headings).
+    private func makeNonLinearSpineFixture() -> Data {
+        let container = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>NonLinear Book</dc:title><dc:creator>Sam Annotator</dc:creator><dc:language>en</dc:language></metadata>
+        <manifest>
+        <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="ch2" href="chapter2.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="cover" linear="no"/><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+        </package>
+        """
+        let cover = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Cover</title></head><body>
+        <h1>Coverword Title Page</h1>
+        <p>Coverword auxiliary text that is not part of the book proper.</p>
+        </body></html>
+        """
+        let chapter1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ignored</title></head><body>
+        <h1>Opening Chapter</h1>
+        <p>Opening chapter body text starts the book.</p>
+        </body></html>
+        """
+        let chapter2 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ignored</title></head><body>
+        <h1>Closing Chapter</h1>
+        <p>Closing chapter body text ends the book.</p>
+        </body></html>
+        """
+        return makeZip(files: [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("content.opf", Data(opf.utf8), false),
+            ("cover.xhtml", Data(cover.utf8), false),
+            ("chapter1.xhtml", Data(chapter1.utf8), false),
+            ("chapter2.xhtml", Data(chapter2.utf8), false),
         ])
     }
 
