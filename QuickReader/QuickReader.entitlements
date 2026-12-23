@@ -3,7 +3,9 @@
 <!-- Quick Reader entitlements (SPEC §9, workstream F). See SYNC.md.
      `development` aps-environment is for debug builds; a signed release
      build needs `production` (and matching provisioning) — release signing
-     is explicitly out of scope for the simulator/un-signed build. -->
+     is explicitly out of scope for the simulator/un-signed build.
+     CloudDocuments (issue #33) enables the same container's iCloud Drive
+     folder for book SOURCE files; token caches stay local (§9). -->
 <plist version="1.0">
 <dict>
 	<key>aps-environment</key>
@@ -15,6 +17,7 @@
 	<key>com.apple.developer.icloud-services</key>
 	<array>
 		<string>CloudKit</string>
+		<string>CloudDocuments</string>
 	</array>
 </dict>
 </plist>
