@@ -267,3 +267,200 @@ struct CanonicalContractTests {
         #expect(set.count == 1)
     }
 }
+
+@Suite("Block building: images/tables/verse in reading order (§5, #19–#21)")
+struct FullPageBlockTests {
+    private var tokens: [Token] {
+        [
+            Token(text: "Title", chapterIndex: 0, tokenIndex: 0, characterOffset: 0,
+                  isParagraphStart: true, isHeading: true),
+            token("One", 1, paragraphStart: true),
+            token("two", 2),
+            token("three.", 3, .sentenceEnd),
+            token("Roses", 4, paragraphStart: true),
+            token("red", 5),
+            token("blue", 6),
+        ]
+    }
+
+    private func content() -> FullPageContent {
+        let image = TokenCacheFile.ImagePlacementData(
+            chapterIndex: 0, tokenIndex: 3, href: "img.png", altText: "Diagram",
+            data: Data([0x89, 0x50, 0x4E, 0x47]))
+        let table = TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 4, rows: [["A", "B"]], caption: "T")
+        let verse = TokenCacheFile.VerseBlockData(
+            chapterIndex: 0, startTokenIndex: 4, kind: "verse",
+            lines: [.init(start: 4, end: 6), .init(start: 6, end: 7)])
+        return FullPageContent.build(
+            chapterTokens: tokens, footnotes: [], tableMarkers: [table], chapterIndex: 0,
+            imagePlacements: [image], verseBlocks: [verse])
+    }
+
+    @Test("Blocks interleave image/table at insertion tokens, verse stays one block")
+    func blockOrder() {
+        let blocks = content().blocks
+        let kinds = blocks.map { block -> String in
+            switch block.kind {
+            case .heading: return "heading"
+            case .paragraph: return "paragraph"
+            case .verse: return "verse"
+            case .image: return "image"
+            case .table: return "table"
+            }
+        }
+        // heading, "One two three." paragraph (image at its end token 3
+        // lands before it? image tokenIndex 3 = before "three."), then
+        // table+verse at 4.
+        #expect(kinds.first == "heading")
+        #expect(kinds.contains("image"))
+        #expect(kinds.contains("verse"))
+        #expect(kinds.contains("table"))
+        let imageIdx = kinds.firstIndex(of: "image")!
+        #expect(blocks[imageIdx].tokenRange == 3..<3)
+        #expect(blocks[imageIdx].firstTokenIndex == 3)
+        let verseIdx = kinds.firstIndex(of: "verse")!
+        if case .verse(let kind, let lines) = blocks[verseIdx].kind {
+            #expect(kind == "verse")
+            #expect(lines.map { $0.map(\.text) } == [["Roses", "red"], ["blue"]])
+        } else {
+            Issue.record("expected verse block")
+        }
+        #expect(blocks[verseIdx].tokenRange == 4..<7)
+    }
+
+    @Test("Text blocks cover every token exactly once, in order")
+    func tokenCoverage() {
+        let covered = content().blocks.flatMap { block -> [Int] in
+            Array(block.tokenRange)
+        }
+        #expect(covered == Array(0..<7))
+    }
+
+    @Test("Table rows survive into the block; empty-range sync unaffected")
+    func tableBlock() {
+        let content = content()
+        let table = content.blocks.first { $0.isTable }!
+        if case .table(let marker) = table.kind {
+            #expect(marker.rows == [["A", "B"]])
+            #expect(marker.caption == "T")
+        } else { Issue.record("expected table block") }
+        // Token mapping still resolves through the built text (§4.2).
+        #expect(content.tokenIndex(forCharacterOffset: content.characterRange(ofToken: 5)!.lowerBound) == 5)
+    }
+}
+
+@Suite("True pagination: greedy pages + fragmentation (§5, #18)")
+struct PaginationTests {
+    @Test("Greedy packing: whole blocks, oversize block alone")
+    func greedy() {
+        let pages = BlockPaginator.pages(blockHeights: [100, 100, 100, 900, 100], pageHeight: 250, spacing: 10)
+        #expect(pages == [0..<2, 2..<3, 3..<4, 4..<5])
+        #expect(BlockPaginator.pages(blockHeights: [], pageHeight: 250, spacing: 10).isEmpty)
+        #expect(BlockPaginator.pages(blockHeights: [50, 50], pageHeight: 250, spacing: 10) == [0..<2])
+    }
+
+    @Test("Page containing a token resolves through blocks to pages")
+    func pageContaining() {
+        let blocks = (0..<4).map { ContentBlock(kind: .paragraph([token("w\($0)", $0 * 10)]), tokenRange: ($0 * 10)..<($0 * 10 + 10)) }
+        let pages = [0..<2, 2..<4]
+        #expect(BlockPaginator.pageIndex(containing: 25, in: blocks, pages: pages) == 1)
+        #expect(BlockPaginator.pageIndex(containing: 0, in: blocks, pages: pages) == 0)
+        #expect(BlockPaginator.pageIndex(containing: 999, in: blocks, pages: pages) == 1)
+    }
+
+    @Test("Oversize paragraph fragments without losing or reordering tokens")
+    func fragmentation() {
+        let many = (0..<400).map { token("word\($0)", $0, paragraphStart: $0 == 0) }
+        let block = ContentBlock(kind: .paragraph(many), tokenRange: 0..<400)
+        let fragments = BlockPaginator.fragment([block], width: 300, fontSize: 17, pageHeight: 220)
+        #expect(fragments.count > 1)
+        let flattened = fragments.flatMap { fragment -> [Token] in
+            if case .paragraph(let tokens) = fragment.kind { return tokens }
+            return []
+        }
+        #expect(flattened.map(\.tokenIndex) == Array(0..<400))
+        // Each fragment (more than one token) fits the page.
+        for fragment in fragments {
+            let height = BlockMeasurer.height(of: fragment, width: 300, fontSize: 17, maxHeight: 220)
+            #expect(height <= 220 + 30) // slack for paragraph-spacing estimates
+        }
+    }
+}
+
+@Suite("Dictionary term cleaning (§5, #22)")
+struct DictionaryTermTests {
+    @Test("Strips surrounding punctuation and quotes")
+    func cleaning() {
+        #expect(DictionaryTerm.term(from: "\"hello,\"") == "hello")
+        #expect(DictionaryTerm.term(from: "(reading)") == "reading")
+        #expect(DictionaryTerm.term(from: "well-known") == "well-known")
+    }
+
+    @Test("Rejects single letters, numbers and pure punctuation")
+    func rejecting() {
+        #expect(DictionaryTerm.term(from: "a") == nil)
+        #expect(DictionaryTerm.term(from: "42") == nil)
+        #expect(DictionaryTerm.term(from: "—") == nil)
+        #expect(DictionaryTerm.term(from: "") == nil)
+    }
+}
+
+@Suite("Verse line stepping (§5, #21)")
+struct VerseStepperTests {
+    private var blocks: [TokenCacheFile.VerseBlockData] {
+        [
+            .init(chapterIndex: 0, startTokenIndex: 4, kind: "verse",
+                  lines: [.init(start: 4, end: 6), .init(start: 6, end: 9), .init(start: 9, end: 10)]),
+            .init(chapterIndex: 1, startTokenIndex: 4, kind: "code",
+                  lines: [.init(start: 4, end: 5)]),
+        ]
+    }
+
+    @Test("Next line start from anywhere in a line; nil past the last line")
+    func stepping() {
+        #expect(VerseLineStepper.nextLineStart(after: 4, chapterIndex: 0, in: blocks) == 6)
+        #expect(VerseLineStepper.nextLineStart(after: 5, chapterIndex: 0, in: blocks) == 6)
+        #expect(VerseLineStepper.nextLineStart(after: 8, chapterIndex: 0, in: blocks) == 9)
+        #expect(VerseLineStepper.nextLineStart(after: 9, chapterIndex: 0, in: blocks) == nil)
+    }
+
+    @Test("Chapter-scoped: same token index in another chapter is not verse")
+    func chapterScoped() {
+        #expect(VerseLineStepper.verseBlock(containing: 5, chapterIndex: 0, in: blocks) != nil)
+        #expect(VerseLineStepper.verseBlock(containing: 5, chapterIndex: 1, in: blocks) == nil)
+        #expect(VerseLineStepper.nextLineStart(after: 0, chapterIndex: 0, in: blocks) == nil)
+    }
+}
+
+@Suite("Token cache backcompatibility (issues #19–#21 additive fields)")
+struct TokenCacheBackcompatTests {
+    @Test("Pre-#19 cache JSON (no new keys, bare table markers) still decodes")
+    func legacyDecode() throws {
+        let cache = TokenCacheFile(
+            chapters: [[token("Hello", 0, paragraphStart: true)]],
+            chapterTitles: ["Ch"],
+            tableRefs: [.init(chapterIndex: 0, tokenIndex: 1)])
+        var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(cache)) as! [String: Any]
+        object.removeValue(forKey: "imagePlacements")
+        object.removeValue(forKey: "verseBlocks")
+        object["tableRefs"] = [["chapterIndex": 0, "tokenIndex": 1]]
+        let legacy = try JSONSerialization.data(withJSONObject: object)
+        let decoded = try JSONDecoder().decode(TokenCacheFile.self, from: legacy)
+        #expect(decoded.imagePlacements.isEmpty)
+        #expect(decoded.verseBlocks.isEmpty)
+        #expect(decoded.tableRefs == [.init(chapterIndex: 0, tokenIndex: 1)])
+        #expect(decoded.chapters.first?.first?.text == "Hello")
+    }
+
+    @Test("New fields round-trip")
+    func roundTrip() throws {
+        let cache = TokenCacheFile(
+            chapters: [[token("Hello", 0, paragraphStart: true)]],
+            chapterTitles: ["Ch"],
+            tableRefs: [.init(chapterIndex: 0, tokenIndex: 1, rows: [["A"]], caption: "Cap")],
+            imagePlacements: [.init(chapterIndex: 0, tokenIndex: 0, href: "i.png", altText: "Alt", data: Data([1, 2]))],
+            verseBlocks: [.init(chapterIndex: 0, startTokenIndex: 0, kind: "verse", lines: [.init(start: 0, end: 1)])])
+        let decoded = try JSONDecoder().decode(TokenCacheFile.self, from: JSONEncoder().encode(cache))
+        #expect(decoded == cache)
+    }
+}
