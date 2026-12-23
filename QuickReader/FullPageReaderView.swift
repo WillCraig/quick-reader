@@ -526,12 +526,20 @@ private struct BlockContentView: View {
                         .fixedSize(horizontal: true, vertical: false)
                         .onTapGesture { onTapToken(token.tokenIndex) }
                         .onLongPressGesture(minimumDuration: 0.35) { onLongPressToken(token) }
+                        // [a11y #36] Each word is one VoiceOver element:
+                        // its text as the label, gestures named in the hint.
+                        .accessibilityLabel(token.text)
+                        .accessibilityHint("Tap to set the reading place here. Long press for a dictionary definition")
+                        .accessibilityAddTraits(.isButton)
                     if let note = footnoteByToken[token.tokenIndex] {
                         Text("†")
                             .font(font)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: true, vertical: false)
                             .onTapGesture { onFootnote(note) }
+                            .accessibilityLabel("Footnote") // [a11y #36]
+                            .accessibilityHint("Shows the footnote for the preceding word")
+                            .accessibilityAddTraits(.isButton) // [a11y #36]
                     }
                 }
             }
@@ -549,6 +557,8 @@ private struct BlockContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .onTapGesture { onImageTap(uiImage) }
                     .accessibilityLabel(placement.altText ?? "Illustration")
+                    .accessibilityHint("Tap to enlarge") // [a11y #36]
+                    .accessibilityAddTraits(.isButton) // [a11y #36]
             } else {
                 HStack(spacing: 10) {
                     Image(systemName: "photo")
@@ -647,6 +657,7 @@ struct FullPageReaderView: View {
     var searchResults: [BookPosition]
     var onSearch: (String) -> Void
     var onJumpToPosition: (BookPosition) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion // [a11y #36] §12
 
     @State private var showsTOC = false
     @State private var showsSearch = false
@@ -730,7 +741,10 @@ struct FullPageReaderView: View {
         .toolbar {
             ToolbarItemGroup(placement: .bottomBar) {
                 Button { showsTOC = true } label: { Label("Contents", systemImage: "list.bullet") }
+                    .accessibilityHint("Open the chapter list") // [a11y #36]
                 Button { showsSearch.toggle() } label: { Label("Search", systemImage: "magnifyingglass") }
+                    .accessibilityHint("Search this book's text") // [a11y #36]
+                    .accessibilityValue(showsSearch ? "Search panel open" : "Search panel closed") // [a11y #36]
                 Spacer()
                 if isPaginated, !pages.isEmpty {
                     Button { if currentPage > 0 { currentPage -= 1 } } label: {
@@ -738,18 +752,22 @@ struct FullPageReaderView: View {
                     }
                     .disabled(currentPage <= 0)
                     .accessibilityLabel("Previous page")
+                    .accessibilityHint("Go to page \(currentPage) of \(pages.count)") // [a11y #36]
                     Text("Page \(currentPage + 1) of \(pages.count)")
                         .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityLabel("Page \(currentPage + 1) of \(pages.count)") // [a11y #36]
                     Button { if currentPage < pages.count - 1 { currentPage += 1 } } label: {
                         Image(systemName: "chevron.right")
                     }
                     .disabled(currentPage >= pages.count - 1)
                     .accessibilityLabel("Next page")
+                    .accessibilityHint("Go to page \(currentPage + 2) of \(pages.count)") // [a11y #36]
                     Spacer()
                 }
                 Button("RSVP from here") {
                     onJumpToRSVP(firstVisibleToken)
                 }
+                .accessibilityHint("Switch to RSVP at the first visible word of this page") // [a11y #36]
                 .disabled(content.tokens.isEmpty)
             }
         }
@@ -860,7 +878,9 @@ struct FullPageReaderView: View {
         }
         .onChange(of: highlightToken) { _, new in
             guard let new, let block = block(containingToken: new, in: content.blocks) else { return }
-            withAnimation { proxy.scrollTo(block.firstTokenIndex, anchor: .top) }
+            // [a11y #36] §12: jump without animation under Reduce Motion.
+            if reduceMotion { proxy.scrollTo(block.firstTokenIndex, anchor: .top) }
+            else { withAnimation { proxy.scrollTo(block.firstTokenIndex, anchor: .top) } }
         }
     }
 
@@ -924,6 +944,7 @@ struct FullPageReaderView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             .padding()
             .accessibilityLabel("Close")
+            .accessibilityHint("Close the enlarged image") // [a11y #36]
         }
     }
 
@@ -944,6 +965,13 @@ struct FullPageReaderView: View {
                         }
                     }
                     .foregroundStyle(.primary)
+                    // [a11y #36] Title + current-state as one combined row.
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(idx == chapterIndex
+                        ? "\(chapterTitles[idx]), current chapter"
+                        : chapterTitles[idx])
+                    .accessibilityHint("Go to this chapter")
+                    .accessibilityAddTraits(idx == chapterIndex ? [.isSelected] : [])
                 }
             }
             .navigationTitle("Contents")
@@ -956,6 +984,8 @@ struct FullPageReaderView: View {
             HStack {
                 TextField("Search in book", text: $searchText)
                     .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Search in book") // [a11y #36]
+                    .accessibilityHint("Type at least two characters; results appear below")
                     .onSubmit { onSearch(searchText) }
                     .onChange(of: searchText) { _, v in
                         if v.count >= 2 { onSearch(v) }
@@ -963,6 +993,7 @@ struct FullPageReaderView: View {
                 if !searchText.isEmpty {
                     Text("\(searchResults.count) result\(searchResults.count == 1 ? "" : "s")")
                         .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityLabel("\(searchResults.count) result\(searchResults.count == 1 ? "" : "s")") // [a11y #36]
                 }
             }
             if !searchResults.isEmpty {
@@ -972,6 +1003,8 @@ struct FullPageReaderView: View {
                     } label: {
                         Text("Chapter \(pos.chapterIndex + 1), word \(pos.tokenIndex + 1)")
                     }
+                    .accessibilityLabel("Chapter \(pos.chapterIndex + 1), word \(pos.tokenIndex + 1)") // [a11y #36]
+                    .accessibilityHint("Go to this search result")
                 }
                 .frame(maxHeight: 180)
             }
