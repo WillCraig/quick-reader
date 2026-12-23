@@ -221,6 +221,56 @@ public enum DuplicateDetector {
     }
 }
 
+// MARK: - Theme palettes (§10) + per-book override resolution (§11, #29/#35)
+
+/// Hex colors for the §10 themes. The strip defaults to OLED Black (§10);
+/// Paper/Pure White/Sepia are light, Dim is dark gray. Consumed by the
+/// strip (`RsvpStripStyle`) and Full Page so the Appearance pickers and
+/// per-book theme overrides are live-effective, not just persisted (#35).
+public enum ThemePalette {
+    public struct Palette: Equatable, Sendable {
+        public var backgroundHex: String
+        public var textHex: String
+        public init(backgroundHex: String, textHex: String) {
+            self.backgroundHex = backgroundHex
+            self.textHex = textHex
+        }
+    }
+
+    public static func palette(for theme: String) -> Palette {
+        switch theme {
+        case "pureWhite": return Palette(backgroundHex: "#FFFFFF", textHex: "#111111")
+        case "sepia": return Palette(backgroundHex: "#F4ECD8", textHex: "#3B2F1E")
+        case "dim": return Palette(backgroundHex: "#2A2A2E", textHex: "#EDEDEF")
+        case "oledBlack": return Palette(backgroundHex: "#000000", textHex: "#FFFFFF")
+        default: return Palette(backgroundHex: "#FDFCF8", textHex: "#1A1A1A") // paper
+        }
+    }
+
+    /// §10 auto-switch: in system dark mode, light themes pair to Dim;
+    /// dark themes (dim/oledBlack) already suit dark mode and stay.
+    public static func effectiveTheme(_ theme: String, autoSwitchDark: Bool, systemDark: Bool) -> String {
+        guard autoSwitchDark, systemDark else { return theme }
+        switch theme {
+        case "paper", "pureWhite", "sepia": return "dim"
+        default: return theme
+        }
+    }
+}
+
+/// Nil-override resolution shared by global + per-book settings (§11):
+/// a nil BookSettings field means "use the global default" everywhere.
+public enum SettingsResolver {
+    public static func resolve<T>(_ overrideValue: T?, _ global: T) -> T {
+        overrideValue ?? global
+    }
+
+    /// §11 per-book speed memory: the override only wins when memory is on.
+    public static func speed(memoryEnabled: Bool, overrideWPM: Int?, globalWPM: Int) -> Int {
+        memoryEnabled ? (overrideWPM ?? globalWPM) : globalWPM
+    }
+}
+
 // MARK: - Linear full-text search (§5 fallback)
 
 public enum LinearSearch {

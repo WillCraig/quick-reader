@@ -15,6 +15,9 @@ struct LibraryView: View {
     @State private var showsImporter = false
     @State private var isImporting = false
     @State private var importError: String?
+    /// §11 duplicate behavior: "ask" (default) or "replace" (auto-replace).
+    @AppStorage("duplicateBehavior") private var duplicateBehavior = "ask"
+
     /// Files waiting to enter the import pipeline (fileImporter,
     /// Open-in via `incomingURLs`, drag-and-drop). Drained one file at a
     /// time by `runImportQueue` (§7.4, #26/#34).
@@ -275,6 +278,13 @@ struct LibraryView: View {
                     continue
                 }
                 let existing = batchKnownBooks[index]
+                // §11 duplicate behavior "replace" skips the prompt and
+                // replaces in place (place kept when the stream matches).
+                if duplicateBehavior == "replace" {
+                    let book = BookInserter.insert(prepared, into: modelContext, replacing: existing)
+                    batchKnownBooks[index] = book
+                    continue
+                }
                 let choice = await askPrompt(
                     kind: .duplicate(existing: existing, existingIndex: index, sameHash: sameHash),
                     prepared: prepared
