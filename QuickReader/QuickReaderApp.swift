@@ -42,6 +42,29 @@ private struct RootView: View {
     @Query(sort: \Book.lastReadAt, order: .reverse) private var books: [Book]
     @AppStorage("lastBookID") private var lastBookID = ""
     @AppStorage("returnedToLibrary") private var returnedToLibrary = true
+    // --- Steering RUN 2 (#6) delimited block: strip-window "Make readable" ---
+    @Environment(\.modelContext) private var modelContext
+    @State private var isMakingReadableInStrip = false
+
+    /// Mirrors ReaderView.makeReadable(): BookImporter OCR + book refresh.
+    private func makeReadableFromStrip(_ book: Book) async {
+        guard !isMakingReadableInStrip, let source = book.sourceFileName else { return }
+        isMakingReadableInStrip = true
+        defer { isMakingReadableInStrip = false }
+        guard let prepared = try? await BookImporter().makeReadable(sourceFileName: source) else { return }
+        book.isPdfPageMode = false
+        book.isOCR = true
+        book.ingestionDescription = prepared.ingestionDescription
+        book.tokenCacheFileName = prepared.tokenCacheFileName
+        book.wordCount = prepared.wordCount
+        book.chapterCount = prepared.chapters.count
+        book.chapters = prepared.chapters.enumerated().map {
+            ChapterInfoRecord(chapterIndex: $0.offset, title: $0.element.title, tokenCount: $0.element.tokens.count)
+        }
+        book.position = PositionRecord(chapterIndex: 0, tokenIndex: 0)
+        try? modelContext.save()
+    }
+    // --- End steering RUN 2 (#6) delimited block ---
 
     private var lastBook: Book? {
         if !lastBookID.isEmpty, let uuid = UUID(uuidString: lastBookID),
@@ -61,6 +84,13 @@ private struct RootView: View {
                 // Strip shape (§2): RSVP only, minimal chrome.
                 if let book = lastBook, !book.isPdfPageMode {
                     ReaderView(book: book)
+                } else if let book = lastBook, book.isPdfPageMode {
+                    // Steering RUN 2 (#6): only the page-mode branch gets OCR.
+                    ReaderPlaceholderView(
+                        bookTitle: book.title,
+                        position: book.bookPosition,
+                        onMakeReadable: { Task { await makeReadableFromStrip(book) } }
+                    )
                 } else {
                     ReaderPlaceholderView(
                         bookTitle: lastBook?.title ?? "No book open",
