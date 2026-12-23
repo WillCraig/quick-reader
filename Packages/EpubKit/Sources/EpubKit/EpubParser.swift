@@ -150,78 +150,214 @@ public enum EpubParser {
                 result: walker.walk(document: document.dom)))
         }
 
-        // Chapters are spine documents with at least one token. Cover
-        // pages, TOC pages and pure endnote files produce none and drop
-        // out; every anchor is remapped onto the retained numbering.
-        let retained = walked.filter { !$0.result.tokens.isEmpty }
-        guard !retained.isEmpty else {
-            throw EpubError.noChaptersParsed(file: fileName)
+        // --- logical chapters ---------------------------------------------
+        // EPUB producers chunk long books into arbitrary spine files that
+        // do not align with chapters (Gutenberg's Ebookmaker slices
+        // "on div" every ~140 KB), while the nav/NCX TOC points at real
+        // chapter starts via fragment ids inside those files. Chapters
+        // are therefore cut at TOC fragments: each walked document is
+        // split at the token where a TOC entry's fragment element sits
+        // (the walker already records every element id's token index in
+        // `bodyIDPositions`), and the pieces become chapters in reading
+        // order. Documents without resolvable TOC fragments keep the
+        // older one-file-one-chapter behaviour.
+        //
+        // Which TOC depth defines chapters? The shallowest depth with at
+        // least 8 resolved entries (falling back to the shallowest
+        // resolved depth overall): Gutenberg puts its 136 chapters at
+        // depth 0 with a couple of depth-1 subtitles that must not
+        // become chapters, while part-structured books put a handful of
+        // parts at depth 0 (too few to be the reading units) and their
+        // chapters below them.
+        var walkedByHref: [String: WalkedDocument] = [:]
+        for document in walked where walkedByHref[document.href] == nil {
+            walkedByHref[document.href] = document
         }
-        var retainedIndexBySpine: [Int: Int] = [:]
-        for (retainedIndex, document) in retained.enumerated() {
-            retainedIndexBySpine[document.spineIndex] = retainedIndex
-        }
-        let tokenCountsBySpine: [Int: Int] = Dictionary(
-            uniqueKeysWithValues: walked.map { ($0.spineIndex, $0.result.tokens.count) })
-
-        func mapPosition(spineIndex: Int, tokenIndex: Int) -> (chapterIndex: Int, tokenIndex: Int) {
-            if let retainedIndex = retainedIndexBySpine[spineIndex] {
-                let count = tokenCountsBySpine[spineIndex] ?? 0
-                return (retainedIndex, min(tokenIndex, count))
-            }
-            // Dropped chapter: anchor at the end of the previous retained
-            // chapter, or the start of the next one.
-            let previous = retained.last(where: { $0.spineIndex < spineIndex })
-            if let previous, let retainedIndex = retainedIndexBySpine[previous.spineIndex] {
-                return (retainedIndex, previous.result.tokens.count)
-            }
-            if let first = retained.first, let retainedIndex = retainedIndexBySpine[first.spineIndex] {
-                return (retainedIndex, 0)
-            }
-            return (0, 0) // unreachable: retained is non-empty
-        }
-
-        // --- chapters ------------------------------------------------------
         var titleByHref: [String: String] = [:]
         for entry in tocRaw where titleByHref[entry.resolvedHref] == nil {
             titleByHref[entry.resolvedHref] = entry.title
         }
 
-        var chapters: [EpubChapter] = []
-        chapters.reserveCapacity(retained.count)
-        for (retainedIndex, document) in retained.enumerated() {
-            var tokens = document.result.tokens
-            for index in tokens.indices {
-                tokens[index].chapterIndex = retainedIndex
+        let resolvedToc: [(entry: RawTocEntry, spineIndex: Int, tokenIndex: Int)] = tocRaw.compactMap { entry in
+            guard let fragment = entry.fragment,
+                  let document = walkedByHref[entry.resolvedHref],
+                  let pos = document.result.bodyIDPositions[fragment],
+                  pos.spineIndex == document.spineIndex
+            else { return nil }
+            return (entry, document.spineIndex, pos.tokenIndex)
+        }
+        let cutDepth: Int? = {
+            let depths = Array(Set(resolvedToc.map(\.entry.depth))).sorted()
+            for depth in depths where resolvedToc.filter({ $0.entry.depth == depth }).count >= 8 {
+                return depth
             }
-            let title = titleByHref[document.href]
-                ?? document.headingTitle
-                ?? "Chapter \(retainedIndex + 1)"
-            let count = tokens.count
-            let placements = document.result.images.map {
-                ImagePlacement(chapterIndex: retainedIndex,
-                               tokenIndex: min($0.tokenIndex, count),
-                               href: $0.href, altText: $0.altText)
+            return depths.first
+        }()
+        var cutsBySpine: [Int: [(token: Int, title: String)]] = [:]
+        if let cutDepth {
+            for item in resolvedToc where item.entry.depth == cutDepth {
+                cutsBySpine[item.spineIndex, default: []].append((item.tokenIndex, item.entry.title))
             }
-            let verses = document.result.verseBlocks.compactMap { block -> VerseBlockRef? in
-                let lines = block.lines.compactMap { line -> VerseLineSpan? in
-                    let start = min(line.start, count), end = min(line.end, count)
-                    return end > start ? VerseLineSpan(startToken: start, endToken: end) : nil
+            for spineIndex in cutsBySpine.keys {
+                var seen = Set<Int>()
+                cutsBySpine[spineIndex] = cutsBySpine[spineIndex]!
+                    .sorted { $0.token < $1.token }
+                    .filter { seen.insert($0.token).inserted }
+            }
+        }
+
+        /// One piece of a spine document inside one logical chapter.
+        /// `baseTokenIndex` is where the piece starts within its chapter
+        /// (non-zero for pieces merged across a file boundary).
+        struct Segment {
+            var spineIndex: Int
+            var start: Int
+            var end: Int
+            var chapterIndex: Int
+            var baseTokenIndex: Int
+        }
+        var segments: [Segment] = []
+        var chapterTokens: [[Token]] = []
+        var chapterTitles: [String] = []
+        var chapterHrefs: [String] = []
+
+        for document in walked {
+            let tokens = document.result.tokens
+            guard !tokens.isEmpty else { continue }
+            let docCuts = cutsBySpine[document.spineIndex] ?? []
+            // (start, end, title); a nil title marks the piece before a
+            // document's first cut — the tail of the previous chapter
+            // continuing across the (arbitrary) file boundary.
+            var parts: [(start: Int, end: Int, title: String?)] = []
+            if docCuts.isEmpty {
+                parts.append((0, tokens.count, titleByHref[document.href] ?? document.headingTitle))
+            } else {
+                if docCuts[0].token > 0 {
+                    parts.append((0, docCuts[0].token, nil))
                 }
-                guard !lines.isEmpty else { return nil }
-                return VerseBlockRef(chapterIndex: retainedIndex,
-                                     startTokenIndex: min(block.startTokenIndex, count),
-                                     kind: block.kind, lines: lines)
+                for (offset, cut) in docCuts.enumerated() {
+                    let end = offset + 1 < docCuts.count ? docCuts[offset + 1].token : tokens.count
+                    parts.append((cut.token, end, cut.title))
+                }
             }
+            for part in parts where part.end > part.start {
+                if part.title == nil, !chapterTokens.isEmpty {
+                    let chapterIndex = chapterTokens.count - 1
+                    let base = chapterTokens[chapterIndex].count
+                    chapterTokens[chapterIndex].append(contentsOf: tokens[part.start..<part.end])
+                    segments.append(Segment(
+                        spineIndex: document.spineIndex, start: part.start, end: part.end,
+                        chapterIndex: chapterIndex, baseTokenIndex: base))
+                } else {
+                    let chapterIndex = chapterTokens.count
+                    chapterTokens.append(Array(tokens[part.start..<part.end]))
+                    chapterTitles.append(
+                        part.title ?? titleByHref[document.href] ?? document.headingTitle
+                        ?? "Chapter \(chapterIndex + 1)")
+                    chapterHrefs.append(document.href)
+                    segments.append(Segment(
+                        spineIndex: document.spineIndex, start: part.start, end: part.end,
+                        chapterIndex: chapterIndex, baseTokenIndex: 0))
+                }
+            }
+        }
+        guard !chapterTokens.isEmpty else {
+            throw EpubError.noChaptersParsed(file: fileName)
+        }
+
+        // Renumber every token into its logical chapter (§4.2 positions
+        // are chapter-relative) and rebuild offsets with the tokenizer's
+        // own rule, so positions stay exact across file-boundary merges.
+        for chapterIndex in chapterTokens.indices {
+            var offset = 0
+            for tokenIndex in chapterTokens[chapterIndex].indices {
+                if tokenIndex > 0 {
+                    offset += chapterTokens[chapterIndex][tokenIndex].isParagraphStart ? 2 : 1
+                }
+                chapterTokens[chapterIndex][tokenIndex].chapterIndex = chapterIndex
+                chapterTokens[chapterIndex][tokenIndex].tokenIndex = tokenIndex
+                chapterTokens[chapterIndex][tokenIndex].characterOffset = offset
+                offset += chapterTokens[chapterIndex][tokenIndex].text.count
+            }
+        }
+
+        func chapterText(_ tokens: [Token]) -> String {
+            var text = ""
+            for (index, token) in tokens.enumerated() {
+                if index > 0 { text += token.isParagraphStart ? "\n\n" : " " }
+                text += token.text
+            }
+            return text
+        }
+
+        /// Maps a spine-document token position onto the logical chapter
+        /// numbering: the segment containing it, else the end of the
+        /// surrounding/previous piece, else the start of the book.
+        func mapPosition(spineIndex: Int, tokenIndex: Int) -> (chapterIndex: Int, tokenIndex: Int) {
+            if let segment = segments.last(where: {
+                $0.spineIndex == spineIndex && tokenIndex >= $0.start && tokenIndex < $0.end
+            }) {
+                return (segment.chapterIndex, segment.baseTokenIndex + (tokenIndex - segment.start))
+            }
+            if let segment = segments.last(where: {
+                $0.spineIndex == spineIndex && $0.end <= tokenIndex
+            }) {
+                return (segment.chapterIndex, segment.baseTokenIndex + (segment.end - segment.start))
+            }
+            if let segment = segments.last(where: { $0.spineIndex < spineIndex }) {
+                return (segment.chapterIndex, chapterTokens[segment.chapterIndex].count)
+            }
+            if let segment = segments.first {
+                return (segment.chapterIndex, segment.baseTokenIndex)
+            }
+            return (0, 0) // unreachable: chapters are non-empty here
+        }
+
+        // Placed images + verse blocks, remapped per segment.
+        var placementsByChapter: [Int: [ImagePlacement]] = [:]
+        var hrefsByChapter: [Int: [String]] = [:]
+        var versesByChapter: [Int: [VerseBlockRef]] = [:]
+        for document in walked {
+            for image in document.result.images {
+                let mapped = mapPosition(spineIndex: document.spineIndex, tokenIndex: image.tokenIndex)
+                placementsByChapter[mapped.chapterIndex, default: []].append(ImagePlacement(
+                    chapterIndex: mapped.chapterIndex, tokenIndex: mapped.tokenIndex,
+                    href: image.href, altText: image.altText))
+                if !(hrefsByChapter[mapped.chapterIndex]?.contains(image.href) ?? false) {
+                    hrefsByChapter[mapped.chapterIndex, default: []].append(image.href)
+                }
+            }
+            for block in document.result.verseBlocks {
+                guard let segment = segments.first(where: {
+                    $0.spineIndex == document.spineIndex
+                        && block.startTokenIndex >= $0.start && block.startTokenIndex < $0.end
+                }) else { continue }
+                let lines = block.lines.compactMap { line -> VerseLineSpan? in
+                    let start = max(line.start, segment.start), end = min(line.end, segment.end)
+                    guard end > start else { return nil }
+                    return VerseLineSpan(
+                        startToken: segment.baseTokenIndex + (start - segment.start),
+                        endToken: segment.baseTokenIndex + (end - segment.start))
+                }
+                guard let first = lines.first, let last = lines.last else { continue }
+                versesByChapter[segment.chapterIndex, default: []].append(VerseBlockRef(
+                    chapterIndex: segment.chapterIndex, startTokenIndex: first.startToken,
+                    kind: block.kind, lines: lines))
+            }
+        }
+
+        var chapters: [EpubChapter] = []
+        chapters.reserveCapacity(chapterTokens.count)
+        for chapterIndex in chapterTokens.indices {
             chapters.append(EpubChapter(
-                index: retainedIndex,
-                title: title,
-                href: document.href,
-                tokens: tokens,
-                text: document.result.text,
-                imageHrefs: document.result.imageHrefs,
-                imagePlacements: placements,
-                verseBlocks: verses))
+                index: chapterIndex,
+                title: chapterTitles[chapterIndex],
+                href: chapterHrefs[chapterIndex],
+                tokens: chapterTokens[chapterIndex],
+                text: chapterText(chapterTokens[chapterIndex]),
+                imageHrefs: hrefsByChapter[chapterIndex] ?? [],
+                imagePlacements: placementsByChapter[chapterIndex] ?? [],
+                verseBlocks: versesByChapter[chapterIndex] ?? []))
         }
 
         // --- footnotes: anchor definitions at their references ------------
@@ -303,10 +439,24 @@ public enum EpubParser {
         }
 
         // --- TOC with chapter indices ---------------------------------------
+        // A resolving fragment lands on its logical chapter (the segment
+        // containing the fragment element); anything else falls back to
+        // the first segment of the entry's spine document, or nil when
+        // that document produced no chapter (cover/TOC/endnote files).
         let toc = tocRaw.map { entry -> TocEntry in
             var chapterIndex: Int?
-            if let spineDocument = spineDocuments.first(where: { $0.href == entry.resolvedHref }) {
-                chapterIndex = retainedIndexBySpine[spineDocument.spineIndex]
+            if let document = walkedByHref[entry.resolvedHref] {
+                if let fragment = entry.fragment,
+                   let pos = document.result.bodyIDPositions[fragment],
+                   pos.spineIndex == document.spineIndex
+                {
+                    chapterIndex = mapPosition(
+                        spineIndex: document.spineIndex, tokenIndex: pos.tokenIndex).chapterIndex
+                } else {
+                    chapterIndex = segments.first(where: {
+                        $0.spineIndex == document.spineIndex
+                    })?.chapterIndex
+                }
             }
             return TocEntry(
                 title: entry.title,
