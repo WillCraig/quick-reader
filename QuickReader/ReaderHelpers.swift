@@ -331,7 +331,8 @@ public enum ImportedFontStore {
         guard CFArrayGetCount(descriptors) > 0,
               let first = CFArrayGetValueAtIndex(descriptors, 0) else { return nil }
         let descriptor = unsafeBitCast(first, to: CTFontDescriptor.self)
-        let name = CTFontDescriptorCopyPostScriptName(descriptor) as String
+        guard let value = CTFontDescriptorCopyAttribute(descriptor, kCTFontPostScriptNameKey) else { return nil }
+        let name = value as String
         return name.isEmpty ? nil : name
     }
 
