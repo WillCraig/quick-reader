@@ -133,6 +133,35 @@ final class TokenizerTests: XCTestCase {
         XCTAssertEqual(texts(tokens), ["New-York", "city", "lights."])
     }
 
+    func testHyphenatedCompoundSplitKeepsHyphenBeforeLowercase() {
+        // Compound split at its own hyphen: the hyphen is part of the word.
+        let tokens = tokenize("twenty-\none people waited here.")
+        XCTAssertEqual(texts(tokens), ["twenty-one", "people", "waited", "here."])
+        XCTAssertEqual(tokens[0].characterOffset, 0)
+    }
+
+    func testSoftHyphenRejoinDropsHyphenInLongWord() {
+        let tokens = tokenize("The examina-\ntion results came in.")
+        XCTAssertEqual(texts(tokens), ["The", "examination", "results", "came", "in."])
+    }
+
+    func testHyphenatedWellKnownKeepsHyphenBeforeLowercase() {
+        let tokens = tokenize("a well-\nknown author spoke today.")
+        XCTAssertEqual(texts(tokens), ["a", "well-known", "author", "spoke", "today."])
+    }
+
+    func testMergedWordWithCompleteFragmentsDropsHyphen() {
+        // Both fragments are complete words, but the rejoined form is a
+        // known single word, so the hyphen is soft hyphenation.
+        XCTAssertEqual(texts(tokenize("some-\nthing broke here.")), ["something", "broke", "here."])
+        XCTAssertEqual(texts(tokenize("with-\nout any doubt at all.")), ["without", "any", "doubt", "at", "all."])
+    }
+
+    func testMultiPartCompoundSplitKeepsHyphenBeforeLowercase() {
+        let tokens = tokenize("her mother-\nin-law smiled warmly.")
+        XCTAssertEqual(texts(tokens), ["her", "mother-in-law", "smiled", "warmly."])
+    }
+
     func testStandaloneEmDashAttachesToPreviousToken() {
         let tokens = tokenize("Hello — world again.")
         XCTAssertEqual(texts(tokens), ["Hello—", "world", "again."])
@@ -174,6 +203,50 @@ final class TokenizerTests: XCTestCase {
         let tokens = tokenize("See example.com today please.")
         XCTAssertEqual(tokens[1].text, "example.com")
         XCTAssertTrue(tokens[1].isURLOrEmail)
+    }
+
+    func testMissingSpaceSentenceBoundaryIsNotURL() {
+        // "ends.Now" has no space after the period: it is a run-on pair of
+        // words, not a bare domain, and must not get URL pacing.
+        let tokens = tokenize("This ends.Now we go on.")
+        XCTAssertEqual(tokens[1].text, "ends.Now")
+        XCTAssertFalse(tokens[1].isURLOrEmail)
+        XCTAssertEqual(tokens[1].punctuationClass, .none)
+    }
+
+    func testBareDomainRequiresKnownTLD() {
+        let unknown = tokenize("See example.zzz today please.")
+        XCTAssertFalse(unknown[1].isURLOrEmail)
+        let filename = tokenize("Open file.txt today please.")
+        XCTAssertFalse(filename[1].isURLOrEmail)
+    }
+
+    func testSentenceFinalAbbreviationGetsSentencePause() {
+        let tokens = tokenize("He bought apples, etc. She left quickly.")
+        XCTAssertEqual(texts(tokens), ["He", "bought", "apples,", "etc.", "She", "left", "quickly."])
+        XCTAssertEqual(tokens[3].punctuationClass, .sentenceEnd) // etc. before capital She
+    }
+
+    func testAbbreviationWithLowercaseContinuationStaysNone() {
+        let tokens = tokenize("He bought apples, etc. right now he left.")
+        XCTAssertEqual(tokens[3].punctuationClass, .none) // etc. before lowercase right
+    }
+
+    func testTitleAbbreviationBeforeCapitalNameStaysNone() {
+        // Capitalized next token is the title's complement, not a new
+        // sentence: Dr./Mr. never end a sentence.
+        let tokens = tokenize("Dr. Smith met Mr. Jones today.")
+        XCTAssertEqual(tokens[0].punctuationClass, .none)
+        XCTAssertEqual(tokens[3].punctuationClass, .none)
+    }
+
+    func testAbbreviationAtParagraphEndGetsParagraphPause() {
+        let tokens = Tokenizer.tokenize(chapterIndex: 0, paragraphs: [
+            ParagraphInput(text: "They brought chairs, etc."),
+            ParagraphInput(text: "Next para starts here."),
+        ])
+        XCTAssertEqual(tokens[3].text, "etc.")
+        XCTAssertEqual(tokens[3].punctuationClass, .paragraphEnd)
     }
 
     func testNumberTokenWithCommaKeepsNumberFlag() {

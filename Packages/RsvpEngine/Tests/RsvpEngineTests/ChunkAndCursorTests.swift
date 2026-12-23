@@ -88,39 +88,42 @@ final class ChunkAndCursorTests: XCTestCase {
         )
     }
 
-    func testChunkPacingUsesLongestWordAndTerminatingPunctuation() {
-        // Longest = "averylongword," (13 letters => 1.4). Its comma is NOT
-        // terminating, so it is ignored; terminating "." is 2.0.
+    func testChunkPacingSumsPerTokenMultipliers() {
+        // Per-token: "short" 1.0; "averylongword," 13 letters (1.4) x comma
+        // (1.5) = 2.1; "end." sentence-end 2.0. Frame multiplier is the sum
+        // so the frame lasts as long as the three words one at a time.
         let chunk = Chunk(tokens: [
             token("short"),
             token("averylongword,", punctuation: .comma),
             token("end.", punctuation: .sentenceEnd),
         ])
-        XCTAssertEqual(Pacing.chunkMultiplier(for: chunk, config: noRamp), 1.4 * 2.0, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.chunkMultiplier(for: chunk, config: noRamp), 1.0 + 1.4 * 1.5 + 2.0, accuracy: 1e-12)
     }
 
     func testChunkParagraphFirstFactor() {
+        // Paragraph-first applies to its own token (1.2); the other token
+        // contributes 1.0. Mid-paragraph chunk sums to 2.0.
         let chunk = Chunk(tokens: [
             token("first", paragraphStart: true),
             token("second."),
         ])
-        XCTAssertEqual(Pacing.chunkMultiplier(for: chunk, config: noRamp), 1.2, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.chunkMultiplier(for: chunk, config: noRamp), 1.2 + 1.0, accuracy: 1e-12)
         let midPara = Chunk(tokens: [token("first"), token("second.")])
-        XCTAssertEqual(Pacing.chunkMultiplier(for: midPara, config: noRamp), 1.0, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.chunkMultiplier(for: midPara, config: noRamp), 2.0, accuracy: 1e-12)
     }
 
-    func testChunkNumberFactorComesFromLongestTokenOnly() {
+    func testChunkNumberFactorAppliesPerToken() {
         let numberLongest = Chunk(tokens: [
-            token("1234567890123"), // 13 digits, longest
+            token("1234567890123"), // 13 digits: 1.4 length x 1.5 number
             token("end"),
         ])
-        XCTAssertEqual(Pacing.chunkMultiplier(for: numberLongest, config: noRamp), 1.4 * 1.5, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.chunkMultiplier(for: numberLongest, config: noRamp), 1.4 * 1.5 + 1.0, accuracy: 1e-12)
 
         let numberShorter = Chunk(tokens: [
-            token("42"), // number, but not longest
-            token("alongword"), // 9 letters => 1.2 length, longest
+            token("42"), // number token: 1.5, whether or not it is longest
+            token("alongword"), // 9 letters => 1.2 length
         ])
-        XCTAssertEqual(Pacing.chunkMultiplier(for: numberShorter, config: noRamp), 1.2, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.chunkMultiplier(for: numberShorter, config: noRamp), 1.5 + 1.2, accuracy: 1e-12)
     }
 
     func testChunkBlankBeatAfterParagraphEnd() {
@@ -141,8 +144,67 @@ final class ChunkAndCursorTests: XCTestCase {
             token("averylongwordhere", paragraphStart: true),
             token("end.", punctuation: .paragraphEnd),
         ])
-        XCTAssertEqual(Pacing.chunkMultiplier(for: chunk, config: config), 1.0, accuracy: 1e-12)
-        XCTAssertEqual(Pacing.chunkDurationMs(for: chunk, wpm: 300, config: config), 200, accuracy: 1e-9)
+        // Metronome per word: each token contributes 1.0, so a 2-word frame
+        // lasts 2 x 200ms at 300wpm (effective wpm still matches displayed).
+        XCTAssertEqual(Pacing.chunkMultiplier(for: chunk, config: config), 2.0, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.chunkDurationMs(for: chunk, wpm: 300, config: config), 400, accuracy: 1e-9)
+    }
+
+    func testChunkThreeAt450WpmFrameIsThreeWordDurations() {
+        // Regression: chunk 3 must not deliver 3x the displayed speed.
+        // Three plain words at 450wpm: frame = 3 x (60_000/450), and four
+        // such frames (12 tokens) cost the same as twelve 1-word frames.
+        let base = 60_000.0 / 450.0
+        let words = (0..<12).map { token("word\($0)") }
+        let chunks = Chunker.chunks(of: words, chunkSize: 3)
+        XCTAssertEqual(chunks.count, 4)
+        for chunk in chunks {
+            XCTAssertEqual(Pacing.chunkDurationMs(for: chunk, wpm: 450, config: noRamp), 3 * base, accuracy: 1e-9)
+        }
+        let chunkTotal = chunks.reduce(0.0) { $0 + Pacing.chunkDurationMs(for: $1, wpm: 450, config: noRamp) }
+        let singleTotal = words.reduce(0.0) { $0 + Pacing.durationMs(for: $1, wpm: 450, config: noRamp) }
+        XCTAssertEqual(chunkTotal, singleTotal, accuracy: 1e-9)
+        XCTAssertEqual(chunkTotal, 12 * base, accuracy: 1e-9)
+    }
+
+    func testChunkDurationEqualsSumOfTokenDurations() {
+        // Mixed multipliers incl. paragraph-first, comma, number and a
+        // paragraph-end terminator (2.5x + blank beat on that token).
+        let tokens = [
+            token("first", paragraphStart: true),
+            token("word,", punctuation: .comma),
+            token("12345"),
+            token("end.", punctuation: .paragraphEnd),
+        ]
+        let chunk = Chunk(tokens: tokens)
+        let expected = tokens.reduce(0.0) { $0 + Pacing.durationMs(for: $1, wpm: 450, config: noRamp) }
+        XCTAssertEqual(Pacing.chunkDurationMs(for: chunk, wpm: 450, config: noRamp), expected, accuracy: 1e-9)
+    }
+
+    func testChunkDurationWithRampEqualsSequentialTokenDurations() {
+        // Ramp applies per word at successive session indices, so a chunk
+        // starting mid-ramp costs exactly the same as its words singly.
+        let config = PacingConfig() // ramp on
+        let tokens = [
+            token("one"),
+            token("two,", punctuation: .comma),
+            token("three.", punctuation: .paragraphEnd),
+        ]
+        let chunk = Chunk(tokens: tokens)
+        let expectedWord = tokens.enumerated().reduce(0.0) { sum, pair in
+            sum + Pacing.wordDurationMs(for: pair.element, wpm: 300, config: config, sessionIndex: pair.offset)
+        }
+        XCTAssertEqual(
+            Pacing.chunkWordDurationMs(for: chunk, wpm: 300, config: config, sessionIndex: 0),
+            expectedWord, accuracy: 1e-9
+        )
+        let expectedFull = tokens.enumerated().reduce(0.0) { sum, pair in
+            sum + Pacing.durationMs(for: pair.element, wpm: 300, config: config, sessionIndex: pair.offset)
+        }
+        XCTAssertEqual(
+            Pacing.chunkDurationMs(for: chunk, wpm: 300, config: config, sessionIndex: 0),
+            expectedFull, accuracy: 1e-9
+        )
     }
 
     func testSessionPacerChunkAdvancesByWordCount() {
@@ -234,11 +296,25 @@ final class ChunkAndCursorTests: XCTestCase {
         var cursor = RsvpCursor(chapters: sampleChapters())
         XCTAssertTrue(cursor.goToChapter(2))
         XCTAssertEqual(cursor.position, BookPosition(chapterIndex: 2, tokenIndex: 0))
-        // Empty chapter resolves forward to the next non-empty chapter.
-        XCTAssertTrue(cursor.goToChapter(1))
+        // Already at the landing position: position did not change.
+        XCTAssertFalse(cursor.goToChapter(2))
+        XCTAssertEqual(cursor.position, BookPosition(chapterIndex: 2, tokenIndex: 0))
+        // Empty chapter resolves forward to chapter 2, which is where the
+        // cursor already is — again no movement, so false.
+        XCTAssertFalse(cursor.goToChapter(1))
         XCTAssertEqual(cursor.position, BookPosition(chapterIndex: 2, tokenIndex: 0))
         // Out of range leaves the cursor unchanged.
         XCTAssertFalse(cursor.goToChapter(42))
+        XCTAssertEqual(cursor.position, BookPosition(chapterIndex: 2, tokenIndex: 0))
+    }
+
+    func testCursorGoToChapterEmptyRequestReportsChangeWhenItMoves() {
+        // Requesting empty chapter 1 from chapter 0 resolves forward to
+        // chapter 2. The landing chapter differs from the request, but the
+        // position changed, so the return is true (documented semantics:
+        // callers confirm the exact chapter via position.chapterIndex).
+        var cursor = RsvpCursor(chapters: sampleChapters())
+        XCTAssertTrue(cursor.goToChapter(1))
         XCTAssertEqual(cursor.position, BookPosition(chapterIndex: 2, tokenIndex: 0))
     }
 
