@@ -10,8 +10,17 @@ a pure §9 position-conflict resolver, and a crash-safe local position file.
 - **Entitlements:** [`QuickReader/QuickReader.entitlements`](QuickReader/QuickReader.entitlements)
   declares that container under
   `com.apple.developer.icloud-container-identifiers`, enables the `CloudKit`
-  iCloud service, and sets `aps-environment` to `development`. It is wired via
-  `CODE_SIGN_ENTITLEMENTS` in `project.yml`.
+  and `CloudDocuments` iCloud services, and sets `aps-environment` to
+  `development`. For book source files in iCloud Drive (issue #33) it also
+  declares the **separate** `com.apple.developer.ubiquity-container-identifiers`
+  key with the same `iCloud.com.willcraig.QuickReader` container — that key
+  is what `url(forUbiquityContainerIdentifier:)` requires on device; the
+  CloudKit container key alone does not cover ubiquity access. (`project.yml`
+  already wires this file via `CODE_SIGN_ENTITLEMENTS`, no `project.yml`
+  change needed.) **INSTALL implication (#47):** the signed build must
+  provision/create this container (iCloud + CloudDocuments capability on
+  the App ID) or ubiquity resolution returns nil and §9 local fallback
+  applies — books keep working locally, they just don't sync.
 - **Code side:** `ModelContainerFactory` builds
   `ModelConfiguration(schema:…, cloudKitDatabase: .automatic)` — `.automatic`
   resolves the container identifier from the entitlements above.
@@ -60,23 +69,91 @@ library, positions, highlights, settings.
 
 **Does not sync:**
 
-- **Book files** (original EPUB/PDF) and **token caches** — by design (§9)
-  they live as files, not records: book files in the app's iCloud Drive
-  container when iCloud is on (both devices can open the book), token caches
-  in the local container and **regenerable per device** (rebuilt if missing,
-  excluded from sync). The iCloud *Drive* container/entitlement for book
-  files is ingestion workstream territory and is not added here; only the
-  CloudKit database container above is declared.
+- **Book source files** (original EPUB/PDF) — in the app's iCloud Drive
+  container (`Documents/Books` in the same container as CloudKit) when
+  iCloud is on, so both devices can open the book (§9); local container
+  when the gate is off / per-book local-only / iCloud unavailable. Wired by
+  issue #33 — see “Book files in iCloud Drive” below.
+- **Token caches** — **never sync**, by design (§9): always the local
+  container, **regenerable per device** (rebuilt from the canonical source
+  by `BookImporter.rebuild` if missing, excluded from sync).
 - **Position file** (below) — a per-device crash-recovery copy; the synced
   `PositionRecord` is the cross-device truth.
+
+## Book files in iCloud Drive (issue #33, SPEC §9/§11)
+
+`BookFileStore` (`QuickReader/Sync/BookFileStore.swift`) is the single
+resolver for where book files live. The *decision* is pure
+(`BookStoragePolicy.decide(iCloudEnabled:isLocalOnlyForBook:ubiquityAvailable:)`);
+only `BookFileStore.makeDefault` touches ubiquity APIs
+(`ubiquityIdentityToken` + `url(forUbiquityContainerIdentifier:)` with the
+same `SyncContainerPlan.cloudKitContainerIdentifier`, into
+`Documents/Books`). Inputs, in precedence order:
+
+1. **Global §11 gate off** (`iCloudEnabled` UserDefaults key — the same key
+   `SyncContainerPlan` reads; `SettingsView`'s toggle is another slice's
+   file and is currently disabled in the scaffold) → local.
+2. **Per-book local-only** (§11 “local-only books”) → local. The flag lives
+   in `BookLocalOnlyStore` (UserDefaults key `localOnlyBookIDs`, by book
+   UUID) and gates this device's writes/reads via
+   `TokenCacheStore.sourceURL`. ⚠️ Coordinator note: it is *device-local*
+   until a synced per-book field lands on `Book`/`BookSettings` (shared-file
+   territory outside #33's ownership); the resolver takes it as a plain
+   input, so wiring that field later is a one-line call-site change.
+3. **Ubiquity unavailable** (signed out, unprovisioned, directory
+   uncreatable) → local fallback; books keep working.
+4. Otherwise → iCloud Drive.
+
+Token caches ignore all of the above: always the legacy local directory
+(Application Support/QuickReaderBooks — byte-for-byte the pre-#33
+`containerDirectory()` path, so existing installs find caches in place).
+New imports write the source to the resolved location and the cache
+locally (`BookImporter.prepare(url:directory:)`; an explicit `directory:`
+keeps the legacy both-files-there behavior for tests/previews).
+
+- **Second-device flow (§9):** the synced `Book` record names the source
+  file; on the other device the source is found in the ubiquity container
+  while the token cache is absent by design → Reader's miss path checks
+  source presence (`TokenCacheStore.existingSourceURL`): present →
+  `BookImporter.rebuild` and proceed; absent → the plain-language
+  “This book's file isn't on this device yet — it may still be syncing
+  from iCloud.” state (never the bare “no token stream”). `rebuild` now
+  preserves the canonical
+  `sourceFileName` (previously it wrote a duplicate source under a new
+  UUID name that nothing referenced) and writes a fresh local cache.
+  Source files are immutable after import, so there is no content conflict
+  to resolve; caches are regenerable, so there is nothing to merge.
+- **Download-on-demand:** a ubiquity file that arrives as a placeholder
+  (`.<name>.icloud`) resolves to its real URL with state `.notDownloaded`;
+  `ensureDownloaded` kicks `startDownloadingUbiquitousItem` and polls
+  (60 s bound inside `rebuild`/`makeReadable`), then proceeds. On timeout
+  or when the file is nowhere on this device, callers get a plain-language
+  `ImporterError.unreadable` (“isn't on this device yet…”), never a parse
+  attempt against placeholder bytes.
+- **Migration (existing installs):** `migrateSourceIfNeeded` copies a
+  legacy local source into `Documents/Books` when policy says it belongs
+  there — size-verified, never overwriting an existing synced copy, and
+  **never deleting the local original** (it is the only copy until the
+  synced leg is confirmed on a second device, #40). `rebuild` triggers it
+  opportunistically (best-effort; failure changes nothing).
+- **Storage used (§11 Data):** `BookFileStore.diskUsageBytes(sourceFileNames:tokenCacheFileNames:)`
+  sums each physical source (either location) + local cache once;
+  placeholders/missing count 0. The Settings UI figure itself is the
+  settings slice's file.
+- **Simulator caveat:** none of this verifies real ubiquity sync — the
+  simulator has no iCloud account. Compile + local-path behavior are
+  unit-tested (`QuickReaderTests/BookFileStoreTests.swift`); the
+  two-device sync leg is issue #40 after install.
 
 ## Position conflict rule (SPEC §9)
 
 `PositionConflictResolver` (`QuickReader/Sync/PositionConflict.swift`,
-Foundation only) implements §9 verbatim:
+Foundation only) implements §9 as clarified by case (c′) (issue #16):
 
 > “the further position wins only if it's newer *and* from a session that
-> played ≥ 30 s; otherwise newest timestamp wins.”
+> played ≥ 30 s; otherwise newest timestamp wins.” Case (c′): a further-but-
+> newer position from a session that played < 30 s does **not** win — the
+> nearer (existing) position is kept.
 
 Inputs per side: `BookPosition` + `updatedAt` + `lastSessionSeconds`
 (`PositionSnapshot`). “Further” is `(chapterIndex, tokenIndex)` order
@@ -86,31 +163,27 @@ Inputs per side: `BookPosition` + `updatedAt` + `lastSessionSeconds`
 |---|---|---|
 | (a) Further + newer + session ≥ 30 s | Further | Rule (`furtherNewerAndSessionAtLeast30Seconds`) |
 | (b) Further + **older** (nearer is newer), any seconds | Nearer (newest) | Fallback |
-| (c) Further + newer + session **< 30 s** | **Further** | Fallback (`newestTimestampWins`) |
+| (c′) Further + newer + session **< 30 s** | **Nearer** | Case (c′) (`nearerWinsFurtherNewerButSessionUnder30Seconds`) |
 
 Equal positions → newer timestamp's metadata wins (ties: larger session
 length, then local). Equal timestamps with different positions → further
 wins the tie. NaN session lengths count as below any threshold.
 
-### ⚠️ Ambiguity in case (c) — flagged for the coordinator
+### Case (c′) — decided (issue #16)
 
-Under the **literal reading** implemented above, case (c) returns the further
-entry because it is also the newest — which makes the ≥ 30 s clause
-**semantically redundant**: a newer further entry always wins (rule or
-fallback), an older further entry always loses (fallback). The clause only
-decides *which path* (`reason`) produced the result.
+The former literal reading of case (c) returned the further entry via the
+fallback because it was also the newest — which made the ≥ 30 s clause
+**semantically redundant**: a newer further entry always won (rule or
+fallback), an older further entry always lost (fallback).
 
-The **alternative reading** gives the clause teeth: “further wins only if
-newer **and** ≥ 30 s; otherwise the **nearer** entry wins” — flipping (c) to
-nearer. That matches the §9 parenthetical (“prevents an accidental open on
-the other device from wiping your place”) under a different accident model:
-a short session that somehow lands *ahead* is distrusted even though newest.
-
-F implements the literal reading because the brief pinned (c) that way, and
-keeps the rule/fallback paths distinct (`PositionResolutionReason`) so
-flipping (c) is a one-line change in `resolve` plus its pinned test
-(`furtherNewerShortSessionNewestWins`). **Coordinator: please confirm which
-reading SPEC intends before position sync is relied on cross-device.**
+**Decision (issue #16): case (c′) wins.** Further + newer + session < 30 s
+→ the **nearer (existing) position wins**, even though the further entry
+has the newest timestamp. The ≥ 30 s clause must actually change outcomes,
+matching the §9 anti-accidental-open intent (“prevents an accidental open
+on the other device from wiping your place”): a short session that jumps
+far ahead is distrusted even though newest. `resolve` returns the distinct
+reason `nearerWinsFurtherNewerButSessionUnder30Seconds` for (c′), pinned by
+`furtherNewerShortSessionNearWins` in `SyncTests.swift`.
 
 ## Crash-safe local position file (SPEC §9, §4.6)
 
@@ -163,14 +236,24 @@ the book file (§9) regardless.
 - `GlobalSettings` sync vs the launch gate: the gate reads `UserDefaults`
   pre-container; reconciling the synced record with the key (single source
   of truth) belongs with whoever wires the Settings UI toggle live.
-- iCloud Drive book-file storage (§9) is not wired here (ingestion owns book
-  files); `Book.sourceFileName`/`tokenCacheFileName` already anticipate it.
+- iCloud Drive book-file storage (§9) is wired by issue #33
+  (`BookFileStore`, above) including local fallback, per-book/global
+  local-only gating, placeholder download-on-demand, and copy-only
+  migration. Real ubiquity sync is **not** simulator-verifiable; the
+  signed-device two-device leg is issue #40.
+- Per-book local-only flag is device-local (`BookLocalOnlyStore`) until a
+  synced model field exists — see the coordinator note above.
 
 ## Tests
 
-`QuickReaderTests/SyncTests.swift`: §9 truth table (a/b/c, boundary 30 s,
+`QuickReaderTests/SyncTests.swift`: §9 truth table (a/b/c′, boundary 30 s,
 equal-position metadata, ties, symmetry, NaN), `PositionFileStore`
 round-trip/corrupt/truncated/foreign-book/invalid/overwrite-no-temp-litter/
 stray-temp/remove, `BatchedPositionWriter` flush/debounce/cancel, and the
 container plan + factory fallback (injected builders — no CloudKit needed).
+`QuickReaderTests/BookFileStoreTests.swift` (issue #33): storage policy
+truth table (gate precedence, cache-always-local), per-book registry,
+location resolution, placeholder/download classification, migration
+(copy-never-delete, gated), `makeDefault` gating, `diskUsageBytes`, and
+prepare→cache-loss→rebuild round-trip with a generated minimal EPUB.
 Run via the scheme described in `README.md`.

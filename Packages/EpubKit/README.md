@@ -62,9 +62,11 @@ file and the problem (§12), safe to show verbatim (`error.message` /
    `calibre:series` / `calibre:series_index`; manifest and spine order.
    Cover: `properties="cover-image"` → EPUB 2 `<meta name="cover">` →
    manifest item id `cover`.
-2. **Chapters.** One chapter per spine XHTML document that yields at
-   least one token (cover pages, TOC pages and pure endnote files yield
-   none and drop out, with all indices remapped). Titles resolve
+2. **Chapters.** One chapter per linear spine XHTML document that yields at
+   least one token (`linear="no"` spine items — cover and other auxiliary
+   pages — are excluded outright, even when they carry text; cover pages,
+   TOC pages and pure endnote files yield no tokens and drop out, with all
+   indices remapped). Titles resolve
    **EPUB 3 nav → EPUB 2 NCX → first heading → `"Chapter N"`**; spine
    boundaries define the chapters themselves. Nav/NCX entries are kept
    flattened in document order as `book.toc` (NCX `playOrder` honoured
@@ -195,8 +197,10 @@ Custom central-directory reader (`ZipReader.swift`):
 
 `EpubError` cases: `emptyFile`, `unreadableFile`, `corruptZip`,
 `unsupportedZipFeature`, `missingContainerXML`, `invalidContainerXML`,
-`missingOPF`, `invalidOPF`, `missingFile`, `noChaptersParsed` — each
-with `message` naming file + problem.
+`missingOPF`, `invalidOPF`, `missingFile`, `noChaptersParsed`,
+`drmProtected` — each with `message` naming file + problem.
+`drmProtected` is thrown before any parsing when the archive carries
+`META-INF/encryption.xml` (SPEC §1: DRM books cannot be imported).
 
 **Partial import:** a missing or malformed spine chapter is skipped
 with a plain-language entry in `book.warnings`, and the chapters that
@@ -213,6 +217,17 @@ Normalisation: lower-cased, leading/trailing non-alphanumerics trimmed
 `don't`). `search("term")` returns all positions; a multi-word query
 is a **phrase** search (consecutive tokens, same chapter). Footnote
 and table text is not indexed (§5/§7.1 step 4).
+
+Since #24 the index is also **persisted**: `FullTextIndexStore` writes
+a versioned `FullTextIndexFile` (`currentVersion` 1) beside the
+per-book token cache (`<id>.tokens.json` → `<id>.searchindex.json`),
+regenerable and excluded from sync like the cache (§9) — a missing,
+corrupt, or future-version file loads as nil and is rebuilt from the
+tokens. Generic builders `init(tokenChapters:)` (a `[[Token]]` cache,
+array coordinates are truth) and `init(tokens:)` (a flat stamped
+stream, e.g. PDF reflow) feed any ingest path, and
+`rankedSearch(_:limit:)` ranks phrase hits before scattered
+all-terms-in-chapter hits for search-in-book (§5).
 
 ## Limitations (deliberate, v1)
 
@@ -247,7 +262,7 @@ and table text is not indexed (§5/§7.1 step 4).
 cd Packages/EpubKit && swift test
 ```
 
-9 XCTest cases. Fixtures are built **in code at test time** — a
+11 XCTest cases. Fixtures are built **in code at test time** — a
 hand-written zip writer (STORE, or DEFLATE via Compression) assembles:
 mimetype, container.xml, OPF (series + editor-role creator + cover),
 EPUB 3 nav (nested entries), two XHTML chapters (heading, paragraphs,
@@ -259,8 +274,10 @@ chapter 1, definition in a tokenless endnotes file, heading-fallback
 title). Assertions cover metadata, chapter count/titles, token
 counts/flags/punctuation/offsets, footnote exclusion + anchor, cover
 bytes, index term & phrase search at known positions, DEFLATE parity,
-corrupt/truncated zip errors, missing container/OPF errors, and
-partial import around a missing spine file. No real or copyrighted
+corrupt/truncated zip errors, missing container/OPF errors,
+partial import around a missing spine file, DRM rejection (fake
+`META-INF/encryption.xml` on an otherwise-valid EPUB), and exclusion
+of a `linear="no"` spine item that carries text. No real or copyrighted
 `.epub` is committed anywhere (parser behaviour was additionally
 spot-checked against public-domain Project Gutenberg EPUBs during
 development, scratch only).

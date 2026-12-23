@@ -55,14 +55,90 @@ public struct EpubImageRef: Codable, Equatable, Sendable {
 /// One table encountered in the body (SPEC §5: tables render as tables in
 /// Full Page; in RSVP they are skipped with a tappable "Table — view"
 /// card). `tokenIndex` is the insertion point: the index of the first
-/// token after the table.
+/// token after the table. Cell text is kept out of the token stream but
+/// carried here (whitespace-collapsed, `colspan` expanded) so Full Page
+/// can draw a real grid (§5, issue #20). `rows` defaults to empty so
+/// pre-#20 caches still decode.
 public struct TableRef: Codable, Equatable, Sendable {
     public var chapterIndex: Int
     public var tokenIndex: Int
+    /// Grid rows, top to bottom; each row is its cells left to right.
+    public var rows: [[String]]
+    /// `<caption>` text when the table declared one.
+    public var caption: String?
 
-    public init(chapterIndex: Int, tokenIndex: Int) {
+    public init(chapterIndex: Int, tokenIndex: Int, rows: [[String]] = [], caption: String? = nil) {
         self.chapterIndex = chapterIndex
         self.tokenIndex = tokenIndex
+        self.rows = rows
+        self.caption = caption
+    }
+
+    private enum CodingKeys: String, CodingKey { case chapterIndex, tokenIndex, rows, caption }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        chapterIndex = try c.decode(Int.self, forKey: .chapterIndex)
+        tokenIndex = try c.decode(Int.self, forKey: .tokenIndex)
+        rows = try c.decodeIfPresent([[String]].self, forKey: .rows) ?? []
+        caption = try c.decodeIfPresent(String.self, forKey: .caption)
+    }
+}
+
+/// One `<img>` placed in a chapter body (SPEC §5, issue #19).
+/// `tokenIndex` is the insertion point: the token before which the
+/// image renders (== chapter token count for a trailing image). Image
+/// bytes live in ``EpubBook/imageDataByHref`` keyed by `href`, loaded
+/// only for placements that actually occur in chapter bodies.
+public struct ImagePlacement: Codable, Equatable, Sendable {
+    public var chapterIndex: Int
+    public var tokenIndex: Int
+    /// Book-internal path resolved against the OPF directory.
+    public var href: String
+    /// `alt` attribute when present (caption/fallback text).
+    public var altText: String?
+
+    public init(chapterIndex: Int, tokenIndex: Int, href: String, altText: String? = nil) {
+        self.chapterIndex = chapterIndex
+        self.tokenIndex = tokenIndex
+        self.href = href
+        self.altText = altText
+    }
+}
+
+/// Whether a preserved-line block is poetry/verse or code/preformatted
+/// text (SPEC §5, issue #21).
+public enum VerseKind: String, Codable, Equatable, Sendable {
+    case verse
+    case code
+}
+
+/// One preserved line inside a ``VerseBlockRef``: the token range
+/// `[startToken, endToken)` in the chapter token stream.
+public struct VerseLineSpan: Codable, Equatable, Sendable {
+    public var startToken: Int
+    public var endToken: Int
+
+    public init(startToken: Int, endToken: Int) {
+        self.startToken = startToken
+        self.endToken = endToken
+    }
+}
+
+/// A poetry/verse/code block detected by line structure (`<pre>`,
+/// verse-classed containers, or `<br>`-broken lines) (SPEC §5,
+/// issue #21). Lines are preserved for Full Page rendering and let
+/// RSVP step line-by-line instead of reflowing to prose words.
+public struct VerseBlockRef: Codable, Equatable, Sendable {
+    public var chapterIndex: Int
+    public var startTokenIndex: Int
+    public var kind: VerseKind
+    public var lines: [VerseLineSpan]
+
+    public init(chapterIndex: Int, startTokenIndex: Int, kind: VerseKind, lines: [VerseLineSpan]) {
+        self.chapterIndex = chapterIndex
+        self.startTokenIndex = startTokenIndex
+        self.kind = kind
+        self.lines = lines
     }
 }
 
@@ -102,14 +178,20 @@ public struct EpubChapter: Codable, Equatable, Sendable {
     public var text: String
     /// Resolved hrefs of `<img>` elements seen in this chapter, in order.
     public var imageHrefs: [String]
+    /// Image placements with token insertion points (issue #19).
+    public var imagePlacements: [ImagePlacement]
+    /// Detected poetry/code blocks with line token ranges (issue #21).
+    public var verseBlocks: [VerseBlockRef]
 
-    public init(index: Int, title: String, href: String, tokens: [Token], text: String, imageHrefs: [String] = []) {
+    public init(index: Int, title: String, href: String, tokens: [Token], text: String, imageHrefs: [String] = [], imagePlacements: [ImagePlacement] = [], verseBlocks: [VerseBlockRef] = []) {
         self.index = index
         self.title = title
         self.href = href
         self.tokens = tokens
         self.text = text
         self.imageHrefs = imageHrefs
+        self.imagePlacements = imagePlacements
+        self.verseBlocks = verseBlocks
     }
 }
 
@@ -135,6 +217,10 @@ public struct EpubBook: Codable, Equatable, Sendable {
     /// Full-text inverted index built from `chapters` at parse time
     /// (SPEC §7.1 step 6).
     public var fullTextIndex: FullTextIndex
+    /// Bytes of images actually placed in chapter bodies, keyed by
+    /// resolved href (issue #19). Manifest images never referenced from
+    /// a chapter body stay metadata-only in `images`.
+    public var imageDataByHref: [String: Data]
 
     public init(
         metadata: EpubMetadata,
@@ -144,7 +230,8 @@ public struct EpubBook: Codable, Equatable, Sendable {
         images: [EpubImageRef] = [],
         coverData: Data? = nil,
         toc: [TocEntry] = [],
-        warnings: [String] = []
+        warnings: [String] = [],
+        imageDataByHref: [String: Data] = [:]
     ) {
         self.metadata = metadata
         self.chapters = chapters
@@ -154,6 +241,7 @@ public struct EpubBook: Codable, Equatable, Sendable {
         self.coverData = coverData
         self.toc = toc
         self.warnings = warnings
+        self.imageDataByHref = imageDataByHref
         self.fullTextIndex = FullTextIndex(chapters: chapters)
     }
 

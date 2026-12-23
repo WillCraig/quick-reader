@@ -11,6 +11,7 @@ struct BookSheetView: View {
     let book: Book
     @Environment(\.modelContext) private var modelContext
     @State private var showsReader = false
+    @State private var showsPerBookSettings = false
 
     // #27/#28 additive state (metadata editor, create + edit annotation sheets).
     @State private var showsMetadataEditor = false
@@ -113,6 +114,16 @@ struct BookSheetView: View {
                 .listRowSeparator(.hidden)
             }
 
+            // Per-book settings (§3/§10–§11, #29): additive hook; the
+            // sheet itself is PerBookSettingsView.
+            Section("Reading Settings") {
+                Button {
+                    showsPerBookSettings = true
+                } label: {
+                    Label("Per-book settings…", systemImage: "slider.horizontal.3")
+                }
+            }
+
             Section("Chapters") {
                 if (book.chapters ?? []).isEmpty {
                     Text("No chapter list yet — TOC arrives with ingestion (SPEC §7).")
@@ -198,6 +209,11 @@ struct BookSheetView: View {
         }
         .fullScreenCover(isPresented: $showsReader) {
             ReaderView(book: book)
+        }
+        .sheet(isPresented: $showsPerBookSettings) {
+            NavigationStack {
+                PerBookSettingsView(book: book)
+            }
         }
         // #27/#28 additive sheets.
         .sheet(isPresented: $showsMetadataEditor) {

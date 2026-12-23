@@ -1,3 +1,4 @@
+import EpubKit
 import PdfIngestion
 import RsvpEngine
 import SwiftData
@@ -34,6 +35,7 @@ struct ReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     // Settings (§11) via @AppStorage, same keys as SettingsView.
     @AppStorage("defaultWPM") private var defaultWPM = 450
@@ -48,7 +50,15 @@ struct ReaderView: View {
     @AppStorage("titleCardDuration") private var titleCardDuration = 1.2
     @AppStorage("stripFontSize") private var stripFontSize = 34.0
     @AppStorage("pageFontSize") private var pageFontSize = 17.0
+    @AppStorage("perBookSpeedMemory") private var perBookSpeedMemory = true
+    @AppStorage("pageFont") private var pageFont = "New York"
+    @AppStorage("stripFont") private var stripFont = "SF Pro"
+    @AppStorage("pageTheme") private var pageTheme = "paper"
+    @AppStorage("stripTheme") private var stripTheme = "oledBlack"
+    @AppStorage("autoSwitchDark") private var autoSwitchDark = false
     @AppStorage("keepScreenAwake") private var keepScreenAwake = true
+    @AppStorage("sessionRecap") private var sessionRecap = true
+    @AppStorage("finishedThreshold") private var finishedThreshold = 0.98
     @AppStorage("paginationMode") private var paginationMode = "paginated"
     @AppStorage("lastReaderMode") private var lastReaderMode = "rsvp"
     @AppStorage("lastBookID") private var lastBookID = ""
@@ -58,6 +68,10 @@ struct ReaderView: View {
     @State private var chapterTitles: [String] = []
     @State private var footnotes: [FootnoteRef] = []
     @State private var tableRefs: [TokenCacheFile.TableMarker] = []
+    // §5 Full Page assets (issues #19/#21; additive wiring only).
+    @State private var imagePlacements: [TokenCacheFile.ImagePlacementData] = []
+    @State private var verseBlocks: [TokenCacheFile.VerseBlockData] = []
+    @State private var showsVerseChoice = false
     @State private var loaded = false
     @State private var loadError: String?
 
@@ -74,26 +88,90 @@ struct ReaderView: View {
     @State private var teleStartToken: Int = 0
     @State private var firstVisibleToken: Int = 0
     @State private var searchResults: [BookPosition] = []
+    // #24: search-in-book sheet + lazily loaded persisted index (nil until first search).
+    @State private var showsSearchInBook = false
+    @State private var searchIndex: FullTextIndex?
     @State private var playingSeconds: Double = 0
+    /// §9 crash-safe local position file, batched writes (§4.6). Owned here
+    /// so the pause path flushes it and `advanceFrame` schedules periodic
+    /// writes through the same writer.
+    @State private var positionFileWriter = BatchedPositionWriter(store: PositionFileStore())
+    @State private var playingSecondsAtLastPeriodicSave: Double = 0
     @State private var wordsThisSession = 0
+    // [stats #32] Reading-stats recorder (SPEC §8/§9): turns the two counters
+    // above into ReadingSession records at pause/background/disappear ends.
+    @State private var statsRecorder = StatsRecorder()
     @State private var isMakingReadable = false
     @State private var wasPlayingBeforeResize = false
     @State private var resizeSettleCounter = 0
     @State private var lastPinchScale: CGFloat = 1
     @State private var isFinished = false
+    @State private var showsRecap = false
 
     init(book: Book) {
         self.book = book
         _position = State(initialValue: book.bookPosition)
-        let storedMode = UserDefaults.standard.string(forKey: "lastReaderMode") ?? "rsvp"
+        // §11 default mode applies until a "last mode" exists; after any
+        // session the §3 resume rule (last mode) takes precedence — once.
+        let storedMode = UserDefaults.standard.string(forKey: "lastReaderMode")
+            ?? UserDefaults.standard.string(forKey: "defaultReadingMode")
+            ?? "rsvp"
         _mode = State(initialValue: ReaderMode(storageValue: storedMode))
     }
 
     // MARK: Derived
 
-    private var chunkSize: Int { Chunker.normalizedChunkSize(chunkSizeSetting) }
+    // Effective settings (§29): BookSettings override wins, nil → global
+    // @AppStorage. Recomputed on access, so per-book edits apply live.
+    private var chunkSize: Int {
+        Chunker.normalizedChunkSize(SettingsResolver.resolve(book.settings?.chunkSize, chunkSizeSetting))
+    }
+    private var effectiveTrailLength: Int {
+        SettingsResolver.resolve(book.settings?.previewTrailLength, previewTrailLength)
+    }
+    private var effectivePageFontSize: Double {
+        SettingsResolver.resolve(book.settings?.pageFontSize, pageFontSize)
+    }
+    private var effectiveStripFontSize: Double {
+        SettingsResolver.resolve(book.settings?.stripFontSize, stripFontSize)
+    }
+    private var effectivePageTheme: String {
+        ThemePalette.effectiveTheme(
+            SettingsResolver.resolve(book.settings?.pageThemeRaw, pageTheme),
+            autoSwitchDark: autoSwitchDark, systemDark: colorScheme == .dark
+        )
+    }
+    private var effectiveStripTheme: String {
+        ThemePalette.effectiveTheme(
+            SettingsResolver.resolve(book.settings?.stripThemeRaw, stripTheme),
+            autoSwitchDark: autoSwitchDark, systemDark: colorScheme == .dark
+        )
+    }
+    /// Opening speed for this book (§11 memory toggle honored both ways).
+    private var effectiveInitialWPM: Int {
+        SettingsResolver.speed(
+            memoryEnabled: perBookSpeedMemory,
+            overrideWPM: book.settings?.overrideWPM,
+            globalWPM: defaultWPM
+        )
+    }
+    /// Effective §4.3 config (§23/#29): the book's pacing override JSON when
+    /// set, else the persisted global config (`PacingSettings`). Rebuilt on
+    /// every access and `computeDuration` re-reads it per frame, so pacing
+    /// edits from Settings apply live to `SessionPacer` — no restart (§11).
     private var pacingConfig: PacingConfig {
-        PacingConfig(smartPacing: smartPacing, rampInEnabled: rampIn)
+        PacingSettings.effectiveConfig(
+            global: PacingSettings.globalConfig(),
+            perBookJSON: book.settings?.pacingConfigJSON
+        )
+    }
+
+    // §5/issue #21: one-time explain-and-remember verse choice, per book.
+    private var verseChoiceKey: String { "verseStepChoice-\(book.id.uuidString)" }
+    private var verseChoiceStored: String? { UserDefaults.standard.string(forKey: verseChoiceKey) }
+    private var verseStepEnabled: Bool { verseChoiceStored == "line" }
+    private func storeVerseChoice(_ value: String) {
+        UserDefaults.standard.set(value, forKey: verseChoiceKey)
     }
     private var currentChapterTokens: [Token] {
         chapters.indices.contains(position.chapterIndex) ? chapters[position.chapterIndex] : []
@@ -111,9 +189,13 @@ struct ReaderView: View {
         SentencePeekModel.peek(in: currentChapterTokens, around: position.tokenIndex)
     }
     private var stripStyle: RsvpStripStyle {
-        RsvpStripStyle(fontSize: CGFloat(stripFontSize), orpColorHex: orpColorHex,
-                       orpBold: orpBold, orpUnderline: orpUnderline,
-                       trailLength: previewTrailLength, textColorHex: "#FFFFFF")
+        let palette = ThemePalette.palette(for: effectiveStripTheme)
+        return RsvpStripStyle(
+            fontSize: CGFloat(effectiveStripFontSize), fontName: stripFont,
+            orpColorHex: orpColorHex, orpBold: orpBold, orpUnderline: orpUnderline,
+            trailLength: effectiveTrailLength, textColorHex: palette.textHex,
+            backgroundHex: palette.backgroundHex
+        )
     }
 
     private func cursorAt(_ pos: BookPosition) -> RsvpCursor {
@@ -192,6 +274,10 @@ struct ReaderView: View {
         }
         .task { await loadBook() }
         .onDisappear {
+            // [stats #32] Flush even mid-play (isPlaying may still be true here).
+            _ = statsRecorder.flush(book: book, context: modelContext,
+                                    currentWords: wordsThisSession, currentSeconds: playingSeconds,
+                                    endPosition: position)
             savePosition()
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -203,9 +289,17 @@ struct ReaderView: View {
         }
         .onChange(of: isPlaying) { _, playing in
             UIApplication.shared.isIdleTimerDisabled = playing && keepScreenAwake
-            if playing { scheduleControlsAutoHide() }
+            if playing {
+                // [stats #32] Open a stats segment at the resume position.
+                statsRecorder.beginSegmentIfNeeded(position: position, at: Date())
+                scheduleControlsAutoHide()
+            }
             else { showsControls = true; savePosition() }
         }
+        // §11 live effect: a pacing toggle change re-times the current frame
+        // immediately (multiplier edits are re-read per frame in computeDuration).
+        .onChange(of: smartPacing) { _, _ in frameDuration = computeDuration(at: position) }
+        .onChange(of: rampIn) { _, _ in frameDuration = computeDuration(at: position) }
         .onChange(of: mode) { old, new in
             lastReaderMode = new.rawValue
             if new == .fullPage && old == .rsvp {
@@ -222,6 +316,21 @@ struct ReaderView: View {
         .onChange(of: showsPeek) { _, peek in
             if peek { isPlaying = false }
         }
+        .onChange(of: position) { _, newPosition in
+            // §5/#21: first entry into a verse/code block asks once per
+            // book how RSVP should step through preserved lines.
+            guard verseChoiceStored == nil, !verseBlocks.isEmpty,
+                  VerseLineStepper.verseBlock(containing: newPosition.tokenIndex, chapterIndex: newPosition.chapterIndex, in: verseBlocks) != nil
+            else { return }
+            isPlaying = false
+            showsVerseChoice = true
+        }
+        .alert("Poetry or code detected", isPresented: $showsVerseChoice) {
+            Button("Step line by line") { storeVerseChoice("line") }
+            Button("Read as words") { storeVerseChoice("words") }
+        } message: {
+            Text("This book has verse or code with preserved line breaks. RSVP can step one line at a time instead of reflowing it into prose words. Your choice is remembered for this book.")
+        }
         .focusable()
         .onKeyPress { press in handleKey(press) }
         // §4.6 batched saves every 5s while playing.
@@ -230,6 +339,11 @@ struct ReaderView: View {
                 try? await Task.sleep(for: .seconds(5))
                 if isPlaying { savePosition() }
             }
+        }
+        .alert("Session recap", isPresented: $showsRecap) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(recapText)
         }
         .sheet(isPresented: compactPeekBinding) {
             if let peekModel {
@@ -241,6 +355,21 @@ struct ReaderView: View {
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Resume") { showsPeek = false } } }
                 }
                 .presentationDetents([.medium, .large])
+            }
+        }
+        // #24 hook: search-in-book sheet over the persisted index. A tap
+        // sets the shared §4.2 position, so it jumps in RSVP and Full
+        // Page alike; highlighting applies when Full Page is showing.
+        .sheet(isPresented: $showsSearchInBook) {
+            SearchInBookView(
+                chapterTitles: chapterTitles,
+                tokenCacheFileName: book.tokenCacheFileName,
+                isPdfPageMode: book.isPdfPageMode,
+                preloadedChapters: chapters.isEmpty ? nil : chapters
+            ) { pos in
+                isPlaying = false
+                setPosition(pos)
+                highlightToken = pos.tokenIndex
             }
         }
         }
@@ -270,6 +399,11 @@ struct ReaderView: View {
                 Image(systemName: showsControls ? "eye.slash" : "eye")
             }
             .accessibilityLabel("Toggle controls")
+            // #24 hook: present search-in-book (see SearchInBookView.swift).
+            Button { showsSearchInBook = true } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .accessibilityLabel("Search in Book")
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
@@ -300,10 +434,14 @@ struct ReaderView: View {
             case .fullPage:
                 FullPageReaderView(
                     content: FullPageContent.build(chapterTokens: currentChapterTokens, footnotes: footnotes,
-                                                   tableMarkers: tableRefs, chapterIndex: position.chapterIndex),
+                                                   tableMarkers: tableRefs, chapterIndex: position.chapterIndex,
+                                                   imagePlacements: imagePlacements, verseBlocks: verseBlocks),
                     chapterTitles: chapterTitles.isEmpty ? chapters.indices.map { "Chapter \($0 + 1)" } : chapterTitles,
                     chapterIndex: position.chapterIndex,
-                    fontSize: CGFloat(pageFontSize),
+                    fontSize: CGFloat(effectivePageFontSize),
+                    fontName: pageFont,
+                    backgroundHex: ThemePalette.palette(for: effectivePageTheme).backgroundHex,
+                    textColorHex: ThemePalette.palette(for: effectivePageTheme).textHex,
                     isPaginated: paginationMode == "paginated",
                     highlightToken: highlightToken,
                     onPositionChange: { token in firstVisibleToken = token },
@@ -317,7 +455,7 @@ struct ReaderView: View {
                     },
                     searchResults: searchResults,
                     onSearch: { query in
-                        searchResults = LinearSearch.search(query: query, chapters: chapters)
+                        searchResults = indexedSearch(query) // #24: persisted index, was LinearSearch
                     },
                     onJumpToPosition: { pos in
                         setPosition(pos); highlightToken = pos.tokenIndex
@@ -330,7 +468,7 @@ struct ReaderView: View {
                     chapterIndex: position.chapterIndex,
                     startTokenIndex: teleStartToken,
                     wpm: pacer.wpm,
-                    fontSize: CGFloat(pageFontSize) + 4,
+                    fontSize: CGFloat(effectivePageFontSize) + 4,
                     onPositionApprox: { pos in setPosition(pos) }
                 )
                 .id("tele-\(position.chapterIndex)-\(teleStartToken)")
@@ -350,6 +488,7 @@ struct ReaderView: View {
             chapterTitle: chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "Chapter \(position.chapterIndex + 1)",
             isPlaying: isPlaying && !showsPeek,
             frameDurationSeconds: frameDuration,
+            titleCardDurationSeconds: titleCardDuration,
             showsTitleCard: showsTitleCard,
             onAdvance: { advanceFrame() },
             onTapPlayPause: { togglePlay() },
@@ -364,9 +503,8 @@ struct ReaderView: View {
                 showsControls = true
             },
             onPinchFont: { delta in
-                let base = CGFloat(stripFontSize)
-                let next = min(72, max(16, base * delta))
-                stripFontSize = Double(next.rounded())
+                let next = min(72, max(16, CGFloat(effectiveStripFontSize) * delta))
+                setStripFontSize(next)
             },
             onShowControls: {
                 showsControls = true
@@ -424,11 +562,25 @@ struct ReaderView: View {
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
+    // MARK: - Indexed search (#24 hook, SPEC §5/§7.1 step 6)
+
+    /// Search via the persisted index — loaded lazily on first use, then
+    /// held for this reader session; pre-#24 imports (no index file)
+    /// build from the in-memory chapters instead. Returns the index's
+    /// exact §4.2 postings; no linear scan.
+    private func indexedSearch(_ query: String) -> [BookPosition] {
+        if let searchIndex { return searchIndex.search(query) }
+        let loaded = BookImporter.loadSearchIndex(tokenCacheFileName: book.tokenCacheFileName)
+            ?? FullTextIndex(tokenChapters: chapters)
+        searchIndex = loaded
+        return loaded.search(query)
+    }
+
     // MARK: - Loading
 
     private func loadBook() async {
         if loaded { return }
-        pacer = SessionPacer(wpm: defaultWPM, config: pacingConfig)
+        pacer = SessionPacer(wpm: effectiveInitialWPM, config: pacingConfig)
         if book.isPdfPageMode {
             loaded = true
             return
@@ -439,7 +591,17 @@ struct ReaderView: View {
             return
         }
         // Regenerate from stored source (§9 caches are regenerable).
+        // — delimited #33 edit (steering 2 item 7): a book that just
+        // synced down may have its source present (possibly an iCloud
+        // placeholder) while its cache never synced — rebuild and proceed
+        // below. If the source itself isn't on this device yet, say so
+        // plainly instead of the bare "no token stream".
         if let source = book.sourceFileName {
+            guard TokenCacheStore.existingSourceURL(for: book) != nil else {
+                loadError = "This book's file isn't on this device yet — it may still be syncing from iCloud."
+                loaded = true
+                return
+            }
             do {
                 let prepared = try await BookImporter().rebuild(sourceFileName: source)
                 apply(cache: prepared.tokenCache())
@@ -463,15 +625,42 @@ struct ReaderView: View {
     }
 
     private func apply(cache: TokenCacheFile) {
+        searchIndex = nil // chapters changed: reload/rebuild lazily on next search (#24)
         chapters = cache.chapters
         chapterTitles = cache.chapterTitles
         footnotes = cache.footnotes
         tableRefs = cache.tableRefs
+        imagePlacements = cache.imagePlacements
+        verseBlocks = cache.verseBlocks
+        // §9 restore (book-open / launch path): when both the crash-safe
+        // local file and the SwiftData store-of-record position exist,
+        // resolve them through PositionConflictResolver via the pure
+        // PositionRestorePolicy seam (candidates are validated/clamped
+        // before the resolver sees them). SwiftData remains the store of
+        // record; the file is the crash-safe mirror + conflict input. The
+        // resolved position is not written back here — the next
+        // savePosition() persists it to both stores, and re-resolving on a
+        // later open is stable.
+        let storedSnapshot = book.position.map {
+            PositionSnapshot(
+                position: $0.bookPosition,
+                updatedAt: $0.updatedAt,
+                lastSessionSeconds: $0.lastSessionSeconds
+            )
+        }
+        let filePosition = positionFileWriter.store.load(bookID: book.id)
+        if let restored = PositionRestorePolicy.resolvedPosition(
+            stored: storedSnapshot,
+            file: filePosition,
+            chapterTokenCounts: cache.chapters.map(\.count)
+        ) {
+            position = restored
+        }
         let normalized = cursorAt(position).position
         position = normalized
         firstVisibleToken = normalized.tokenIndex
         teleStartToken = normalized.tokenIndex
-        pacer = SessionPacer(wpm: pacer.wpm == 0 ? defaultWPM : pacer.wpm, config: pacingConfig)
+        pacer = SessionPacer(wpm: pacer.wpm == 0 ? effectiveInitialWPM : pacer.wpm, config: pacingConfig)
         frameDuration = computeDuration(at: normalized)
     }
 
@@ -561,16 +750,46 @@ struct ReaderView: View {
 
     private func advanceFrame() {
         let usedDuration = frameDuration
+        // §5/#21 line-step: inside a verse/code block with the per-book
+        // "line" choice, one frame moves to the next line start (and
+        // past the last line exits the block) instead of one word.
+        if verseStepEnabled {
+            if let next = VerseLineStepper.nextLineStart(after: position.tokenIndex, chapterIndex: position.chapterIndex, in: verseBlocks) {
+                wordsThisSession += max(1, next - position.tokenIndex)
+                playingSeconds += usedDuration
+                setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: next))
+                return
+            }
+            if let block = VerseLineStepper.verseBlock(containing: position.tokenIndex, chapterIndex: position.chapterIndex, in: verseBlocks),
+               let last = block.lines.last, last.end > position.tokenIndex {
+                wordsThisSession += last.end - position.tokenIndex
+                playingSeconds += usedDuration
+                setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: last.end))
+                return
+            }
+        }
         var cursor = cursorAt(position)
         let oldChapter = position.chapterIndex
-        guard cursor.advanceByChunk() != 0 else {
+        let advanced = cursor.advanceByChunk()
+        guard advanced != 0 else {
             isPlaying = false
             finishBook()
             return
         }
-        wordsThisSession += chunkSize
+        // Actual tokens advanced (a partial chunk at chapter/book end moves
+        // fewer than `chunkSize`); never credit words never shown.
+        wordsThisSession += advanced
         playingSeconds += usedDuration
         setPosition(cursor.position)
+        // §4.6/§9 periodic save: schedule a batched crash-safe file write
+        // every ~5 s of playback so a crash mid-playback loses at most the
+        // current batch window, not the whole session.
+        if PositionRestorePolicy.shouldSavePeriodic(
+            elapsedSinceLastSave: playingSeconds - playingSecondsAtLastPeriodicSave
+        ) {
+            playingSecondsAtLastPeriodicSave = playingSeconds
+            persistPositionToFile(flush: false)
+        }
         if cursor.position.chapterIndex != oldChapter, pauseAtChapterEnd {
             isPlaying = false
         }
@@ -581,6 +800,16 @@ struct ReaderView: View {
         book.shelf = .finished
         isFinished = true
         savePosition()
+        // §11 session recap toggle gates the end-of-book recap (§4.6).
+        if sessionRecap { showsRecap = true }
+    }
+
+    private var recapText: String {
+        let minutes = Int(playingSeconds / 60)
+        let averageWPM = playingSeconds > 0
+            ? Int(Double(wordsThisSession) / (playingSeconds / 60))
+            : pacer.wpm
+        return "\(wordsThisSession) words · \(minutes) min · avg \(averageWPM) wpm"
     }
 
     private func move(byWords words: Int) {
@@ -616,7 +845,35 @@ struct ReaderView: View {
     private func setWpm(_ value: Int, flash: Bool = true) {
         let snapped = Pacing.snappedWpm(value)
         pacer.wpm = snapped
+        // §11 per-book speed memory: persist the chosen speed on this book
+        // (and only then — the toggle off means global default always wins).
+        if perBookSpeedMemory {
+            ensureBookSettings().overrideWPM = snapped
+            try? modelContext.save()
+        }
         if flash { flashSpeed(snapped) }
+    }
+
+    /// The book's settings record, created on first write (§29).
+    private func ensureBookSettings() -> BookSettings {
+        if let existing = book.settings { return existing }
+        let created = BookSettings()
+        created.book = book
+        book.settings = created
+        modelContext.insert(created)
+        return created
+    }
+
+    /// Pinch / ⌘± strip size (§4.4): writes the per-book override when one
+    /// is in effect, otherwise the global strip size as before.
+    private func setStripFontSize(_ points: CGFloat) {
+        let value = Double(points.rounded())
+        if book.settings?.stripFontSize != nil {
+            ensureBookSettings().stripFontSize = value
+            try? modelContext.save()
+        } else {
+            stripFontSize = value
+        }
     }
 
     private func changeSpeed(by delta: Int) {
@@ -651,18 +908,47 @@ struct ReaderView: View {
         record.lastSessionSeconds = playingSeconds
         book.lastReadAt = Date()
         if book.progressFraction < 1 {
-            book.shelf = .currentlyReading
             let total = chapters.reduce(0) { $0 + $1.count }
             if total > 0 {
                 var read = position.tokenIndex
                 for i in 0..<position.chapterIndex where chapters.indices.contains(i) { read += chapters[i].count }
                 book.progressFraction = min(1, Double(read) / Double(total))
             }
+            // §11 auto-mark Finished at the threshold (default ≥98%),
+            // not only at the literal last word.
+            book.shelf = (finishedThreshold > 0 && book.progressFraction >= finishedThreshold)
+                ? .finished : .currentlyReading
+        }
+        // [stats #32] Record a ReadingSession at real session ends. The 5 s
+        // batched save above only runs while playing, so the !isPlaying
+        // guard keeps this to pause/background/finish boundaries; repeat
+        // calls are no-ops (recorder baselines already advanced).
+        if !isPlaying {
+            _ = statsRecorder.flush(book: book, context: modelContext,
+                                    currentWords: wordsThisSession, currentSeconds: playingSeconds,
+                                    endPosition: position)
         }
         try? modelContext.save()
+        // §9/§4.6: every save (pause, disappear, background, finish —
+        // plus the periodic task above) also writes the crash-safe local
+        // position file, flushed immediately so no batch window loses it.
+        persistPositionToFile(flush: true)
         lastBookID = book.id.uuidString
         lastReaderMode = mode.rawValue
         returnedToLibrary = false
+    }
+
+    /// Write the current position through the batched crash-safe file
+    /// writer. `flush: true` on the pause/background path (SPEC §9 "on
+    /// every pause"); `flush: false` for the periodic mid-playback path,
+    /// where the writer's batch window coalesces the write.
+    private func persistPositionToFile(flush: Bool) {
+        positionFileWriter.schedule(
+            bookID: book.id,
+            position: position,
+            sessionSeconds: playingSeconds
+        )
+        if flush { positionFileWriter.flush() }
     }
 
     // MARK: - Keyboard (§4.4)
@@ -684,10 +970,10 @@ struct ReaderView: View {
             peekButtonTapped(); return .handled
         }
         if press.key == KeyEquivalent("+"), press.modifiers.contains(.command) {
-            stripFontSize = min(72, stripFontSize + 2); return .handled
+            setStripFontSize(min(72, CGFloat(effectiveStripFontSize) + 2)); return .handled
         }
         if press.key == KeyEquivalent("-"), press.modifiers.contains(.command) {
-            stripFontSize = max(16, stripFontSize - 2); return .handled
+            setStripFontSize(max(16, CGFloat(effectiveStripFontSize) - 2)); return .handled
         }
         switch press.key {
         case .upArrow:
