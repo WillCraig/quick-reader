@@ -385,6 +385,33 @@ struct ImporterRebuildTests {
         #expect(contents.filter { $0 != "input.epub" }.count == 2) // 1 source + 1 rebuilt cache
     }
 
+    @Test("Load-fail → source present → rebuild → load-ok (steering 2 item 7, Reader load path seam)")
+    func loadFailRebuildLoadOk() async throws {
+        let dir = try makeBookTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let input = dir.appendingPathComponent("input.epub")
+        try makeMinimalEPUB().write(to: input)
+        let importer = BookImporter()
+        let prepared = try await importer.prepare(url: input, directory: dir)
+
+        // Simulate the second-device state behind item 7: cache absent
+        // (never synced, §9), source present. Reader's load path is
+        // TokenCacheStore.load → nil, source present, rebuild, proceed.
+        try FileManager.default.removeItem(at: dir.appendingPathComponent(prepared.tokenCacheFileName))
+        #expect(TokenCacheStore.load(fileName: prepared.tokenCacheFileName, directory: dir) == nil)
+        let store = BookFileStore(localDirectory: dir, iCloudDirectory: nil, iCloudEnabled: false)
+        let present = store.existingSourceURL(forFileName: prepared.sourceFileName)
+        #expect(present == dir.appendingPathComponent(prepared.sourceFileName))
+        // And when the source itself is absent, the seam reports nil —
+        // the condition Reader maps to "isn't on this device yet".
+        #expect(store.existingSourceURL(forFileName: "ghost.epub") == nil)
+
+        let rebuilt = try await importer.rebuild(sourceFileName: prepared.sourceFileName, directory: dir)
+        let loaded = TokenCacheStore.load(fileName: rebuilt.tokenCacheFileName, directory: dir)
+        #expect(loaded != nil)
+        #expect(loaded?.chapters.flatMap { $0 }.count == prepared.wordCount)
+    }
+
     @Test("rebuild of a missing source throws a plain-language ImporterError")
     func rebuildMissingSourceThrows() async throws {
         let dir = try makeBookTempDirectory()

@@ -320,6 +320,12 @@ public enum TokenCacheStore {
         try? data.write(to: (directory ?? BookImporter.cacheDirectory()).appendingPathComponent(fileName), options: [.atomic])
     }
 
+    private static func store(for book: Book) -> BookFileStore {
+        BookFileStore.makeDefault(
+            isLocalOnlyForBook: BookLocalOnlyStore.isLocalOnly(bookID: book.id)
+        )
+    }
+
     /// Resolves a book's source file across local/iCloud locations (§9):
     /// the existing file wins (real URL even for an iCloud placeholder —
     /// a download is kicked off so a following read can succeed);
@@ -327,14 +333,22 @@ public enum TokenCacheStore {
     /// per-book local-only registry for this book.
     public static func sourceURL(for book: Book) -> URL? {
         guard let name = book.sourceFileName else { return nil }
-        let store = BookFileStore.makeDefault(
-            isLocalOnlyForBook: BookLocalOnlyStore.isLocalOnly(bookID: book.id)
-        )
+        let store = store(for: book)
         if let existing = store.existingSourceURL(forFileName: name) {
             _ = store.startDownloadingIfNeeded(at: existing)
             return existing
         }
         return store.sourceURL(forFileName: name)
+    }
+
+    /// The book's source IF present on this device in any location (real
+    /// file, or an iCloud placeholder whose real URL is returned), else
+    /// nil. Presence seam for the Reader load path (issue #33 steering):
+    /// load-fail + source present → `BookImporter.rebuild`; load-fail +
+    /// source absent → the "isn't on this device yet" plain-language state.
+    public static func existingSourceURL(for book: Book) -> URL? {
+        guard let name = book.sourceFileName else { return nil }
+        return store(for: book).existingSourceURL(forFileName: name)
     }
 }
 

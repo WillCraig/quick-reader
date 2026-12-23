@@ -113,8 +113,12 @@ keeps the legacy both-files-there behavior for tests/previews).
 
 - **Second-device flow (§9):** the synced `Book` record names the source
   file; on the other device the source is found in the ubiquity container
-  while the token cache is absent by design → Reader's existing miss path
-  calls `BookImporter.rebuild`, which now preserves the canonical
+  while the token cache is absent by design → Reader's miss path checks
+  source presence (`TokenCacheStore.existingSourceURL`): present →
+  `BookImporter.rebuild` and proceed; absent → the plain-language
+  “This book's file isn't on this device yet — it may still be syncing
+  from iCloud.” state (never the bare “no token stream”). `rebuild` now
+  preserves the canonical
   `sourceFileName` (previously it wrote a duplicate source under a new
   UUID name that nothing referenced) and writes a fresh local cache.
   Source files are immutable after import, so there is no content conflict

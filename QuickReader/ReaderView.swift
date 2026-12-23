@@ -439,7 +439,17 @@ struct ReaderView: View {
             return
         }
         // Regenerate from stored source (§9 caches are regenerable).
+        // — delimited #33 edit (steering 2 item 7): a book that just
+        // synced down may have its source present (possibly an iCloud
+        // placeholder) while its cache never synced — rebuild and proceed
+        // below. If the source itself isn't on this device yet, say so
+        // plainly instead of the bare "no token stream".
         if let source = book.sourceFileName {
+            guard TokenCacheStore.existingSourceURL(for: book) != nil else {
+                loadError = "This book's file isn't on this device yet — it may still be syncing from iCloud."
+                loaded = true
+                return
+            }
             do {
                 let prepared = try await BookImporter().rebuild(sourceFileName: source)
                 apply(cache: prepared.tokenCache())
