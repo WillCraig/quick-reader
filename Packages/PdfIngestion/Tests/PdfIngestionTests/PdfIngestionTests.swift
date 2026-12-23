@@ -2,6 +2,7 @@ import XCTest
 import Foundation
 import CoreGraphics
 import CoreText
+import PDFKit
 @testable import PdfIngestion
 import RsvpEngine
 
@@ -267,6 +268,141 @@ final class PdfIngestionTests: XCTestCase {
                       "expected bold token: \(result.tokens.map { ($0.text, $0.isBold, $0.isItalic) })")
         XCTAssertTrue(result.tokens.contains { $0.text == "Italic" && $0.isItalic },
                       "expected italic token: \(result.tokens.map { ($0.text, $0.isBold, $0.isItalic) })")
+    }
+
+    // MARK: - Classification math (issue #37: mean over text pages only)
+
+    func testClassifyMeanPerTextPageCountsTextPagesOnly() throws {
+        // 4 text pages of 90 chars (mean 90 < 100 gate) + 4 sub-threshold
+        // pages of 19 chars. Buggy math (total/textPageCount = 436/4 = 109)
+        // would route this to reflow; correct text-page mean (90) must not.
+        let borderline = try PdfIngestor.classify(
+            pageCharacterCounts: [90, 90, 90, 90, 19, 19, 19, 19])
+        XCTAssertEqual(borderline.path, .pageModeScanned)
+        XCTAssertEqual(borderline.pageCount, 8)
+        XCTAssertEqual(borderline.fractionOfPagesWithText, 0.5, accuracy: 0.001)
+        XCTAssertEqual(borderline.averageCharactersPerPage, 54.5, accuracy: 0.001)
+
+        // Same shape, text pages comfortably over the gate -> reflow.
+        let dense = try PdfIngestor.classify(
+            pageCharacterCounts: [150, 150, 150, 150, 0, 0, 0, 0])
+        XCTAssertEqual(dense.path, .reflow)
+
+        // Exactly at the gate (>= 100 mean over text pages) -> reflow.
+        let atGate = try PdfIngestor.classify(pageCharacterCounts: [100, 100])
+        XCTAssertEqual(atGate.path, .reflow)
+
+        XCTAssertThrowsError(try PdfIngestor.classify(pageCharacterCounts: [])) { error in
+            guard let pdfError = error as? PdfIngestionError,
+                  case .emptyDocument = pdfError else {
+                XCTFail("Expected emptyDocument, got \(error)")
+                return
+            }
+        }
+    }
+
+    func testMixedTextAndShortPagePDFClassifiesByTextPageMean() throws {
+        // Real generated PDF: 4 prose pages (~90 chars each, under the
+        // 100 gate) interleaved with 4 short pages (~16 chars, under the
+        // 20-char text-page gate). Fraction of text pages = 0.5, but the
+        // text-page mean is < 100, so this must be page mode — sub-gate
+        // page characters must not inflate the density (see unit above).
+        let prose: [DrawnLine] = [
+            .init(text: "Borderline prose carries honest words here today.", x: 72, y: 700),
+            .init(text: "A second plain line follows right on now.", x: 72, y: 680),
+        ]
+        let short: [DrawnLine] = [
+            .init(text: "Page number nine", x: 72, y: 700),
+        ]
+        let data = try makePDF(pages: [prose, short, prose, short, prose, short, prose, short])
+        let classification = try PdfIngestor.classify(pdf: data)
+        XCTAssertEqual(classification.pageCount, 8)
+        XCTAssertEqual(classification.fractionOfPagesWithText, 0.5, accuracy: 0.001)
+        XCTAssertEqual(classification.path, .pageModeScanned, classification.reason)
+    }
+
+    // MARK: - Password-protected PDFs (issue #37)
+
+    /// Minimal hand-written 1-page PDF whose trailer carries a Standard
+    /// security `/Encrypt` dict (V=1/R=2, zero O/U). No password unlocks
+    /// it — that is fine: PDFKit reports `isLocked == true`, the exact
+    /// state `PdfIngestor` must refuse. (Neither CGPDFContext nor
+    /// PDFKit exposes an API to *write* an encrypted PDF, hence the
+    /// hand-rolled bytes; generated in code like every fixture here.)
+    func makeLockedPDF() -> Data {
+        var out: [UInt8] = []
+        func append(_ s: String) { out.append(contentsOf: s.utf8) }
+        append("%PDF-1.4\n")
+        let stream = "BT /F1 24 Tf 72 720 Td (Hello locked world) Tj ET"
+        let bodies = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << >> >>",
+            "<< /Length \(stream.utf8.count) >>\nstream\n\(stream)\nendstream",
+        ]
+        var offsets: [Int] = []
+        for (index, body) in bodies.enumerated() {
+            offsets.append(out.count)
+            append("\(index + 1) 0 obj\n\(body)\nendobj\n")
+        }
+        let xref = out.count
+        append("xref\n0 5\n0000000000 65535 f \n")
+        for offset in offsets { append(String(format: "%010d 00000 n \n", offset)) }
+        let zeros = String(repeating: "00", count: 32)
+        let id = "4e0f46666826f6abce95677eb28c678f"
+        append("trailer\n<< /Size 5 /Root 1 0 R /ID [<\(id)><\(id)>] "
+            + "/Encrypt << /Filter /Standard /V 1 /R 2 /O <\(zeros)> /U <\(zeros)> /P -3904 >> >>\n"
+            + "startxref\n\(xref)\n%%EOF\n")
+        return Data(out)
+    }
+
+    func testPasswordProtectedPDFThrowsDedicatedError() throws {
+        let data = makeLockedPDF()
+        // Fixture sanity: PDFKit really sees this file as locked, so the
+        // assertions below exercise the isLocked branch, not corruption.
+        let document = try XCTUnwrap(PDFDocument(data: data))
+        XCTAssertTrue(document.isLocked)
+
+        XCTAssertThrowsError(try PdfIngestor.checkNotLocked(document)) { error in
+            guard let pdfError = error as? PdfIngestionError,
+                  case .passwordProtected = pdfError else {
+                XCTFail("Expected passwordProtected, got \(error)")
+                return
+            }
+        }
+        for attempt: (Data) throws -> Void in [
+            { _ = try PdfIngestor.classify(pdf: $0) },
+            { _ = try PdfIngestor.ingest(pdf: $0) },
+            { _ = try PdfIngestor.reflow(pdf: $0) },
+        ] {
+            XCTAssertThrowsError(try attempt(data)) { error in
+                guard let pdfError = error as? PdfIngestionError,
+                      case .passwordProtected = pdfError else {
+                    XCTFail("Expected passwordProtected, got \(error)")
+                    return
+                }
+                XCTAssertTrue(
+                    pdfError.plainLanguageMessage.contains("password-protected"),
+                    pdfError.plainLanguageMessage)
+            }
+        }
+    }
+
+    // MARK: - Footnote wording (issue #37 item 8: never promise popovers)
+
+    func testPDFResultsNeverPromiseFootnotes() throws {
+        // PDF footnotes stay inline (documented limitation): the result
+        // carries none, and no Book Sheet string may claim otherwise.
+        let reflowed = try PdfIngestor.reflow(pdf: bornDigitalPDF())
+        XCTAssertTrue(reflowed.footnotes.isEmpty)
+        XCTAssertFalse(
+            reflowed.bookSheetDescription.lowercased().contains("footnote"),
+            reflowed.bookSheetDescription)
+
+        let scanned = try PdfIngestor.pageMode(pdf: makePDF(pages: [[]]))
+        XCTAssertFalse(
+            scanned.bookSheetDescription.lowercased().contains("footnote"),
+            scanned.bookSheetDescription)
     }
 
     // MARK: - Errors

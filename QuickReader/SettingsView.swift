@@ -1,10 +1,14 @@
+import RsvpEngine
+import SwiftData
 import SwiftUI
 
-/// Global Settings skeleton (SPEC §11), grouped RSVP / Reading / Appearance /
-/// Library / Data. Trivial controls bind to @AppStorage; the synced
-/// GlobalSettings SwiftData record (SPEC §9) is wired up by workstream F.
-/// Every setting must eventually take effect live — no restart (§11).
+/// Global Settings (SPEC §11), grouped RSVP / Reading / Appearance /
+/// Library / Data. Controls bind to @AppStorage (UserDefaults, the live
+/// per-device source ReaderView reads); the pacing values additionally
+/// mirror onto the synced GlobalSettings record (§9, see PacingSettings).
+/// Every setting takes effect live — no restart (§11).
 struct SettingsView: View {
+    @Environment(\.modelContext) private var modelContext
     // RSVP
     @AppStorage("defaultWPM") private var defaultWPM = 450
     @AppStorage("perBookSpeedMemory") private var perBookSpeedMemory = true
@@ -38,9 +42,14 @@ struct SettingsView: View {
     @AppStorage("finishedThreshold") private var finishedThreshold = 0.98
     @AppStorage("duplicateBehavior") private var duplicateBehavior = "ask"
 
+    @Query(sort: \Book.title) private var books: [Book]
+
     @State private var showsAdvancedPacing = false
     @State private var showsDataAlert = false
     @State private var dataAlertMessage = ""
+    @State private var storageUsedText = "—"
+    @State private var isRebuildingCaches = false
+    @State private var showsDeleteConfirm = false
 
     private var defaultWPMBinding: Binding<Double> {
         Binding(
@@ -66,6 +75,139 @@ struct SettingsView: View {
         } message: {
             Text(dataAlertMessage)
         }
+        // Toggle edits here (vs. the Advanced sheet's sliders) also mirror
+        // to the synced GlobalSettings record (§9/§23).
+        .onChange(of: smartPacing) { _, _ in syncPacingMirror() }
+        .onChange(of: rampIn) { _, _ in syncPacingMirror() }
+        .onChange(of: iCloudEnabled) { _, _ in syncICloudGateMirror() }
+        .task { refreshStorageUsed() }
+    }
+
+    private func syncPacingMirror() {
+        PacingSettings.mirrorToGlobalSettings(PacingSettings.globalConfig(), context: modelContext)
+    }
+
+    private func syncICloudGateMirror() {
+        let existing = (try? modelContext.fetch(FetchDescriptor<GlobalSettings>()))?.first
+        let record = existing ?? GlobalSettings()
+        if existing == nil { modelContext.insert(record) }
+        record.iCloudEnabled = iCloudEnabled
+        try? modelContext.save()
+    }
+
+    // MARK: Data helpers (§11 Data, #35)
+
+    private func refreshStorageUsed() {
+        storageUsedText = Self.byteCountText(Self.storageUsedBytes())
+    }
+
+    /// Total bytes of stored book files + token caches (§9 container dir).
+    private static func storageUsedBytes() -> Int64 {
+        let directory = BookImporter.containerDirectory()
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        return contents.reduce(Int64(0)) { total, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            return total + Int64(size)
+        }
+    }
+
+    private static func byteCountText(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private var highlightCount: Int {
+        books.reduce(0) { $0 + ($1.highlights?.count ?? 0) }
+    }
+
+    /// All highlights as Markdown (§9 export) for the share sheet.
+    private var highlightsMarkdown: String {
+        var markdown = "# Quick Reader highlights\n"
+        for book in books {
+            let highlights = (book.highlights ?? []).sorted { $0.createdAt < $1.createdAt }
+            guard !highlights.isEmpty else { continue }
+            markdown += "\n## \(book.title) — \(book.author)\n"
+            for highlight in highlights {
+                markdown += "\n> \(highlight.text)\n"
+                if let note = highlight.note, !note.isEmpty {
+                    markdown += "\nNote: \(note)\n"
+                }
+            }
+        }
+        return markdown
+    }
+
+    /// Whole-library JSON backup payload (§9): positions + highlights.
+    /// Original book files are not bundled (they are large; storage-used
+    /// plus per-book source names point at them on this device).
+    private var backupJSON: String {
+        struct BookEntry: Codable {
+            var title: String
+            var author: String
+            var progressFraction: Double
+            var chapterIndex: Int
+            var tokenIndex: Int
+            var sourceFileName: String?
+            var highlights: [String]
+        }
+        struct Backup: Codable { var books: [BookEntry] }
+        let backup = Backup(books: books.map { book in
+            BookEntry(
+                title: book.title,
+                author: book.author,
+                progressFraction: book.progressFraction,
+                chapterIndex: book.bookPosition.chapterIndex,
+                tokenIndex: book.bookPosition.tokenIndex,
+                sourceFileName: book.sourceFileName,
+                highlights: (book.highlights ?? []).sorted { $0.createdAt < $1.createdAt }.map(\.text)
+            )
+        })
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(backup), let text = String(data: data, encoding: .utf8) else { return "{}" }
+        return text
+    }
+
+    private func rebuildCaches() {
+        isRebuildingCaches = true
+        Task {
+            defer { isRebuildingCaches = false }
+            var rebuilt = 0
+            var failed = 0
+            for book in books where book.sourceFileName != nil {
+                do {
+                    // §9: token caches are regenerable from the stored source.
+                    let prepared = try await BookImporter().rebuild(sourceFileName: book.sourceFileName ?? "")
+                    book.tokenCacheFileName = prepared.tokenCacheFileName
+                    book.fileHash = prepared.fileHash
+                    book.wordCount = prepared.wordCount
+                    book.chapterCount = prepared.chapters.count
+                    rebuilt += 1
+                } catch {
+                    failed += 1
+                }
+            }
+            try? modelContext.save()
+            refreshStorageUsed()
+            dataAlertMessage = "Rebuilt \(rebuilt) token cache\(rebuilt == 1 ? "" : "s")"
+                + (failed > 0 ? "; \(failed) couldn't be rebuilt from their source files." : ".")
+            showsDataAlert = true
+        }
+    }
+
+    private func deleteAllData() {
+        let count = books.count
+        for book in books { modelContext.delete(book) }
+        try? modelContext.save()
+        // Stored originals + caches live in this one container directory.
+        let directory = BookImporter.containerDirectory()
+        if let contents = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            for url in contents { try? FileManager.default.removeItem(at: url) }
+        }
+        refreshStorageUsed()
+        dataAlertMessage = "Deleted \(count) book\(count == 1 ? "" : "s") and their stored files."
+        showsDataAlert = true
     }
 
     // MARK: Sections (§11 RSTP)
@@ -191,8 +333,7 @@ struct SettingsView: View {
     private var librarySection: some View {
         Section {
             Toggle("iCloud sync", isOn: $iCloudEnabled)
-                .disabled(true)
-            Text("Sync arrives with workstream F (SPEC §9). This build stores the library locally only.")
+            Text("On = CloudKit mirroring when available, with safe local fallback (ModelContainerFactory). The container is chosen at launch (§9/SYNC.md), so this applies on next launch; needs a signed build with the CloudKit container provisioned.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -216,60 +357,143 @@ struct SettingsView: View {
 
     private var dataSection: some View {
         Section("Data") {
-            LabeledContent("Storage used", value: "—")
-            Button("Rebuild token caches") {
-                dataAlertMessage = "Cache rebuild lands with ingestion (SPEC §7/§9)."
-                showsDataAlert = true
+            LabeledContent("Storage used", value: storageUsedText)
+            Button {
+                rebuildCaches()
+            } label: {
+                if isRebuildingCaches {
+                    ProgressView().padding(.trailing, 6)
+                    Text("Rebuilding caches…")
+                } else {
+                    Text("Rebuild token caches")
+                }
             }
-            Button("Export highlights (all books)…") {
-                dataAlertMessage = "Highlight export lands with its workstream (SPEC §9)."
-                showsDataAlert = true
+            .disabled(isRebuildingCaches || books.allSatisfy { $0.sourceFileName == nil })
+            ShareLink(item: highlightsMarkdown) {
+                Label("Export highlights (all books)…", systemImage: "square.and.arrow.up")
             }
-            Button("Back up library…") {
-                dataAlertMessage = "Library backup lands with sync/export work (SPEC §9)."
-                showsDataAlert = true
+            .disabled(highlightCount == 0)
+            ShareLink(item: backupJSON) {
+                Label("Back up library (JSON)…", systemImage: "externaldrive.badge.icloud")
             }
+            .disabled(books.isEmpty)
+            Text("Backup JSON carries titles, positions and highlights; original EPUB/PDF files stay in app storage (see Storage used above).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Button("Delete all data", role: .destructive) {
-                dataAlertMessage = "Delete-all is not wired up in the scaffold."
-                showsDataAlert = true
+                showsDeleteConfirm = true
             }
+            // [stats #32] Reading stats page entry point (SPEC §8).
+            NavigationLink("Reading Stats") { ReadingStatsView() }
+            .disabled(books.isEmpty)
+        }
+        .confirmationDialog(
+            "Delete everything?",
+            isPresented: $showsDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Delete all books and files", role: .destructive) { deleteAllData() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This deletes all \(books.count) books with their highlights and positions, plus the stored book files on this device. This cannot be undone.")
         }
     }
 }
 
-/// Advanced pacing sheet stub (SPEC §4.3): Smart Pacing multipliers, each
-/// individually adjustable in the RSVP workstream (E), with a Reset.
+/// Advanced Pacing sheet (SPEC §4.3, §11; #23): every multiplier in
+/// `PacingConfig` is individually adjustable, with Smart Pacing + ramp-in
+/// toggles and a Reset to the exact spec defaults. The global instance
+/// below binds the `pacing.*` @AppStorage keys (via `PacingSettings`) and
+/// mirrors each save to the synced `GlobalSettings` record; edits reach
+/// `SessionPacer` on the next frame computation in ReaderView — live, no
+/// restart (§11).
 struct AdvancedPacingView: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
 
-    private static let rows: [(condition: String, multiplier: String)] = [
-        ("Normal word", "1.0×"),
-        ("Word length 9–12 chars", "1.2×"),
-        ("Word length 13+ chars", "1.4×"),
-        ("Comma, semicolon, colon", "1.5×"),
-        ("End of sentence (. ! ?)", "2.0×"),
-        ("End of paragraph", "2.5× + blank beat"),
-        ("Number token", "1.5×"),
-        ("All-caps / acronym (3+ caps)", "1.3×"),
-        ("Paragraph's first word", "1.2×"),
-    ]
+    @AppStorage(PacingSettings.smartPacingKey) private var smartPacing = true
+    @AppStorage(PacingSettings.rampInKey) private var rampIn = true
+    @AppStorage(PacingSettings.length9To12Key) private var length9To12 = 1.2
+    @AppStorage(PacingSettings.length13PlusKey) private var length13Plus = 1.4
+    @AppStorage(PacingSettings.commaKey) private var comma = 1.5
+    @AppStorage(PacingSettings.semicolonColonKey) private var semicolonColon = 1.5
+    @AppStorage(PacingSettings.sentenceEndKey) private var sentenceEnd = 2.0
+    @AppStorage(PacingSettings.paragraphEndKey) private var paragraphEnd = 2.5
+    @AppStorage(PacingSettings.numberKey) private var number = 1.5
+    @AppStorage(PacingSettings.allCapsKey) private var allCaps = 1.3
+    @AppStorage(PacingSettings.paragraphFirstKey) private var paragraphFirst = 1.2
+    @AppStorage(PacingSettings.urlEmailKey) private var urlEmail = 1.5
+    @AppStorage(PacingSettings.paragraphBlankBeatKey) private var blankBeatMs = 250.0
+
+    private var configBinding: Binding<PacingConfig> {
+        Binding(
+            get: {
+                PacingConfig(
+                    smartPacing: smartPacing,
+                    rampInEnabled: rampIn,
+                    length9To12Multiplier: length9To12,
+                    length13PlusMultiplier: length13Plus,
+                    commaMultiplier: comma,
+                    semicolonColonMultiplier: semicolonColon,
+                    sentenceEndMultiplier: sentenceEnd,
+                    paragraphEndMultiplier: paragraphEnd,
+                    numberMultiplier: number,
+                    allCapsMultiplier: allCaps,
+                    paragraphFirstMultiplier: paragraphFirst,
+                    urlEmailMultiplier: urlEmail,
+                    paragraphBlankBeatMs: blankBeatMs
+                )
+            },
+            set: { newValue in
+                PacingSettings.saveGlobal(newValue)
+                PacingSettings.mirrorToGlobalSettings(newValue, context: modelContext)
+            }
+        )
+    }
+
+    var body: some View {
+        PacingEditorView(config: configBinding)
+    }
+}
+
+/// Shared §4.3 editor used by the global sheet above and by the per-book
+/// sheet (#29, binding a book's JSON override). `onReset` defaults to
+/// writing the spec defaults through the same binding.
+struct PacingEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var config: PacingConfig
+    var onReset: (() -> Void)?
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Smart Pacing multipliers (§4.3)") {
-                    ForEach(Array(Self.rows.enumerated()), id: \.offset) { _, row in
-                        HStack {
-                            Text(row.condition)
-                            Spacer()
-                            Text(row.multiplier).foregroundStyle(.secondary)
-                        }
-                    }
+                Section("Smart Pacing (§4.3)") {
+                    Toggle("Smart Pacing", isOn: $config.smartPacing)
+                    Toggle("Ramp-in (first 10 words, §4.3)", isOn: $config.rampInEnabled)
+                    Text("Smart Pacing off = metronome-constant speed; ramp-in still applies on its own toggle (§11).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+
+                Section("Multipliers") {
+                    multiplierRow("Word length 9–12 chars", $config.length9To12Multiplier, specDefault: 1.2)
+                    multiplierRow("Word length 13+ chars", $config.length13PlusMultiplier, specDefault: 1.4)
+                    multiplierRow("Comma", $config.commaMultiplier, specDefault: 1.5)
+                    multiplierRow("Semicolon / colon", $config.semicolonColonMultiplier, specDefault: 1.5)
+                    multiplierRow("End of sentence (. ! ?)", $config.sentenceEndMultiplier, specDefault: 2.0)
+                    multiplierRow("End of paragraph", $config.paragraphEndMultiplier, specDefault: 2.5)
+                    multiplierRow("Number token", $config.numberMultiplier, specDefault: 1.5)
+                    multiplierRow("All-caps / acronym (3+ caps)", $config.allCapsMultiplier, specDefault: 1.3)
+                    multiplierRow("Paragraph's first word", $config.paragraphFirstMultiplier, specDefault: 1.2)
+                    multiplierRow("URL / email token", $config.urlEmailMultiplier, specDefault: 1.5)
+                    blankBeatRow
+                }
+                .disabled(!config.smartPacing)
+
                 Section {
-                    Button("Reset pacing to defaults", role: .destructive) {}
-                        .disabled(true)
-                    Text("Per-multiplier editing lands with the RSVP engine (workstream E).")
+                    Button("Reset pacing to spec defaults") {
+                        if let onReset { onReset() } else { config = PacingConfig() }
+                    }
+                    Text("Spec defaults are the §4.3 table (blank beat 250 ms). Reset applies immediately, no restart (§11).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -283,6 +507,38 @@ struct AdvancedPacingView: View {
             }
         }
     }
+
+    private func multiplierRow(_ title: String, _ value: Binding<Double>, specDefault: Double) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text("\(value.wrappedValue, specifier: "%.2f")×")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Slider(value: value, in: 0...4, step: 0.05)
+            Text("Spec default \(specDefault, specifier: "%.1f")×")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private var blankBeatRow: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text("Paragraph blank beat")
+                Spacer()
+                Text("\(Int(config.paragraphBlankBeatMs)) ms")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Slider(value: $config.paragraphBlankBeatMs, in: 0...1000, step: 25)
+            Text("Spec default 250 ms — brief blank pause after a paragraph-end word (§4.3).")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+    }
 }
 
 #if DEBUG
@@ -290,5 +546,6 @@ struct AdvancedPacingView: View {
     NavigationStack {
         SettingsView()
     }
+    .modelContainer(PreviewSample.makeContainer())
 }
 #endif

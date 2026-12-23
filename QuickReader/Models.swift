@@ -231,6 +231,12 @@ public final class BookSettings {
     public var pageThemeRaw: String?
     public var stripThemeRaw: String?
     public var pageFontSize: Double?
+    // ADDITIVE RUN 2 (§29, settings-pacing branch): strip font size and the
+    // per-book pacing override. Both optional and nil = global default,
+    // so the SwiftData migration is additive-only on existing stores.
+    // `pacingConfigJSON` is a JSON-encoded `PacingConfig` (RsvpEngine).
+    public var stripFontSize: Double?
+    public var pacingConfigJSON: String?
 
     public init() {}
 }
@@ -260,6 +266,12 @@ public final class GlobalSettings {
     public var finishedThreshold: Double = 0.98
     public var duplicateBehaviorRaw: String = "ask"
     public var iCloudEnabled: Bool = false
+    // ADDITIVE RUN 2 (§23, settings-pacing branch): JSON mirror of the
+    // §4.3 `PacingConfig` so the advanced pacing values ride the synced
+    // GlobalSettings record (SPEC §9/§11). Optional = never mirrored yet.
+    // @AppStorage (PacingSettings) remains this device's live source; see
+    // SYNC.md's known limit on inbound record-to-key reconciliation.
+    public var pacingConfigJSON: String?
 
     public init() {}
 }
@@ -273,9 +285,29 @@ public final class ReadingSession {
     public var wordsRead: Int = 0
     public var activeSeconds: Double = 0
     public var averageWPM: Double = 0
+    // [stats #32] Segment positions (SPEC §4.6 session recap / §8 stats):
+    // where playback started and ended during this recorded burst.
+    public var startChapterIndex: Int = 0
+    public var startTokenIndex: Int = 0
+    public var endChapterIndex: Int = 0
+    public var endTokenIndex: Int = 0
 
     public init(startedAt: Date = Date()) {
         self.startedAt = startedAt
+    }
+
+    public init(startedAt: Date, endedAt: Date?, wordsRead: Int, activeSeconds: Double,
+                averageWPM: Double, startChapterIndex: Int = 0, startTokenIndex: Int = 0,
+                endChapterIndex: Int = 0, endTokenIndex: Int = 0) {
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.wordsRead = wordsRead
+        self.activeSeconds = activeSeconds
+        self.averageWPM = averageWPM
+        self.startChapterIndex = startChapterIndex
+        self.startTokenIndex = startTokenIndex
+        self.endChapterIndex = endChapterIndex
+        self.endTokenIndex = endTokenIndex
     }
 }
 

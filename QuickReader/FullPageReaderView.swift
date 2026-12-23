@@ -472,6 +472,9 @@ struct FlowLayout: Layout {
 private struct BlockContentView: View {
     var block: ContentBlock
     var fontSize: CGFloat
+    /// §10 page font (RUN 2 graft): applied to heading/paragraph/verse text.
+    var fontName: String = "SF Pro"
+    var textColorHex: String = ""
     var highlightToken: Int?
     /// tokenIndex -> footnote text († segments).
     var footnoteByToken: [Int: String]
@@ -484,14 +487,14 @@ private struct BlockContentView: View {
     var body: some View {
         switch block.kind {
         case .heading(let tokens):
-            tokenFlow(tokens, font: .system(size: fontSize * 1.4, weight: .bold), spacing: fontSize * 0.5)
+            tokenFlow(tokens, font: Font(qrFont(name: fontName, size: fontSize * 1.4, weight: .bold)), spacing: fontSize * 0.5)
         case .paragraph(let tokens):
-            tokenFlow(tokens, font: .system(size: fontSize), spacing: fontSize * 0.35)
+            tokenFlow(tokens, font: Font(qrFont(name: fontName, size: fontSize)), spacing: fontSize * 0.35)
         case .verse(let kind, let lines):
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(lines.indices, id: \.self) { lineIndex in
                     tokenFlow(lines[lineIndex],
-                              font: kind == "code" ? .system(size: fontSize * 0.9, design: .monospaced) : .system(size: fontSize),
+                              font: kind == "code" ? .system(size: fontSize * 0.9, design: .monospaced) : Font(qrFont(name: fontName, size: fontSize)),
                               spacing: fontSize * 0.2)
                 }
             }
@@ -517,7 +520,7 @@ private struct BlockContentView: View {
                 HStack(spacing: 0) {
                     Text(token.text)
                         .font(tokenFont(base: font, token: token))
-                        .foregroundStyle(token.tokenIndex == highlightToken ? Color.primary : Color.primary)
+                        .foregroundStyle(textColorHex.isEmpty ? Color.primary : Color(uiColor(hex: textColorHex, fallback: .label)))
                         .background(token.tokenIndex == highlightToken
                                     ? Color.yellow.opacity(0.45) : Color.clear)
                         .fixedSize(horizontal: true, vertical: false)
@@ -629,6 +632,13 @@ struct FullPageReaderView: View {
     var chapterTitles: [String]
     var chapterIndex: Int
     var fontSize: CGFloat
+    /// §10/§11 page font + theme (RUN 2 merge graft from #57): consumed by
+    /// BlockContentView text + background. Pagination measurement still
+    /// uses system-font metrics (BlockMeasurer) — custom-font paging
+    /// precision is Wave-2 #30/#31 work.
+    var fontName: String = "SF Pro"
+    var backgroundHex: String = ""
+    var textColorHex: String = ""
     var isPaginated: Bool
     var highlightToken: Int?
     var onPositionChange: (Int) -> Void // tokenIndex within chapter
@@ -670,7 +680,7 @@ struct FullPageReaderView: View {
         GeometryReader { proxy in
             let width = max(200, proxy.size.width - 40)
             let height = max(240, proxy.size.height - 24)
-            let signature = "\(Int(proxy.size.width))x\(Int(proxy.size.height))|\(Int(fontSize))|\(content.signature)"
+            let signature = "\(Int(proxy.size.width))x\(Int(proxy.size.height))|\(Int(fontSize))|\(content.signature)|\(fontName)|\(backgroundHex)|\(textColorHex)"
             ScrollViewReader { scrollProxy in
                 Group {
                     if content.blocks.isEmpty {
@@ -743,6 +753,7 @@ struct FullPageReaderView: View {
                 .disabled(content.tokens.isEmpty)
             }
         }
+        .background(backgroundHex.isEmpty ? Color.clear : Color(uiColor(hex: backgroundHex, fallback: .systemBackground)))
         .sheet(isPresented: Binding(get: { showsTOC }, set: { showsTOC = $0 })) {
             tocSheet
         }
@@ -862,6 +873,8 @@ struct FullPageReaderView: View {
         BlockContentView(
             block: block,
             fontSize: fontSize,
+            fontName: fontName,
+            textColorHex: textColorHex,
             highlightToken: highlightToken,
             footnoteByToken: footnoteByToken,
             imageMaxHeight: imageMaxHeight,
