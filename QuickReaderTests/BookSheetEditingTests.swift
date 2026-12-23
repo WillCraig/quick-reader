@@ -1,0 +1,313 @@
+import CoreGraphics
+import Foundation
+import SwiftData
+import Testing
+import UIKit
+import RsvpEngine
+@testable import QuickReader
+
+// #27 (SPEC §7.5 metadata editing) + #28 (SPEC §3/§5/§8 highlights & bookmarks):
+// pure normalization/factory/grouping rules + SwiftData round-trips.
+// View gestures are not driven here (same convention as ReaderCoreTests).
+
+private func annotationToken(_ text: String, _ index: Int, _ cls: PunctuationClass = .none, chapter: Int = 0) -> Token {
+    Token(text: text, chapterIndex: chapter, tokenIndex: index, characterOffset: index * 7,
+          isParagraphStart: index == 0, punctuationClass: cls)
+}
+
+private var twoChapters: [[Token]] {
+    [
+        [
+            annotationToken("Hello", 0), annotationToken("brave", 1), annotationToken("new", 2),
+            annotationToken("world.", 3, .sentenceEnd),
+            annotationToken("Second", 4), annotationToken("sentence!", 5, .sentenceEnd),
+        ],
+        [
+            annotationToken("Later", 0, chapter: 1), annotationToken("chapter", 1, chapter: 1),
+            annotationToken("words.", 2, .sentenceEnd, chapter: 1),
+        ],
+    ]
+}
+
+@Suite("Metadata draft normalization (§7.5)")
+struct BookMetadataDraftTests {
+    @Test("Trims fields; empty optionals become nil on apply")
+    func normalization() {
+        let book = Book(title: "Old", author: "Someone")
+        book.seriesName = "Saga"
+        book.seriesIndex = 1
+        book.language = "en"
+
+        let draft = BookMetadataDraft(
+            title: "  New Title ", author: "  New Author ",
+            seriesName: "   ", seriesIndexText: "", language: " de "
+        )
+        #expect(draft.canSave)
+        #expect(draft.parsedSeriesIndex == nil)
+        draft.apply(to: book)
+        #expect(book.title == "New Title")
+        #expect(book.author == "New Author")
+        #expect(book.seriesName == nil)
+        #expect(book.seriesIndex == nil)
+        #expect(book.language == "de")
+    }
+
+    @Test("Series number parses decimals, rejects non-numbers, empty title never saves")
+    func seriesNumberRules() {
+        var draft = BookMetadataDraft(
+            title: "T", author: "", seriesName: "S", seriesIndexText: "2.5", language: ""
+        )
+        #expect(draft.isSeriesIndexValid)
+        #expect(draft.parsedSeriesIndex == 2.5)
+        #expect(draft.canSave)
+
+        draft.seriesIndexText = "two"
+        #expect(!draft.isSeriesIndexValid)
+        #expect(!draft.canSave)
+
+        draft.seriesIndexText = " 3 "
+        #expect(draft.parsedSeriesIndex == 3)
+
+        draft.title = "   "
+        #expect(!draft.isTitleValid)
+        #expect(!draft.canSave)
+    }
+
+    @Test("Series index text round-trips whole and fractional numbers")
+    func seriesIndexText() {
+        #expect(BookMetadataDraft.seriesIndexText(nil) == "")
+        #expect(BookMetadataDraft.seriesIndexText(2) == "2")
+        #expect(BookMetadataDraft.seriesIndexText(2.5) == "2.5")
+    }
+
+    @Test("Draft initializes from models fields")
+    func initFromBook() {
+        let book = Book(title: "T", author: "A")
+        book.seriesName = "Series"
+        book.seriesIndex = 4
+        book.language = "fr"
+        let draft = BookMetadataDraft(book: book)
+        #expect(draft.title == "T")
+        #expect(draft.author == "A")
+        #expect(draft.seriesName == "Series")
+        #expect(draft.seriesIndexText == "4")
+        #expect(draft.language == "fr")
+    }
+
+    @Test("Photo covers are downscaled under the dimension cap")
+    func coverDownscale() {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 2400, height: 1200))
+        let big = renderer.image { ctx in
+            UIColor.red.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 2400, height: 1200))
+        }
+        let data = CoverImagePreparer.jpegData(from: big, maxDimension: 1200)
+        #expect(data != nil)
+        let decoded = data.flatMap { UIImage(data: $0) }
+        #expect(decoded != nil)
+        if let decoded {
+            #expect(max(decoded.size.width, decoded.size.height) <= 1200)
+        }
+        #expect(CoverImagePreparer.jpegData(from: Data([0, 1, 2])) == nil)
+    }
+}
+
+@Suite("Annotation factory (§5/§8 creation)")
+struct AnnotationFactoryTests {
+    @Test("Sentence highlight covers the sentence containing the position, inclusive end")
+    func sentenceHighlight() {
+        // Word 1 ("brave") is inside the first sentence 0...3.
+        let highlight = AnnotationFactory.sentenceHighlight(
+            in: twoChapters,
+            at: BookPosition(chapterIndex: 0, tokenIndex: 1),
+            note: "  keep this  "
+        )
+        #expect(highlight != nil)
+        #expect(highlight?.chapterIndex == 0)
+        #expect(highlight?.tokenIndex == 0)
+        #expect(highlight?.endTokenIndex == 3)
+        #expect(highlight?.text == "Hello brave new world.")
+        #expect(highlight?.note == "keep this")
+        #expect(highlight?.targetPosition == BookPosition(chapterIndex: 0, tokenIndex: 0))
+
+        // Second sentence, second chapter.
+        let later = AnnotationFactory.sentenceHighlight(
+            in: twoChapters,
+            at: BookPosition(chapterIndex: 1, tokenIndex: 2)
+        )
+        #expect(later?.text == "Later chapter words.")
+        #expect(later?.endTokenIndex == 2)
+
+        // Out-of-range positions clamp inside the chapter instead of failing.
+        let clamped = AnnotationFactory.sentenceHighlight(
+            in: twoChapters,
+            at: BookPosition(chapterIndex: 0, tokenIndex: 999)
+        )
+        #expect(clamped?.text == "Second sentence!")
+        #expect(clamped?.tokenIndex == 4)
+        #expect(clamped?.endTokenIndex == 5)
+    }
+
+    @Test("No token stream yields no sentence highlight")
+    func sentenceHighlightEmpty() {
+        #expect(AnnotationFactory.sentenceHighlight(in: [], at: BookPosition(chapterIndex: 0, tokenIndex: 0)) == nil)
+        #expect(AnnotationFactory.sentenceHighlight(in: [[]], at: BookPosition(chapterIndex: 0, tokenIndex: 0)) == nil)
+        #expect(AnnotationFactory.sentenceHighlight(in: twoChapters, at: BookPosition(chapterIndex: 9, tokenIndex: 0)) == nil)
+    }
+
+    @Test("Explicit range highlight clamps end to start and trims empty notes to nil")
+    func explicitRange() {
+        let highlight = AnnotationFactory.makeHighlight(
+            chapterIndex: 1, tokenIndex: 5, endTokenIndex: 2, text: "x", note: "   "
+        )
+        #expect(highlight.tokenIndex == 5)
+        #expect(highlight.endTokenIndex == 5)
+        #expect(highlight.note == nil)
+    }
+
+    @Test("Quote text joins a clamped token range")
+    func quoteText() {
+        #expect(AnnotationFactory.quoteText(chapters: twoChapters, chapterIndex: 0, tokenRange: 1..<3) == "brave new")
+        #expect(AnnotationFactory.quoteText(chapters: twoChapters, chapterIndex: 0, tokenRange: 4..<99) == "Second sentence!")
+        #expect(AnnotationFactory.quoteText(chapters: twoChapters, chapterIndex: 7, tokenRange: 0..<1) == nil)
+        #expect(AnnotationFactory.quoteText(chapters: twoChapters, chapterIndex: 0, tokenRange: 2..<2) == nil)
+    }
+
+    @Test("Duplicate detection matches chapter + start + inclusive end")
+    func duplicates() {
+        let existing = AnnotationFactory.makeHighlight(chapterIndex: 0, tokenIndex: 0, endTokenIndex: 3, text: "s")
+        #expect(AnnotationFactory.containsHighlight([existing], chapterIndex: 0, tokenIndex: 0, endTokenIndex: 3))
+        #expect(!AnnotationFactory.containsHighlight([existing], chapterIndex: 0, tokenIndex: 0, endTokenIndex: 2))
+        #expect(!AnnotationFactory.containsHighlight([existing], chapterIndex: 1, tokenIndex: 0, endTokenIndex: 3))
+        #expect(!AnnotationFactory.containsHighlight([], chapterIndex: 0, tokenIndex: 0, endTokenIndex: 3))
+    }
+
+    @Test("Bookmarks carry the exact §4.2 target and a trimmed label")
+    func bookmarkFactory() {
+        let bookmark = AnnotationFactory.makeBookmark(
+            at: BookPosition(chapterIndex: 2, tokenIndex: 41), label: "  payoff "
+        )
+        #expect(bookmark.targetPosition == BookPosition(chapterIndex: 2, tokenIndex: 41))
+        #expect(bookmark.label == "payoff")
+        #expect(AnnotationFactory.makeBookmark(at: BookPosition(chapterIndex: 0, tokenIndex: 0), label: " ").label == nil)
+    }
+}
+
+@Suite("Annotation grouping (§8 Book Sheet lists)")
+struct AnnotationGroupingTests {
+    @Test("Groups sort by chapter then token, with chapter titles")
+    func grouping() {
+        let late = AnnotationFactory.makeHighlight(chapterIndex: 1, tokenIndex: 2, endTokenIndex: 2, text: "later")
+        let earlyWord = AnnotationFactory.makeHighlight(chapterIndex: 0, tokenIndex: 4, endTokenIndex: 5, text: "second")
+        let firstWord = AnnotationFactory.makeHighlight(chapterIndex: 0, tokenIndex: 0, endTokenIndex: 3, text: "first")
+
+        let groups = AnnotationGrouping.groupHighlights([late, earlyWord, firstWord]) { "Chapter \($0 + 1)" }
+        #expect(groups.count == 2)
+        #expect(groups[0].chapterIndex == 0)
+        #expect(groups[0].chapterTitle == "Chapter 1")
+        #expect(groups[0].items.map(\.text) == ["first", "second"])
+        #expect(groups[1].chapterIndex == 1)
+        #expect(groups[1].items.map(\.text) == ["later"])
+    }
+
+    @Test("Bookmarks group the same way; empty input yields no groups")
+    func bookmarkGrouping() {
+        let a = AnnotationFactory.makeBookmark(at: BookPosition(chapterIndex: 0, tokenIndex: 9))
+        let b = AnnotationFactory.makeBookmark(at: BookPosition(chapterIndex: 0, tokenIndex: 1))
+        let groups = AnnotationGrouping.groupBookmarks([a, b]) { _ in "Only chapter" }
+        #expect(groups.count == 1)
+        #expect(groups[0].items.map(\.tokenIndex) == [1, 9])
+        #expect(AnnotationGrouping.groupBookmarks([]) { _ in "x" }.isEmpty)
+        #expect(AnnotationGrouping.groupHighlights([]) { _ in "x" }.isEmpty)
+    }
+}
+
+// Serialized: parallel in-memory SwiftData stores intermittently fail saves
+// with "No eligible connection available" (SQLite memory-store pool).
+@Suite("Metadata + annotation persistence (§7.5/§9)", .serialized)
+struct MetadataAnnotationPersistenceTests {
+    @MainActor
+    @Test("Edited metadata and annotations round-trip through SwiftData")
+    func roundTrip() throws {
+        let container = try QuickReaderModelContainer.make(inMemoryOnly: true)
+        let context = container.mainContext
+
+        let book = Book(title: "Draft Title", author: "Draft Author", format: .epub)
+        book.seriesName = "Old Series"
+        book.seriesIndex = 1
+        context.insert(book)
+
+        // Apply a §7.5 edit exactly as the editor sheet does.
+        BookMetadataDraft(
+            title: "Edited Title", author: "Edited Author",
+            seriesName: "New Series", seriesIndexText: "2.5", language: "en"
+        ).apply(to: book)
+
+        let highlight = AnnotationFactory.makeHighlight(
+            chapterIndex: 0, tokenIndex: 0, endTokenIndex: 3,
+            text: "Hello brave new world.", note: "opening"
+        )
+        highlight.book = book
+        context.insert(highlight)
+
+        let bookmark = AnnotationFactory.makeBookmark(
+            at: BookPosition(chapterIndex: 0, tokenIndex: 4), label: "second half"
+        )
+        bookmark.book = book
+        context.insert(bookmark)
+        try context.save()
+
+        // Fresh context: reads must come back from the store, not memory.
+        let verify = ModelContext(container)
+        let books = try verify.fetch(FetchDescriptor<Book>())
+        #expect(books.count == 1)
+        #expect(books.first?.title == "Edited Title")
+        #expect(books.first?.author == "Edited Author")
+        #expect(books.first?.seriesName == "New Series")
+        #expect(books.first?.seriesIndex == 2.5)
+        #expect(books.first?.language == "en")
+
+        let highlights = try verify.fetch(FetchDescriptor<Highlight>())
+        #expect(highlights.count == 1)
+        #expect(highlights.first?.text == "Hello brave new world.")
+        #expect(highlights.first?.endTokenIndex == 3)
+        #expect(highlights.first?.note == "opening")
+        #expect(highlights.first?.targetPosition == BookPosition(chapterIndex: 0, tokenIndex: 0))
+        #expect(highlights.first?.book?.title == "Edited Title")
+
+        let bookmarks = try verify.fetch(FetchDescriptor<Bookmark>())
+        #expect(bookmarks.count == 1)
+        #expect(bookmarks.first?.label == "second half")
+        #expect(bookmarks.first?.targetPosition == BookPosition(chapterIndex: 0, tokenIndex: 4))
+
+        // Delete persists too (Book Sheet swipe-to-delete path).
+        if let stored = highlights.first { verify.delete(stored) }
+        try verify.save()
+        let afterDelete = ModelContext(container)
+        #expect(try afterDelete.fetch(FetchDescriptor<Highlight>()).isEmpty)
+        #expect(try afterDelete.fetch(FetchDescriptor<Bookmark>()).count == 1)
+    }
+
+    @MainActor
+    @Test("Navigation target written to the book position is what the reader opens")
+    func navigationTarget() throws {
+        let container = try QuickReaderModelContainer.make(inMemoryOnly: true)
+        let context = container.mainContext
+        let book = Book(title: "T", author: "A")
+        book.position = PositionRecord(chapterIndex: 0, tokenIndex: 0)
+        context.insert(book)
+        try context.save()
+
+        let highlight = AnnotationFactory.makeHighlight(
+            chapterIndex: 2, tokenIndex: 41, endTokenIndex: 45, text: "passage"
+        )
+        // Same write BookSheetView.navigate(to:) performs before presenting.
+        book.position?.chapterIndex = highlight.targetPosition.chapterIndex
+        book.position?.tokenIndex = highlight.targetPosition.tokenIndex
+        try context.save()
+
+        let verify = ModelContext(container)
+        let fetched = try verify.fetch(FetchDescriptor<Book>()).first
+        #expect(fetched?.bookPosition == BookPosition(chapterIndex: 2, tokenIndex: 41))
+    }
+}
