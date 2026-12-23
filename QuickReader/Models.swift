@@ -12,6 +12,13 @@ import RsvpEngine
 public enum BookFormat: String, Codable, CaseIterable, Sendable {
     case epub = "EPUB"
     case pdf = "PDF"
+    // ADDITIVE (issue #48, SPEC §7.3): TXT/Markdown/HTML imports.
+    // `Book.formatRaw` stores the raw value as a plain String, so new
+    // cases are CloudKit-safe (no schema change); older builds reading
+    // an unknown raw value fall back to `.epub` in `Book.format`.
+    case txt = "TXT"
+    case markdown = "MD"
+    case html = "HTML"
 
     /// Badge shown in Library (SPEC §8).
     public var badgeText: String { rawValue }

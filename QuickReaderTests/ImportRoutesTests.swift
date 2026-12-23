@@ -128,11 +128,15 @@ struct ImportBatchPlannerTests {
 struct ImportRouteURLTests {
     private func url(_ name: String) -> URL { URL(fileURLWithPath: "/tmp/\(name)") }
 
-    @Test("Only .epub/.pdf (any case) are book URLs")
+    @Test("Only book extensions (any case) are book URLs, incl. TXT/MD/HTML (#48)")
     func bookURLFilter() {
         #expect(ImportRouteURLs.isBookURL(url("novel.epub")))
         #expect(ImportRouteURLs.isBookURL(url("paper.PDF")))
-        #expect(!ImportRouteURLs.isBookURL(url("notes.txt")))
+        #expect(ImportRouteURLs.isBookURL(url("notes.txt")))
+        #expect(ImportRouteURLs.isBookURL(url("essay.md")))
+        #expect(ImportRouteURLs.isBookURL(url("essay.markdown")))
+        #expect(ImportRouteURLs.isBookURL(url("page.html")))
+        #expect(ImportRouteURLs.isBookURL(url("page.HTM")))
         #expect(!ImportRouteURLs.isBookURL(url("noextension")))
         #expect(!ImportRouteURLs.isBookURL(url("archive.zip")))
     }
@@ -141,14 +145,39 @@ struct ImportRouteURLTests {
     func explicitUTIsResolve() {
         #expect(UTType("org.idpf.epub-container") != nil)
         #expect(UTType.pdf.identifier == "com.adobe.pdf")
+        #expect(UTType.plainText.identifier == "public.plain-text")
+        #expect(UTType("net.daringfireball.markdown") != nil)
+        #expect(UTType.html.identifier == "public.html")
     }
 
     @Test("bookURLs filters, preserves order, and drops exact repeats")
     func bookURLsBatch() {
         let epub = url("a.epub")
         let pdf = url("b.pdf")
-        let result = ImportRouteURLs.bookURLs(from: [url("readme.txt"), epub, pdf, epub, url("c.EPUB")])
-        #expect(result == [epub, pdf, url("c.EPUB")])
+        let txt = url("readme.txt")
+        let result = ImportRouteURLs.bookURLs(from: [txt, epub, pdf, epub, url("c.EPUB")])
+        #expect(result == [txt, epub, pdf, url("c.EPUB")])
+    }
+
+    @Test("Canonical extension resolution: text exts, sniffing, EPUB-bytes-win (#48)")
+    func canonicalExtensionResolution() {
+        let markdown = Data("# Heading\n\nBody words here today.\n".utf8)
+        let html = Data("<!DOCTYPE html><html><body>Words here.</body></html>".utf8)
+        let plain = Data("Plain paragraph words here today.\n".utf8)
+        let binary = Data([0x00, 0x01, 0x02, 0xFF])
+
+        #expect(BookImporter.canonicalExtension(ext: "md", data: markdown) == "md")
+        #expect(BookImporter.canonicalExtension(ext: "markdown", data: markdown) == "markdown")
+        #expect(BookImporter.canonicalExtension(ext: "htm", data: html) == "html")
+        #expect(BookImporter.canonicalExtension(ext: "txt", data: plain) == "txt")
+        // Foreign/missing extensions fall back to content sniffing.
+        #expect(BookImporter.canonicalExtension(ext: "dat", data: html) == "html")
+        #expect(BookImporter.canonicalExtension(ext: "", data: markdown) == "markdown")
+        #expect(BookImporter.canonicalExtension(ext: "", data: plain) == "txt")
+        // EPUB bytes under a .txt name stay EPUB (renamed-file rescue):
+        // the resolver only needs the zip local-file magic here.
+        #expect(BookImporter.canonicalExtension(ext: "txt", data: Data([0x50, 0x4B, 0x03, 0x04, 0x00])) == "epub")
+        #expect(BookImporter.canonicalExtension(ext: "zip", data: binary) == nil)
     }
 }
 
@@ -206,9 +235,9 @@ struct ImporterFailureTests {
         #expect(directoryContents(destDir).isEmpty)
     }
 
-    @Test("Empty EPUB and empty PDF throw naming the file and leave no orphan files")
+    @Test("Empty EPUB/PDF/TXT/MD/HTML throw naming the file and leave no orphan files")
     func emptyFilesLeaveNothing() async throws {
-        for name in ["empty.epub", "empty.pdf"] {
+        for name in ["empty.epub", "empty.pdf", "empty.txt", "empty.md", "empty.html"] {
             let (sourceDir, destDir) = try makeImportDirs()
             defer { try? FileManager.default.removeItem(at: sourceDir.deletingLastPathComponent()) }
 
@@ -240,19 +269,22 @@ struct ImporterFailureTests {
         #expect(directoryContents(destDir).isEmpty)
     }
 
-    @Test("Unsupported extension with non-book content throws and leaves nothing")
+    @Test("Unsupported extension with non-book binary content throws and leaves nothing")
     func unsupportedLeavesNothing() async throws {
         let (sourceDir, destDir) = try makeImportDirs()
         defer { try? FileManager.default.removeItem(at: sourceDir.deletingLastPathComponent()) }
 
-        let source = try write(Data("plain text notes".utf8), named: "notes.txt", in: sourceDir)
+        // Binary bytes that sniff as nothing (PNG-ish magic + NULs).
+        // (Text content under a foreign extension now sniffs as a
+        // text book instead — see sniffedTextImports below.)
+        let source = try write(Data([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02, 0x00]), named: "archive.zip", in: sourceDir)
         var message: String?
         do {
             _ = try await BookImporter().prepare(url: source, directory: destDir)
         } catch {
             message = error.localizedDescription
         }
-        #expect(message?.contains("notes.txt") == true)
+        #expect(message?.contains("archive.zip") == true)
         #expect(directoryContents(destDir).isEmpty)
     }
 
@@ -305,6 +337,105 @@ struct ImporterFailureTests {
         #expect(prepared.sourceFileName.hasSuffix(".epub"))
     }
 
+    // MARK: TXT/Markdown/HTML routing (SPEC §7.3, issue #48)
+
+    @Test("TXT with Gutenberg markers imports, strips license, writes source + cache")
+    func cleanTXTImports() async throws {
+        let (sourceDir, destDir) = try makeImportDirs()
+        defer { try? FileManager.default.removeItem(at: sourceDir.deletingLastPathComponent()) }
+
+        let text = """
+        Headerword release line that must vanish entirely.
+        Title: Imaginary Gardens
+        Author: Ada Invento
+
+        *** START OF THE PROJECT GUTENBERG EBOOK IMAGINARY GARDENS ***
+
+        Chapter I
+
+        Alpha beta gamma delta epsilon zeta eta theta iota kappa.
+
+        *** END OF THE PROJECT GUTENBERG EBOOK IMAGINARY GARDENS ***
+        Footerword license line that must vanish too.
+        """
+        let source = try write(Data(text.utf8), named: "gardens.txt", in: sourceDir)
+        let prepared = try await BookImporter().prepare(url: source, directory: destDir)
+
+        #expect(prepared.format == .txt)
+        #expect(prepared.title == "Imaginary Gardens")
+        #expect(prepared.author == "Ada Invento")
+        #expect(prepared.chapters.count == 1)
+        #expect(prepared.sourceFileName.hasSuffix(".txt"))
+        let allText = prepared.chapters.flatMap(\.tokens).map(\.text).joined(separator: " ")
+        #expect(!allText.contains("Headerword"))
+        #expect(!allText.contains("Footerword"))
+        #expect(TokenCacheStore.load(fileName: prepared.tokenCacheFileName, directory: destDir) != nil)
+    }
+
+    @Test("Markdown imports with heading chapters and .markdown badge")
+    func cleanMarkdownImports() async throws {
+        let (sourceDir, destDir) = try makeImportDirs()
+        defer { try? FileManager.default.removeItem(at: sourceDir.deletingLastPathComponent()) }
+
+        let text = """
+        # Titled Essay
+
+        ## Opening Part
+
+        Alpha beta gamma delta epsilon zeta eta theta iota kappa.
+
+        ## Closing Part
+
+        Lambda mu nu xi omicron pi rho sigma tau upsilon phi.
+        """
+        let source = try write(Data(text.utf8), named: "essay.md", in: sourceDir)
+        let prepared = try await BookImporter().prepare(url: source, directory: destDir)
+
+        #expect(prepared.format == .markdown)
+        #expect(prepared.title == "Titled Essay")
+        #expect(prepared.chapters.map(\.title) == ["Opening Part", "Closing Part"])
+        #expect(prepared.sourceFileName.hasSuffix(".md"))
+        #expect(TokenCacheStore.load(fileName: prepared.tokenCacheFileName, directory: destDir) != nil)
+    }
+
+    @Test("HTML imports with <br> line-join and .html badge")
+    func cleanHTMLImports() async throws {
+        let (sourceDir, destDir) = try makeImportDirs()
+        defer { try? FileManager.default.removeItem(at: sourceDir.deletingLastPathComponent()) }
+
+        let html = "<!DOCTYPE html><html><head><title>Loose Essay</title></head><body>"
+            + "Softly wrapped<br>second line here<br><br>Fresh paragraph begins now.</body></html>"
+        let source = try write(Data(html.utf8), named: "loose.html", in: sourceDir)
+        let prepared = try await BookImporter().prepare(url: source, directory: destDir)
+
+        #expect(prepared.format == .html)
+        #expect(prepared.title == "Loose Essay")
+        #expect(prepared.sourceFileName.hasSuffix(".html"))
+        let tokens = prepared.chapters[0].tokens
+        let second = tokens.first(where: { $0.text == "second" })
+        let fresh = tokens.first(where: { $0.text == "Fresh" })
+        #expect(second?.isParagraphStart == false) // single <br> joined
+        #expect(fresh?.isParagraphStart == true) // double <br> broke
+    }
+
+    @Test("Text content under foreign/no extension is sniffed and imported")
+    func sniffedTextImports() async throws {
+        let (sourceDir, destDir) = try makeImportDirs()
+        defer { try? FileManager.default.removeItem(at: sourceDir.deletingLastPathComponent()) }
+
+        let markdown = try write(Data("# Sniffed Heading\n\nBody words arrive here today.\n".utf8),
+                                 named: "renamed.dat", in: sourceDir)
+        let preparedMarkdown = try await BookImporter().prepare(url: markdown, directory: destDir)
+        #expect(preparedMarkdown.format == .markdown)
+        #expect(preparedMarkdown.sourceFileName.hasSuffix(".markdown"))
+
+        let html = try write(Data("<html><body><h1>Sniffed Page</h1>Body words arrive here.</body></html>".utf8),
+                             named: "chapter", in: sourceDir)
+        let preparedHTML = try await BookImporter().prepare(url: html, directory: destDir)
+        #expect(preparedHTML.format == .html)
+        #expect(preparedHTML.title == "Sniffed Page")
+    }
+
     @Test("purgeOrphanedFiles removes only unreferenced book/cache files")
     func purgeOrphans() throws {
         let dir = try makeTempDirectory()
@@ -314,14 +445,15 @@ struct ImporterFailureTests {
         _ = try write(Data("x".utf8), named: "kept.epub.tokens.json", in: dir)
         _ = try write(Data("x".utf8), named: "orphan.pdf", in: dir)
         _ = try write(Data("x".utf8), named: "orphan.epub.tokens.json", in: dir)
-        _ = try write(Data("x".utf8), named: "unrelated.txt", in: dir)
+        _ = try write(Data("x".utf8), named: "orphan.txt", in: dir)
+        _ = try write(Data("x".utf8), named: "unrelated.xyz", in: dir)
 
         let removed = BookImporter.purgeOrphanedFiles(
             referencedFileNames: ["kept.epub", "kept.epub.tokens.json"],
             directory: dir
         )
-        #expect(removed == ["orphan.epub.tokens.json", "orphan.pdf"])
-        #expect(directoryContents(dir).sorted() == ["kept.epub", "kept.epub.tokens.json", "unrelated.txt"])
+        #expect(removed == ["orphan.epub.tokens.json", "orphan.pdf", "orphan.txt"])
+        #expect(directoryContents(dir).sorted() == ["kept.epub", "kept.epub.tokens.json", "unrelated.xyz"])
     }
 
     // MARK: minimal EPUB fixture (STORE zip, built in code)
