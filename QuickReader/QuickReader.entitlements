@@ -26,5 +26,14 @@
 	<array>
 		<string>iCloud.com.willcraig.QuickReader</string>
 	</array>
+	<!-- Resume Widget (#17, SPEC §4.6): App Group shared with the
+	     QuickReaderWidget extension for the last-book snapshot.
+	     Automatic signing provisions the group for development
+	     builds; the widget must be entitled with the same group
+	     (QuickReaderWidget.entitlements) or it sees no snapshot. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.willcraig.QuickReader</string>
+	</array>
 </dict>
 </plist>

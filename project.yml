@@ -31,6 +31,9 @@ targets:
       - package: RsvpEngine
       - package: EpubKit
       - package: PdfIngestion
+      # Resume Widget (#17, SPEC §4.6/§16): embed the WidgetKit extension
+      # in the app bundle (PlugIns) so it appears in the widget gallery.
+      - target: QuickReaderWidget
     # SPEC §7.4 import routes: declare EPUB/PDF document types so Quick
     # Reader appears in "Open in" from Mail/Files/AirDrop (and the Share
     # Sheet's open-in apps list), and files can be opened in place.
@@ -52,6 +55,15 @@ targets:
             LSHandlerRank: Alternate
             LSItemContentTypes:
               - com.adobe.pdf
+        # Resume Widget deep link (#17, SPEC §4.6): the home-screen
+        # widget opens quickreader://resume?... (book/chapter/token/
+        # mode query items, ResumeSnapshot.swift ResumeDeepLink);
+        # QuickReaderApp.onOpenURL handles it alongside file opens.
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Viewer
+            CFBundleURLName: com.willcraig.QuickReader.resume
+            CFBundleURLSchemes:
+              - quickreader
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.QuickReader
@@ -84,3 +96,28 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.QuickReaderTests
         GENERATE_INFOPLIST_FILE: "YES"
+  # Resume Widget (#17, SPEC §4.6/§16 v1): WidgetKit home-screen widget
+  # showing the last-read book + progress, tap = quickreader://resume
+  # deep link to the exact position. Reads only the small snapshot the
+  # app publishes to App Group "group.com.willcraig.QuickReader"
+  # (entitled on both targets; automatic signing provisions it). The
+  # shared ResumeSnapshot.swift is compiled into both targets so the
+  # writer/reader contract cannot drift.
+  QuickReaderWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: QuickReaderWidget
+      - path: QuickReader/ResumeSnapshot.swift
+    info:
+      path: QuickReaderWidget/Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).QuickReaderWidgetBundle
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.QuickReader.QuickReaderWidget
+        GENERATE_INFOPLIST_FILE: "YES"
+        CODE_SIGN_ENTITLEMENTS: QuickReaderWidget/QuickReaderWidget.entitlements
+        ENABLE_PREVIEWS: "YES"
