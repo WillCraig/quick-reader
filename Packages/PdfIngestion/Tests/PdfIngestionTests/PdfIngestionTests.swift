@@ -17,11 +17,11 @@ import RsvpEngine
 /// Pages 2–3 mirror the structure with different sentences.
 ///
 /// Outline chapters: CoreGraphics offers no practical API to *write* PDF
-/// outline items (`CGPDFContextSet…` outline dictionaries are not exposed
-/// in a usable form), so this fixture exercises the documented fallback:
-/// one chapter for the whole document + a `pageList` TOC. The outline
-/// path is covered by `chapterBoundaries` unit logic only insofar as the
-/// fallback is asserted here — see README "Known limitations".
+/// outline items, so the drawn fixtures exercise the documented fallback
+/// (one chapter + `pageList` TOC), while
+/// `testHandWrittenOutlinePDFReflowsToOutlineChapters` below hand-writes
+/// `/Outlines` bytes to pin the outline path itself (issue #42) — see
+/// README "Known limitations".
 final class PdfIngestionTests: XCTestCase {
 
     // MARK: - Born-digital fixture builder
