@@ -151,4 +151,59 @@ struct OverrideResolutionTests {
         #expect(ThemePalette.effectiveTheme("paper", autoSwitchDark: false, systemDark: true) == "paper")
         #expect(ThemePalette.effectiveTheme("paper", autoSwitchDark: true, systemDark: false) == "paper")
     }
+
+    @Test("All five §10 themes exist with distinct backgrounds (#31)")
+    func allThemesComplete() {
+        #expect(ThemePalette.allThemes == ["paper", "pureWhite", "sepia", "dim", "oledBlack"])
+        let backgrounds = ThemePalette.allThemes.map { ThemePalette.palette(for: $0).backgroundHex }
+        #expect(Set(backgrounds).count == 5)
+        #expect(ThemePalette.effectiveTheme("pureWhite", autoSwitchDark: true, systemDark: true) == "dim")
+        #expect(ThemePalette.effectiveTheme("dim", autoSwitchDark: true, systemDark: true) == "dim")
+        #expect(ThemePalette.effectiveTheme("dim", autoSwitchDark: true, systemDark: false) == "dim")
+    }
+}
+
+@Suite("In-app brightness clamp (§10, #31)")
+struct InAppBrightnessTests {
+    @Test("Values clamp to 0.2...1.0 and non-finite falls back to full")
+    func clamping() {
+        #expect(InAppBrightness.clamped(-1) == InAppBrightness.minimum)
+        #expect(InAppBrightness.clamped(0) == InAppBrightness.minimum)
+        #expect(InAppBrightness.clamped(0.5) == 0.5)
+        #expect(InAppBrightness.clamped(1) == 1)
+        #expect(InAppBrightness.clamped(2.5) == 1)
+        #expect(InAppBrightness.clamped(.nan) == InAppBrightness.default)
+        #expect(InAppBrightness.clamped(.infinity) == InAppBrightness.default)
+    }
+
+    @Test("Overlay opacity is 0 at full brightness, max at the floor")
+    func overlayOpacity() {
+        #expect(InAppBrightness.overlayOpacity(forBrightness: 1) == 0)
+        #expect(InAppBrightness.overlayOpacity(forBrightness: 0.5) == 0.5)
+        #expect(InAppBrightness.overlayOpacity(forBrightness: 0) == 1 - InAppBrightness.minimum)
+    }
+}
+
+@Suite("Imported font store pure logic (§10, #30)")
+struct ImportedFontStoreTests {
+    @Test("Only .ttf/.otf (any case) are supported font files")
+    func supportedExtensions() {
+        #expect(ImportedFontStore.isSupportedFontFile(URL(fileURLWithPath: "/x/MyFont.ttf")))
+        #expect(ImportedFontStore.isSupportedFontFile(URL(fileURLWithPath: "/x/MyFont.OTF")))
+        #expect(!ImportedFontStore.isSupportedFontFile(URL(fileURLWithPath: "/x/MyFont.woff2")))
+        #expect(!ImportedFontStore.isSupportedFontFile(URL(fileURLWithPath: "/x/readme.txt")))
+    }
+
+    @Test("Filename collisions get -2, -3, ... suffixes")
+    func uniqueFileName() {
+        #expect(ImportedFontStore.uniqueFileName("A.ttf", existing: []) == "A.ttf")
+        #expect(ImportedFontStore.uniqueFileName("A.ttf", existing: ["A.ttf"]) == "A-2.ttf")
+        #expect(ImportedFontStore.uniqueFileName("A.ttf", existing: ["A.ttf", "A-2.ttf"]) == "A-3.ttf")
+    }
+
+    @Test("Picker tag falls back to the filename stem for unreadable files")
+    func pickerTagFallback() {
+        let url = URL(fileURLWithPath: "/nonexistent-dir/MyFont.ttf")
+        #expect(ImportedFontStore.pickerTag(for: url) == "MyFont")
+    }
 }
