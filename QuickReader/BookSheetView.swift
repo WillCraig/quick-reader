@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import SwiftData
 import RsvpEngine
+@preconcurrency import EpubKit
 
 /// Book Sheet (SPEC §3): cover, author, progress, chapters, highlights,
 /// per-book settings, Start / Resume into the reader.
@@ -15,6 +16,8 @@ struct BookSheetView: View {
 
     // #27/#28 additive state (metadata editor, create + edit annotation sheets).
     @State private var showsMetadataEditor = false
+    // #27 remainder additive state (cover-from-book-images picker).
+    @State private var showsCoverPicker = false
     @State private var showsCreateHighlight = false
     @State private var showsCreateBookmark = false
     @State private var editingHighlight: Highlight?
@@ -31,6 +34,22 @@ struct BookSheetView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .listRowSeparator(.hidden)
+            }
+            // #27 remainder (additive): cover from book images, §7.5.
+            // EPUB only — PDF books keep the photo path (Edit Details).
+            if CoverImagePickerLogic.showsBookImagePicker(format: book.format) {
+                Section {
+                    Button {
+                        showsCoverPicker = true
+                    } label: {
+                        Label("Choose from book images", systemImage: "photo.stack")
+                    }
+                    .accessibilityLabel("Choose a cover from images in this book")
+                } header: {
+                    Text("Cover")
+                } footer: {
+                    Text("Uses an image already inside the book. The book file itself is not changed.")
+                }
             }
             if book.isPdfPageMode {
                 Section("Scanned PDF") {
@@ -219,6 +238,14 @@ struct BookSheetView: View {
         .sheet(isPresented: $showsMetadataEditor) {
             BookMetadataEditorView(book: book)
         }
+        // #27 remainder additive sheet: sets the cover immediately
+        // (downscaled like the #61 photo path), then saves (§7.5/§9).
+        .sheet(isPresented: $showsCoverPicker) {
+            BookCoverImagePickerView(book: book) { preparedCoverData in
+                book.coverData = preparedCoverData
+                try? modelContext.save()
+            }
+        }
         .sheet(isPresented: $showsCreateHighlight) {
             CreateHighlightView(book: book)
         }
@@ -362,6 +389,223 @@ struct BookSheetView: View {
             }
             Button(role: .destructive) { deleteBookmark(bookmark) } label: {
                 Label("Delete bookmark", systemImage: "trash")
+            }
+        }
+    }
+}
+
+// MARK: - #27 remainder: cover from book images (§7.5, additive)
+//
+// EPUB-only: PDF books have no internal image manifest to pick from
+// and keep the photo-cover path in Edit Details. The picker re-opens
+// the source file through `TokenCacheStore.sourceURL(for:)` and lists
+// manifest images via EpubKit's lightweight archive API — the book is
+// NOT re-imported (no tokenisation, no SwiftData rewrite beyond the
+// cover itself). The chosen image goes through the same
+// `CoverImagePreparer` downscale as the #61 photo path before it
+// lands in `Book.coverData`.
+
+/// Pure picker rules (visibility, labels, ordering, cover prep) so
+/// they can be unit-tested without driving views.
+enum CoverImagePickerLogic {
+    /// The book-images entry point exists only for EPUB books.
+    static func showsBookImagePicker(format: BookFormat) -> Bool {
+        format == .epub
+    }
+
+    /// Cell label: the image's alt text when it has one, else its
+    /// file name (`diagram.png`), else the full href.
+    static func displayLabel(for ref: EpubImageRef) -> String {
+        if let alt = ref.altText?.trimmingCharacters(in: .whitespacesAndNewlines), !alt.isEmpty {
+            return alt
+        }
+        let fileName = (ref.href as NSString).lastPathComponent
+        return fileName.isEmpty ? ref.href : fileName
+    }
+
+    /// Declared cover first, then manifest order (stable).
+    static func sortedForDisplay(_ refs: [EpubImageRef]) -> [EpubImageRef] {
+        refs.enumerated()
+            .sorted { lhs, rhs in
+                if lhs.element.isDeclaredCover != rhs.element.isDeclaredCover {
+                    return lhs.element.isDeclaredCover
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
+    /// Downscales raw image bytes for `Book.coverData`, exactly like
+    /// the photo-picker path (≤1200px JPEG; nil when undecodable).
+    static func preparedCoverData(from imageData: Data) -> Data? {
+        CoverImagePreparer.jpegData(from: imageData)
+    }
+}
+
+/// Grid of the book's own images; tapping one applies it as the cover
+/// via `onPick` (already downscaled) and dismisses. Used from the
+/// Book Sheet Cover section (applies immediately) and from Edit
+/// Details (stages the cover until Save, like the photo path).
+struct BookCoverImagePickerView: View {
+    let book: Book
+    var onPick: (Data) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var archive: EpubImageArchive?
+    @State private var loadErrorMessage: String?
+    @State private var thumbnails: [String: Data] = [:]
+    @State private var applyingHref: String?
+    @State private var applyFailed = false
+
+    private var sortedRefs: [EpubImageRef] {
+        CoverImagePickerLogic.sortedForDisplay(archive?.images ?? [])
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let loadErrorMessage {
+                    ContentUnavailableView(
+                        "Couldn't open the book images",
+                        systemImage: "photo.slash",
+                        description: Text(loadErrorMessage))
+                } else if let archive {
+                    if sortedRefs.isEmpty {
+                        ContentUnavailableView(
+                            "No images in this book",
+                            systemImage: "photo",
+                            description: Text("This EPUB declares no images to choose from."))
+                    } else {
+                        ScrollView {
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 96), spacing: 12)],
+                                spacing: 16
+                            ) {
+                                ForEach(sortedRefs, id: \.href) { ref in
+                                    coverCell(ref)
+                                }
+                            }
+                            .padding()
+                        }
+                        .disabled(applyingHref != nil)
+                    }
+                } else {
+                    ProgressView("Opening book images…")
+                }
+            }
+            .navigationTitle("Choose a Cover")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+            .task {
+                await openArchive()
+            }
+            .alert("Couldn't read that image", isPresented: $applyFailed) {
+                Button("OK", role: .cancel) {}
+            }
+        }
+    }
+
+    private func coverCell(_ ref: EpubImageRef) -> some View {
+        Button {
+            apply(ref)
+        } label: {
+            VStack(spacing: 6) {
+                thumbnail(for: ref)
+                Text(CoverImagePickerLogic.displayLabel(for: ref))
+                    .font(.caption2)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                if ref.isDeclaredCover {
+                    Label("Declared cover", systemImage: "bookmark.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                if applyingHref == ref.href {
+                    ProgressView()
+                }
+            }
+            .frame(minHeight: 132)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Use \(CoverImagePickerLogic.displayLabel(for: ref)) as the cover")
+        .task(id: ref.href) {
+            await loadThumbnail(for: ref)
+        }
+    }
+
+    @ViewBuilder
+    private func thumbnail(for ref: EpubImageRef) -> some View {
+        if let data = thumbnails[ref.href], let uiImage = UIImage(data: data) {
+            Image(uiImage: uiImage)
+                .resizable().scaledToFit()
+                .frame(height: 90)
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        } else {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(.secondary.opacity(0.15))
+                .frame(height: 90)
+                .overlay {
+                    Image(systemName: "photo")
+                        .foregroundStyle(.secondary)
+                }
+        }
+    }
+
+    /// Opens the source EPUB's image archive (metadata/images only —
+    /// no re-import). Plain-language failures per §12; a source that
+    /// isn't on this device yet says so instead of a parser error.
+    private func openArchive() async {
+        guard archive == nil, loadErrorMessage == nil else { return }
+        guard let url = TokenCacheStore.sourceURL(for: book) else {
+            loadErrorMessage = "The book file isn't available on this device yet, so its images can't be listed. Download the book, then try again."
+            return
+        }
+        let result = await Task.detached(priority: .userInitiated) {
+            Result<EpubImageArchive, Error> { try EpubParser.imageArchive(url: url) }
+        }.value
+        switch result {
+        case .success(let opened):
+            archive = opened
+        case .failure(let error):
+            if let epubError = error as? EpubError {
+                loadErrorMessage = epubError.message
+            } else {
+                loadErrorMessage = "The book images couldn't be read (\(error.localizedDescription))."
+            }
+        }
+    }
+
+    private func loadThumbnail(for ref: EpubImageRef) async {
+        guard let archive, thumbnails[ref.href] == nil else { return }
+        // Inflate off the main thread; downscale (UIKit) back here.
+        // Display-size prep only — the full ≤1200px prep is on select.
+        let thumb = await Task.detached(priority: .utility) { () -> Data? in
+            guard let data = try? archive.data(forHref: ref.href) else { return nil }
+            return data
+        }.value.flatMap { CoverImagePreparer.jpegData(from: $0, maxDimension: 400) }
+        guard let thumb, !Task.isCancelled else { return }
+        thumbnails[ref.href] = thumb
+    }
+
+    private func apply(_ ref: EpubImageRef) {
+        guard let archive, applyingHref == nil else { return }
+        applyingHref = ref.href
+        Task {
+            // Inflate off the main thread; prep (UIKit) + apply here.
+            let data = await Task.detached(priority: .userInitiated) {
+                try? archive.data(forHref: ref.href)
+            }.value
+            applyingHref = nil
+            if let data, let prepared = CoverImagePickerLogic.preparedCoverData(from: data) {
+                onPick(prepared)
+                dismiss()
+            } else {
+                applyFailed = true
             }
         }
     }
