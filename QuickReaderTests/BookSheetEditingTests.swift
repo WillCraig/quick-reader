@@ -222,14 +222,34 @@ struct AnnotationGroupingTests {
     }
 }
 
-// Serialized: parallel in-memory SwiftData stores intermittently fail saves
-// with "No eligible connection available" (SQLite memory-store pool).
+// Serialized + temp-file store: parallel in-memory SwiftData stores
+// intermittently fail saves with "No eligible connection available"
+// (SQLite memory-store connection pool, iOS 27 simulator under load).
+// A file-backed store per test avoids that pool and is cleaned up after.
 @Suite("Metadata + annotation persistence (§7.5/§9)", .serialized)
 struct MetadataAnnotationPersistenceTests {
+
+    @MainActor
+    private func makeTempContainer() throws -> (container: ModelContainer, url: URL) {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickreader-test-\(UUID().uuidString).store")
+        let schema = QuickReaderModelContainer.schema
+        let configuration = ModelConfiguration(schema: schema, url: url)
+        return (try ModelContainer(for: schema, configurations: [configuration]), url)
+    }
+
+    @MainActor
+    private func removeStore(at url: URL) {
+        for suffix in ["", "-wal", "-shm"] {
+            try? FileManager.default.removeItem(at: URL(string: url.absoluteString + suffix)!)
+        }
+    }
+
     @MainActor
     @Test("Edited metadata and annotations round-trip through SwiftData")
     func roundTrip() throws {
-        let container = try QuickReaderModelContainer.make(inMemoryOnly: true)
+        let (container, url) = try makeTempContainer()
+        defer { removeStore(at: url) }
         let context = container.mainContext
 
         let book = Book(title: "Draft Title", author: "Draft Author", format: .epub)
@@ -291,7 +311,8 @@ struct MetadataAnnotationPersistenceTests {
     @MainActor
     @Test("Navigation target written to the book position is what the reader opens")
     func navigationTarget() throws {
-        let container = try QuickReaderModelContainer.make(inMemoryOnly: true)
+        let (container, url) = try makeTempContainer()
+        defer { removeStore(at: url) }
         let context = container.mainContext
         let book = Book(title: "T", author: "A")
         book.position = PositionRecord(chapterIndex: 0, tokenIndex: 0)
