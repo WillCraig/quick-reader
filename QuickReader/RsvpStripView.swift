@@ -197,22 +197,22 @@ final class RsvpStripUIView: UIView {
             ? (chapterTitle?.isEmpty == false ? chapterTitle : currentText)
             : currentText
         accessibilityCustomActions = [
-            UIAccessibilityCustomAction(name: "Peek sentence") { [weak self] in
+            UIAccessibilityCustomAction(name: "Peek sentence") { [weak self] _ in
                 self?.onLongPressPeek?(); return true
             },
-            UIAccessibilityCustomAction(name: "Back 10 words") { [weak self] in
+            UIAccessibilityCustomAction(name: "Back 10 words") { [weak self] _ in
                 self?.onEdgeTap?(true); return true
             },
-            UIAccessibilityCustomAction(name: "Forward 10 words") { [weak self] in
+            UIAccessibilityCustomAction(name: "Forward 10 words") { [weak self] _ in
                 self?.onEdgeTap?(false); return true
             },
-            UIAccessibilityCustomAction(name: "Faster") { [weak self] in
+            UIAccessibilityCustomAction(name: "Faster") { [weak self] _ in
                 self?.onSpeedSwipe?(true); return true
             },
-            UIAccessibilityCustomAction(name: "Slower") { [weak self] in
+            UIAccessibilityCustomAction(name: "Slower") { [weak self] _ in
                 self?.onSpeedSwipe?(false); return true
             },
-            UIAccessibilityCustomAction(name: "Open in Full Page") { [weak self] in
+            UIAccessibilityCustomAction(name: "Open in Full Page") { [weak self] _ in
                 self?.onDoubleTap?(); return true
             },
         ]
