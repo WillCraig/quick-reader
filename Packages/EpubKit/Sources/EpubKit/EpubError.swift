@@ -28,6 +28,10 @@ public enum EpubError: Error, Equatable, Sendable {
     case missingFile(file: String, path: String)
     /// Every spine chapter failed to parse, so no partial book exists.
     case noChaptersParsed(file: String)
+    /// The archive carries `META-INF/encryption.xml`: the book is
+    /// DRM-protected (copy-protected), which Quick Reader does not open
+    /// (SPEC §1 non-goal: DRM books cannot be imported, stated plainly).
+    case drmProtected(file: String)
 
     /// User-facing sentence naming file and problem.
     public var message: String {
@@ -52,6 +56,8 @@ public enum EpubError: Error, Equatable, Sendable {
             return "\(file) is missing a file it references: \(path)."
         case .noChaptersParsed(let file):
             return "No chapters could be read from \(file). The file may be damaged."
+        case .drmProtected(let file):
+            return "\(file) is DRM-protected (copy-protected), so it can't be opened. Quick Reader can only open DRM-free books — please use a DRM-free copy of this book."
         }
     }
 }

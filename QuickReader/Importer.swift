@@ -86,17 +86,50 @@ public actor BookImporter {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Legacy local directory (Application Support/QuickReaderBooks).
+    /// Unchanged since before #33, so existing installs find every source
+    /// and cache exactly where they were left. Token caches live here
+    /// forever (§9: regenerable, never synced); see `BookFileStore`.
     public static func containerDirectory() -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent("QuickReaderBooks", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        BookFileStore.localDirectory()
+    }
+
+    /// Where token caches go (§9: always local). Same directory as
+    /// `containerDirectory()` — kept as a named seam so the split between
+    /// synced sources and local caches is explicit at call sites.
+    public static func cacheDirectory() -> URL {
+        containerDirectory()
+    }
+
+    /// Where NEW source files go: the iCloud Drive container when iCloud
+    /// is on (§9), else the local directory. Existing sources are found
+    /// across both locations by `BookFileStore.existingSourceURL`.
+    public static func sourceDirectory(isLocalOnlyForBook: Bool = false) -> URL {
+        BookFileStore.makeDefault(isLocalOnlyForBook: isLocalOnlyForBook).sourceDirectory
+    }
+
+    /// Explicit-directory callers (tests, previews) keep the legacy
+    /// both-files-in-one-directory behavior; nil resolves the §9 split
+    /// (source per policy, cache always local).
+    static func resolveBookFileStore(directory: URL?) -> BookFileStore {
+        if let directory {
+            return BookFileStore(
+                localDirectory: directory,
+                iCloudDirectory: nil,
+                iCloudEnabled: false,
+                isLocalOnlyForBook: true
+            )
+        }
+        return BookFileStore.makeDefault()
     }
 
     /// Imports one EPUB/PDF file URL (caller holds the security-scoped
     /// resource for URLs from fileImporter). Writes source + token cache.
-    public func prepare(url: URL, directory: URL = BookImporter.containerDirectory()) throws -> PreparedBook {
+    /// With no `directory`, the source goes to the §9 location (iCloud
+    /// Drive when iCloud is on, local otherwise — `BookFileStore`) and the
+    /// cache always stays local; an explicit `directory` keeps the legacy
+    /// both-files-there behavior.
+    public func prepare(url: URL, directory: URL? = nil) throws -> PreparedBook {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         let data: Data
@@ -108,16 +141,32 @@ public actor BookImporter {
         let id = UUID().uuidString
         let sourceName = "\(id).\(ext.isEmpty ? "book" : ext)"
         let cacheName = "\(id).tokens.json"
-        try data.write(to: directory.appendingPathComponent(sourceName), options: [.atomic])
+        let store = Self.resolveBookFileStore(directory: directory)
+        try data.write(to: store.sourceDirectory.appendingPathComponent(sourceName), options: [.atomic])
 
-        let prepared: PreparedBook
+        let prepared = try Self.parseBook(
+            data: data, ext: ext, fileName: url.lastPathComponent,
+            hash: hash, sourceName: sourceName, cacheName: cacheName
+        )
+        try writeCache(prepared.tokenCache(), name: cacheName, directory: store.cacheDirectory)
+        return prepared
+    }
+
+    /// Parses already-read source bytes without writing any source file —
+    /// the shared core of `prepare` (new import) and `rebuild` (cache
+    /// regeneration from the canonical stored source, §9).
+    private static func parseBook(
+        data: Data, ext: String, fileName: String,
+        hash: String, sourceName: String, cacheName: String
+    ) throws -> PreparedBook {
+        let fallbackTitle = (fileName as NSString).deletingPathExtension
         switch ext {
         case "epub":
             let book: EpubBook
-            do { book = try EpubParser.parse(data: data, fileName: url.lastPathComponent) }
-            catch { throw ImporterError.unreadable("“\(url.lastPathComponent)” couldn't be opened as an EPUB. \(error.localizedDescription)") }
-            prepared = PreparedBook(
-                title: book.metadata.title.isEmpty ? url.deletingPathExtension().lastPathComponent : book.metadata.title,
+            do { book = try EpubParser.parse(data: data, fileName: fileName) }
+            catch { throw ImporterError.unreadable("“\(fileName)” couldn't be opened as an EPUB. \(error.localizedDescription)") }
+            return PreparedBook(
+                title: book.metadata.title.isEmpty ? fallbackTitle : book.metadata.title,
                 author: book.metadata.author,
                 language: book.metadata.language,
                 seriesName: book.metadata.series,
@@ -133,14 +182,14 @@ public actor BookImporter {
         case "pdf":
             let result: PdfIngestResult
             do { result = try PdfIngestor.ingest(pdf: data) }
-            catch { throw ImporterError.unreadable("“\(url.lastPathComponent)” couldn't be opened as a PDF. \(error.localizedDescription)") }
+            catch { throw ImporterError.unreadable("“\(fileName)” couldn't be opened as a PDF. \(error.localizedDescription)") }
             switch result {
             case .reflow(let r):
-                prepared = Self.prepared(fromReflow: r, hash: hash, sourceName: sourceName, cacheName: cacheName,
-                                         fallbackTitle: url.deletingPathExtension().lastPathComponent)
+                return Self.prepared(fromReflow: r, hash: hash, sourceName: sourceName, cacheName: cacheName,
+                                     fallbackTitle: fallbackTitle)
             case .pageMode(let r):
-                prepared = PreparedBook(
-                    title: url.deletingPathExtension().lastPathComponent, author: "",
+                return PreparedBook(
+                    title: fallbackTitle, author: "",
                     language: nil, seriesName: nil, seriesIndex: nil,
                     format: .pdf, isOCR: false, isPdfPageMode: true, pdfPageCount: r.pageCount,
                     ingestionDescription: r.bookSheetDescription,
@@ -150,32 +199,74 @@ public actor BookImporter {
             }
         default:
             // Also try sniffing by content when the extension lies.
-            throw ImporterError.unsupported("“\(url.lastPathComponent)” isn't an EPUB or PDF Quick Reader can open. Supported: .epub and .pdf files.")
+            throw ImporterError.unsupported("“\(fileName)” isn't an EPUB or PDF Quick Reader can open. Supported: .epub and .pdf files.")
         }
-        try writeCache(prepared.tokenCache(), name: cacheName, directory: directory)
-        return prepared
     }
 
     /// §7.2 Path B → "Make readable": Vision OCR, only ever called from an
     /// explicit user tap. Rewrites the token cache in place; source kept.
-    public func makeReadable(sourceFileName: String, directory: URL = BookImporter.containerDirectory()) async throws -> PreparedBook {
-        let sourceURL = directory.appendingPathComponent(sourceFileName)
-        let data = try Data(contentsOf: sourceURL)
+    public func makeReadable(sourceFileName: String, directory: URL? = nil) async throws -> PreparedBook {
+        let store = Self.resolveBookFileStore(directory: directory)
+        let sourceURL = try await Self.downloadedSourceURL(
+            sourceFileName: sourceFileName, store: store
+        )
+        let data: Data
+        do { data = try Data(contentsOf: sourceURL) }
+        catch { throw ImporterError.unreadable("“\(sourceFileName)” couldn't be read. \(error.localizedDescription)") }
         let result = try await PdfIngestor.makeReadable(pdf: data)
         var prepared = Self.prepared(fromReflow: result, hash: Self.fileHash(data: data),
                                      sourceName: sourceFileName, cacheName: UUID().uuidString + ".tokens.json",
                                      fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent)
         prepared.isOCR = true
-        try writeCache(prepared.tokenCache(), name: prepared.tokenCacheFileName, directory: directory)
+        try writeCache(prepared.tokenCache(), name: prepared.tokenCacheFileName, directory: store.cacheDirectory)
         return prepared
     }
 
     /// Rebuilds a token cache from the stored source file (§9: caches are
-    /// regenerable). Used when a cache file is missing on this device.
-    public func rebuild(sourceFileName: String, directory: URL = BookImporter.containerDirectory()) throws -> PreparedBook {
+    /// regenerable, the source is canonical). Used when a cache file is
+    /// missing on this device — e.g. the book record synced from the other
+    /// device but its cache (by design) did not. The source is located
+    /// across local/iCloud locations and downloaded on demand if it
+    /// arrived as a placeholder; the returned `PreparedBook` keeps the
+    /// ORIGINAL `sourceFileName` (no duplicate source is written) with a
+    /// fresh cache name, and the cache lands in the local directory.
+    /// Also opportunistically copies a legacy local-only source into the
+    /// iCloud Drive container when policy says it belongs there
+    /// (copy-never-delete; see `BookFileStore.migrateSourceIfNeeded`).
+    public func rebuild(sourceFileName: String, directory: URL? = nil) async throws -> PreparedBook {
+        let store = Self.resolveBookFileStore(directory: directory)
+        let sourceURL = try await Self.downloadedSourceURL(
+            sourceFileName: sourceFileName, store: store
+        )
+        _ = store.migrateSourceIfNeeded(forFileName: sourceFileName)
+        let data: Data
+        do { data = try Data(contentsOf: sourceURL) }
+        catch { throw ImporterError.unreadable("“\(sourceFileName)” couldn't be read. \(error.localizedDescription)") }
         let ext = (sourceFileName as NSString).pathExtension.lowercased()
-        let url = directory.appendingPathComponent(sourceFileName)
-        return try prepare(url: url, directory: directory)
+        let prepared = try Self.parseBook(
+            data: data, ext: ext, fileName: sourceFileName,
+            hash: Self.fileHash(data: data), sourceName: sourceFileName,
+            cacheName: UUID().uuidString + ".tokens.json"
+        )
+        try writeCache(prepared.tokenCache(), name: prepared.tokenCacheFileName, directory: store.cacheDirectory)
+        return prepared
+    }
+
+    /// Finds the source across locations and waits (bounded) for an
+    /// iCloud placeholder to download. Throws plain-language errors for
+    /// the missing / still-downloading states instead of letting callers
+    /// try to parse a placeholder file.
+    private static func downloadedSourceURL(
+        sourceFileName: String, store: BookFileStore
+    ) async throws -> URL {
+        guard let sourceURL = store.existingSourceURL(forFileName: sourceFileName) else {
+            throw ImporterError.unreadable("This book's file isn't on this device yet. It may still be arriving from iCloud — please try again in a moment.")
+        }
+        let state = await store.ensureDownloaded(at: sourceURL)
+        guard state == .downloaded else {
+            throw ImporterError.unreadable("“\(sourceFileName)” is in iCloud but hasn't finished downloading to this device yet — check your connection and try again.")
+        }
+        return sourceURL
     }
 
     private func writeCache(_ cache: TokenCacheFile, name: String, directory: URL) throws {
@@ -207,11 +298,14 @@ public actor BookImporter {
     }
 }
 
-/// Token-cache file IO (SPEC §9).
+/// Token-cache file IO (SPEC §9). Caches are local-only and regenerable:
+/// with no explicit `directory` they resolve through
+/// `BookFileStore.cacheDirectory` (the legacy local container), never the
+/// ubiquity container, so a cache read/miss can never depend on iCloud.
 public enum TokenCacheStore {
-    public static func load(fileName: String?, directory: URL = BookImporter.containerDirectory()) -> TokenCacheFile? {
+    public static func load(fileName: String?, directory: URL? = nil) -> TokenCacheFile? {
         guard let fileName else { return nil }
-        let url = directory.appendingPathComponent(fileName)
+        let url = (directory ?? BookImporter.cacheDirectory()).appendingPathComponent(fileName)
         guard let data = try? Data(contentsOf: url) else { return nil }
         if let decoded = try? JSONDecoder().decode(TokenCacheFile.self, from: data) { return decoded }
         // Legacy plain [[Token]] caches.
@@ -221,14 +315,40 @@ public enum TokenCacheStore {
         return nil
     }
 
-    public static func save(_ cache: TokenCacheFile, fileName: String, directory: URL = BookImporter.containerDirectory()) {
+    public static func save(_ cache: TokenCacheFile, fileName: String, directory: URL? = nil) {
         guard let data = try? JSONEncoder().encode(cache) else { return }
-        try? data.write(to: directory.appendingPathComponent(fileName), options: [.atomic])
+        try? data.write(to: (directory ?? BookImporter.cacheDirectory()).appendingPathComponent(fileName), options: [.atomic])
     }
 
+    private static func store(for book: Book) -> BookFileStore {
+        BookFileStore.makeDefault(
+            isLocalOnlyForBook: BookLocalOnlyStore.isLocalOnly(bookID: book.id)
+        )
+    }
+
+    /// Resolves a book's source file across local/iCloud locations (§9):
+    /// the existing file wins (real URL even for an iCloud placeholder —
+    /// a download is kicked off so a following read can succeed);
+    /// otherwise the preferred write location, as before. Honors the §11
+    /// per-book local-only registry for this book.
     public static func sourceURL(for book: Book) -> URL? {
         guard let name = book.sourceFileName else { return nil }
-        return BookImporter.containerDirectory().appendingPathComponent(name)
+        let store = store(for: book)
+        if let existing = store.existingSourceURL(forFileName: name) {
+            _ = store.startDownloadingIfNeeded(at: existing)
+            return existing
+        }
+        return store.sourceURL(forFileName: name)
+    }
+
+    /// The book's source IF present on this device in any location (real
+    /// file, or an iCloud placeholder whose real URL is returned), else
+    /// nil. Presence seam for the Reader load path (issue #33 steering):
+    /// load-fail + source present → `BookImporter.rebuild`; load-fail +
+    /// source absent → the "isn't on this device yet" plain-language state.
+    public static func existingSourceURL(for book: Book) -> URL? {
+        guard let name = book.sourceFileName else { return nil }
+        return store(for: book).existingSourceURL(forFileName: name)
     }
 }
 

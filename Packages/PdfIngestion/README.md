@@ -24,7 +24,7 @@ the app target depends on this package.
 | Path B: crisp page images, no tokens | `PdfPageModeResult` (page count, classification, source bytes) + `renderPage(pdf:pageIndex:scale:) -> CGImage` / `renderPageData(...) -> Data` (PNG/JPEG). |
 | "Make readable" OCR — user action, never silent | `makeReadable(pdf:options:)` (async, Vision `.accurate` + language correction, per-page render at 3×). Result is badged via `isOCR == true` + `ocrPageConfidences`. **The UI must gate this behind an explicit user tap** — it is never called during import. The code says so again at the API. |
 | Book Sheet shows path + why (§7.2) | `classification.reason` pre-ingest; `bookSheetDescription` post-ingest: `Reflowed · 212 pages → 38 chapters` / `Scanned · 212 pages — page view, OCR not run` / `OCR · …`. |
-| §12 plain-language errors | `PdfIngestionError` (`corrupt`, `emptyDocument`, `noTextLayer`, `pageOutOfRange`, `ocrFailed`, `renderingFailed`) with `plainLanguageMessage`. |
+| §12 plain-language errors | `PdfIngestionError` (`corrupt`, `passwordProtected`, `emptyDocument`, `noTextLayer`, `pageOutOfRange`, `ocrFailed`, `renderingFailed`) with `plainLanguageMessage`. A locked PDF (`PDFDocument.isLocked`) is refused up front as `passwordProtected` — never misclassified as scanned. |
 
 ## Classification heuristic (documented thresholds)
 
@@ -76,7 +76,7 @@ Paragraph breaks: vertical gap >1.6× median line height, a short
 
 ## Tests
 
-`swift test` — 10 tests, all generate their PDFs/images at test time
+`swift test` — 14 tests, all generate their PDFs/images at test time
 (no real or copyrighted PDFs in the repo):
 
 - Born-digital 3-page fixture (SPEC §13 fixture 2/4 shape): classification,
@@ -88,6 +88,13 @@ Paragraph breaks: vertical gap >1.6× median line height, a short
   `reflow` throwing `noTextLayer`.
 - Bold/italic detection fixture.
 - Corrupt/empty data and out-of-range page errors.
+- Classification density math: mean is over text pages only (exact
+  per-page-count unit test at the 100-char gate, plus a generated mixed
+  prose/short-page PDF). Password-protected PDF (hand-written bytes with
+  a Standard `/Encrypt` trailer dict, so PDFKit reports `isLocked`)
+  throws the dedicated `passwordProtected` error from
+  classify/ingest/reflow. PDF results carry no footnotes and no Book
+  Sheet string mentions them.
 - Vision OCR on a rendered text image asserts a known word (skips with an
   explanation if Vision is unavailable in the host); `makeReadable` on a
   blank scanned PDF asserts the OCR-badged empty result. Note: the first

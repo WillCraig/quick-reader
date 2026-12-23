@@ -9,19 +9,25 @@ import RsvpEngine
 struct ReaderPlaceholderView: View {
     var bookTitle: String
     var position: BookPosition
+    /// Steering fix (RUN 2 #6): set only by RootView's strip branch when the
+    /// current book is a page-mode (scanned) PDF, so a strip-window user can
+    /// run OCR ("Make readable", SPEC §7.2) without resizing first. Nil keeps
+    /// the empty-strip state, previews, and tests exactly as before.
+    var onMakeReadable: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
 
-    init(bookTitle: String = "No book open", position: BookPosition = BookPosition(chapterIndex: 0, tokenIndex: 0)) {
+    init(bookTitle: String = "No book open", position: BookPosition = BookPosition(chapterIndex: 0, tokenIndex: 0), onMakeReadable: (() -> Void)? = nil) {
         self.bookTitle = bookTitle
         self.position = position
+        self.onMakeReadable = onMakeReadable
     }
 
     var body: some View {
         VStack(spacing: 16) {
             Spacer()
 
-            Text("No book open")
+            Text(onMakeReadable != nil ? "Scanned PDF" : "No book open")
                 .font(.title3.weight(.semibold))
                 .multilineTextAlignment(.center)
 
@@ -34,7 +40,9 @@ struct ReaderPlaceholderView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
 
-            Text("Import a book in the Library (full-height window) and it will open here in the strip (§2).")
+            Text(onMakeReadable != nil
+                ? "This scanned PDF needs OCR before it can be read in the strip. OCR is manual only (§7.2)."
+                : "Import a book in the Library (full-height window) and it will open here in the strip (§2).")
                 .font(.footnote)
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
@@ -42,9 +50,19 @@ struct ReaderPlaceholderView: View {
 
             Spacer()
 
-            Button("Back to Library") { dismiss() }
-                .buttonStyle(.bordered)
-                .padding(.bottom)
+            HStack(spacing: 12) {
+                if let onMakeReadable {
+                    Button {
+                        onMakeReadable()
+                    } label: {
+                        Label("Make readable", systemImage: "text.viewfinder")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button("Back to Library") { dismiss() }
+                    .buttonStyle(.bordered)
+            }
+            .padding(.bottom)
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -57,6 +75,14 @@ struct ReaderPlaceholderView: View {
     ReaderPlaceholderView(
         bookTitle: "The Design of Everyday Things",
         position: BookPosition(chapterIndex: 3, tokenIndex: 1_240)
+    )
+}
+
+#Preview("Scanned PDF in strip") {
+    ReaderPlaceholderView(
+        bookTitle: "Scanned Book.pdf",
+        position: BookPosition(chapterIndex: 0, tokenIndex: 0),
+        onMakeReadable: {}
     )
 }
 #endif

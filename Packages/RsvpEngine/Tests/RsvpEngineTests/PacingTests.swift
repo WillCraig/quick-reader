@@ -117,6 +117,14 @@ final class PacingTests: XCTestCase {
         XCTAssertEqual(Pacing.multiplier(for: word, config: noRamp), 1.2 * 1.5, accuracy: 1e-12)
     }
 
+    func testRunOnSentenceBoundaryGetsNoURLMultiplier() {
+        // "end.Start" (missing space) is not a domain: no URL factor, and
+        // its 7 alphanumeric chars earn no length factor either.
+        let word = token("end.Start")
+        XCTAssertFalse(word.isURLOrEmail)
+        XCTAssertEqual(Pacing.multiplier(for: word, config: noRamp), 1.0, accuracy: 1e-12)
+    }
+
     func testSmartPacingOffIsMetronome() {
         let config = PacingConfig(smartPacing: false, rampInEnabled: false)
         let word = token("ABCDEFGHIJKLM.", punctuation: .paragraphEnd, paragraphStart: true)
