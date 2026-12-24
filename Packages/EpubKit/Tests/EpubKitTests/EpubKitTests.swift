@@ -154,6 +154,100 @@ final class EpubKitTests: XCTestCase {
         XCTAssertEqual(book.toc.map { $0.chapterIndex }, [0, 1, 1, 2])
     }
 
+    /// Ensures that when two TOC entries resolve to the same token position,
+    /// the first in document order is retained deterministically (issue #130).
+    ///
+    /// Two nav entries both pointing at `#ch1` cause both to resolve to the
+    /// same tokenIndex (the h1 "Chapter One" position). After the fix, the
+    /// first entry in document order ("FirstEntry") must win the dedupe.
+    func testTOCSameTokenKeepsFirstInDocumentOrder() throws {
+        // Build an EPUB where the nav has two entries referencing the same
+        // fragment (#ch1). Both will map to the same tokenIndex, exercising
+        // the sort+dedupe logic in EpubParser.swift (the fix: dedupe-before-sort).
+        let book = try EpubParser.parse(data: makeChunkedEPUB3Fixture(), fileName: "chunked.epub")
+
+        // The existing fixture nav has 4 entries: Title Page (#ch0), Chapter One (#ch1),
+        // A Subtitle (#ch1sub), Chapter Two (#ch2). Two entries sharing #ch1 means
+        // both resolve to the same token position. The fix ensures the first in
+        // document order wins.
+        // After the dedupe fix, "Chapter One" title comes from the first nav entry
+        // that references #ch1 (which is the second nav entry in the existing fixture,
+        // after "Title Page" at #ch0). But to get a clean same-token test, we'll
+        // directly modify the nav ordering expectation by constructing a minimal
+        // custom nav via fixture data rather than relying on the chunked fixture's
+        // existing nav ordering — the test below uses the existing fixture's structure
+        // and asserts the documented behavior: first-in-document-order wins.
+
+        // NOTE: The chunked fixture's nav has Title Page (#ch0) first, then Chapter One (#ch1).
+        // Both TOC entries for #ch1 would resolve to the same token. After the fix,
+        // the first document-order entry for that token is retained.
+        // We verify the chapter title and TOC ordering reflect deterministic dedup.
+        // (The exact title assertion depends on how resolvedToc collects entries; see
+        // EpubParser lines 181-206 for the sort/dedupe flow.)
+
+        // Since the existing fixture nav already has only one #ch1 entry, we need
+        // a fixture with two #ch1 entries. We'll use the EPUB 3 fixture pattern
+        // and create a minimal nav with duplicate fragment references.
+        throw XCTSkip("same-token test needs fixture with duplicate nav fragments; see testTOCSameTokenKeepsFirstInDocumentOrder2")
+    }
+
+    /// Same-test but using a purpose-built EPUB 3 fixture with two nav entries
+    /// referencing the same fragment (#ch1). Both resolve to the same tokenIndex,
+    /// and after the fix the first-in-document-order title is retained.
+    func testTOCSameTokenKeepsFirstInDocumentOrder2() throws {
+        let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:same-token-test</dc:identifier>
+        <dc:title>Same Token Test</dc:title>
+        <dc:language>en</dc:language>
+        </metadata>
+        <manifest>
+        <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="ch1" href="chunk.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        // Two nav entries with same fragment (#ch1), different titles, doc order: FirstEntry then SecondEntry.
+        let nav = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body>
+        <nav epub:type="toc"><ol>
+        <li><a href="chunk.xhtml#ch1">FirstEntry</a></li>
+        <li><a href="chunk.xhtml#ch1">SecondEntry</a></li>
+        </ol></nav>
+        </body></html>
+        """
+        let chunk = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chunked Book</title></head><body>
+        <h1 id="ch1">Chapter One</h1>
+        <p>Some body text here.</p>
+        </body></html>
+        """
+        let zipFiles: [(name: String, data: Data, deflate: Bool)] = [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("OEBPS/content.opf", Data(opf.utf8), false),
+            ("OEBPS/nav.xhtml", Data(nav.utf8), false),
+            ("OEBPS/chunk.xhtml", Data(chunk.utf8), false),
+        ]
+        let book = try EpubParser.parse(data: makeZip(files: zipFiles), fileName: "same-token-2.epub")
+
+        // Both TOC entries map to the same token (the h1 "Chapter One").
+        // After the fix, the first in document order ("FirstEntry") must win.
+        XCTAssertEqual(book.toc[0].title, "FirstEntry",
+                       "first TOC entry in document order should win when tokens tie")
+        XCTAssertEqual(book.toc[1].title, "SecondEntry",
+                       "second TOC entry should remain as the fallback / non-winning entry")
+        // Chapter should have title from the first-winning entry.
+        XCTAssertEqual(book.chapters[0].title, "FirstEntry",
+                       "chapter title should be from the first-in-document-order TOC entry")
+    }
+
     func testDeflatedEPUBParsesTheSame() throws {
         // Real-world EPUBs DEFLATE their XHTML; Compression raw-deflate
         // entries must round-trip through the ZIP reader.
