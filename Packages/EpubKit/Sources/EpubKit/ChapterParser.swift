@@ -583,10 +583,10 @@ final class ChapterWalker {
 
     /// Explicit verse marking: verse/poetry classes or `epub:type`
     /// containing `poetry` (SPEC §5 detection, strongest signals only).
-    private func isVerseMarked(_ element: XMLElement) -> Bool {
+    internal func isVerseMarked(_ element: XMLElement) -> Bool {
         if FootnoteHeuristics.epubTypes(of: element).contains("poetry") { return true }
         return FootnoteHeuristics.classes(of: element).contains {
-            $0.contains("verse") || $0 == "poetry" || $0 == "poem"
+            $0 == "verse" || $0.hasPrefix("verse-") || $0 == "poetry" || $0 == "poem"
         }
     }
 
