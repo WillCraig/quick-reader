@@ -806,6 +806,76 @@ final class EpubKitTests: XCTestCase {
         XCTAssertEqual(book.toc[1].title, "Chapter 2")
     }
 
+    // MARK: - Superscript footnote-marker suppression (issue #133)
+
+    private func makeSupBook(chapterHTML: String) throws -> EpubBook {
+        let container = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:sup-test</dc:identifier>
+        <dc:title>Sup Test</dc:title>
+        <dc:language>en</dc:language>
+        </metadata>
+        <manifest>
+        <item id="ch1" href="chunk.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let chunk = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chunk</title></head><body>
+        \(chapterHTML)
+        </body></html>
+        """
+        return try EpubParser.parse(data: makeZip(files: [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("OEBPS/content.opf", Data(opf.utf8), false),
+            ("OEBPS/chunk.xhtml", Data(chunk.utf8), false),
+        ]))
+    }
+
+    /// Issue #133: a plain digit superscript (no anchor, no noteref
+    /// semantics) is content, not a footnote marker — E = mc<sup>2</sup>
+    /// must keep the exponent.
+    func testPlainSuperscriptExponentIsTokenized() throws {
+        let book = try makeSupBook(chapterHTML: "<p>The equation E = mc<sup>2</sup> holds.</p>")
+        XCTAssertTrue(book.chapters[0].tokens.map(\.text).contains("mc2"),
+                      "plain <sup>2</sup> exponent should be tokenized, got \(book.chapters[0].tokens.map(\.text))")
+        XCTAssertEqual(book.footnotes.count, 0)
+    }
+
+    /// Issue #133: a superscript wrapping a noteref anchor to a known
+    /// footnote definition is still suppressed and still anchors the footnote.
+    func testSupWrappedNoterefStillSuppressed() throws {
+        let html = """
+        <p>Claim follows.<sup><a epub:type="noteref" href="#fn1">1</a></sup> More text here.</p>
+        <aside epub:type="footnote" id="fn1"><p>Footnote body words.</p></aside>
+        """
+        let book = try makeSupBook(chapterHTML: html)
+        XCTAssertFalse(book.chapters[0].tokens.map(\.text).contains("1"),
+                       "noteref superscript digit should be suppressed from body tokens")
+        XCTAssertEqual(book.footnotes.count, 1)
+        XCTAssertEqual(book.footnotes[0].text, "Footnote body words.")
+    }
+
+    /// Issue #133: <a epub:type="noteref"><sup>1</sup></a> — semantics on the
+    /// wrapping anchor — is still suppressed without leaking the digit.
+    func testAnchorWrappedSupNoterefStillSuppressed() throws {
+        let html = """
+        <p>Claim follows.<a epub:type="noteref" href="#fn1"><sup>1</sup></a> More text here.</p>
+        <aside epub:type="footnote" id="fn1"><p>Footnote body words.</p></aside>
+        """
+        let book = try makeSupBook(chapterHTML: html)
+        XCTAssertFalse(book.chapters[0].tokens.map(\.text).contains("1"),
+                       "anchor-wrapped superscript digit should be suppressed from body tokens")
+        XCTAssertEqual(book.footnotes.count, 1)
+        XCTAssertEqual(book.footnotes[0].text, "Footnote body words.")
+    }
+
     // MARK: - Fixture construction
 
     private var coverBytes: Data {

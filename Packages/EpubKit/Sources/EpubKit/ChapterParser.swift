@@ -491,16 +491,30 @@ final class ChapterWalker {
             return
         }
 
-        if tag == "sup", FootnoteHeuristics.isMarkerSuperscript(element) {
+        if tag == "sup" {
+            let isMarkerSuperscript = FootnoteHeuristics.isMarkerSuperscript(element)
+            // Check for noteref semantics (epub:type="noteref", role="doc-noteref", or class containing "noteref")
+            let hasNoterefSemantics = FootnoteHeuristics.epubTypes(of: element).contains("noteref")
+                || FootnoteHeuristics.roles(of: element).contains("doc-noteref")
+                || FootnoteHeuristics.classes(of: element).contains(where: { $0.contains("noteref") })
+            // Check for a known footnote anchor link
+            var hasKnownFootnoteAnchor = false
             if let anchor = element.firstDescendant(where: { $0.name == "a" }),
                let href = anchor.attribute("href") {
                 let fragment = EpubBookPath.splitFragment(href).fragment
                 if let fragment, knownFootnoteIDs.contains(fragment) {
                     noterefs.append(NoterefCollected(
                         fragment: fragment, spineIndex: spineIndex, tokenIndex: currentTokenIndex()))
+                    hasKnownFootnoteAnchor = true
                 }
             }
-            return
+            // Only suppress digit/punctuation-only <sup> when it is actually a footnote marker:
+            // links to a known footnote definition/anchor, OR carries noteref semantics.
+            // Otherwise tokenize its text normally (e.g. E=mc<sup>2</sup> keeps "2").
+            if isMarkerSuperscript && (hasKnownFootnoteAnchor || hasNoterefSemantics) {
+                return
+            }
+            // Fall through: the sup's children will be tokenized normally
         }
 
         if tag == "a", let href = element.attribute("href") {
