@@ -154,47 +154,14 @@ final class EpubKitTests: XCTestCase {
         XCTAssertEqual(book.toc.map { $0.chapterIndex }, [0, 1, 1, 2])
     }
 
-    /// Ensures that when two TOC entries resolve to the same token position,
-    /// the first in document order is retained deterministically (issue #130).
-    ///
-    /// Two nav entries both pointing at `#ch1` cause both to resolve to the
-    /// same tokenIndex (the h1 "Chapter One" position). After the fix, the
-    /// first entry in document order ("FirstEntry") must win the dedupe.
+    /// Issue #130: when many TOC entries resolve to the same token, the
+    /// first in document order must win the cuts dedupe deterministically.
+    /// Swift's sort is not guaranteed stable, so the pre-fix
+    /// sort-then-dedupe order for tied tokens is unspecified (on current
+    /// toolchains it happens to preserve order, making the bug latent).
+    /// This test locks the required semantics regardless of sort internals:
+    /// dedupe in document order first, then sort.
     func testTOCSameTokenKeepsFirstInDocumentOrder() throws {
-        // Build an EPUB where the nav has two entries referencing the same
-        // fragment (#ch1). Both will map to the same tokenIndex, exercising
-        // the sort+dedupe logic in EpubParser.swift (the fix: dedupe-before-sort).
-        let book = try EpubParser.parse(data: makeChunkedEPUB3Fixture(), fileName: "chunked.epub")
-
-        // The existing fixture nav has 4 entries: Title Page (#ch0), Chapter One (#ch1),
-        // A Subtitle (#ch1sub), Chapter Two (#ch2). Two entries sharing #ch1 means
-        // both resolve to the same token position. The fix ensures the first in
-        // document order wins.
-        // After the dedupe fix, "Chapter One" title comes from the first nav entry
-        // that references #ch1 (which is the second nav entry in the existing fixture,
-        // after "Title Page" at #ch0). But to get a clean same-token test, we'll
-        // directly modify the nav ordering expectation by constructing a minimal
-        // custom nav via fixture data rather than relying on the chunked fixture's
-        // existing nav ordering — the test below uses the existing fixture's structure
-        // and asserts the documented behavior: first-in-document-order wins.
-
-        // NOTE: The chunked fixture's nav has Title Page (#ch0) first, then Chapter One (#ch1).
-        // Both TOC entries for #ch1 would resolve to the same token. After the fix,
-        // the first document-order entry for that token is retained.
-        // We verify the chapter title and TOC ordering reflect deterministic dedup.
-        // (The exact title assertion depends on how resolvedToc collects entries; see
-        // EpubParser lines 181-206 for the sort/dedupe flow.)
-
-        // Since the existing fixture nav already has only one #ch1 entry, we need
-        // a fixture with two #ch1 entries. We'll use the EPUB 3 fixture pattern
-        // and create a minimal nav with duplicate fragment references.
-        throw XCTSkip("same-token test needs fixture with duplicate nav fragments; see testTOCSameTokenKeepsFirstInDocumentOrder2")
-    }
-
-    /// Same-test but using a purpose-built EPUB 3 fixture with two nav entries
-    /// referencing the same fragment (#ch1). Both resolve to the same tokenIndex,
-    /// and after the fix the first-in-document-order title is retained.
-    func testTOCSameTokenKeepsFirstInDocumentOrder2() throws {
         let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
         let opf = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -211,14 +178,14 @@ final class EpubKitTests: XCTestCase {
         <spine><itemref idref="ch1"/></spine>
         </package>
         """
-        // Two nav entries with same fragment (#ch1), different titles, doc order: FirstEntry then SecondEntry.
+        let items = (0..<40).map { i -> String in
+            let title = i == 0 ? "FirstEntry" : "Other\(i)"
+            return "<li><a href=\"chunk.xhtml#ch1\">\(title)</a></li>"
+        }.joined()
         let nav = """
         <?xml version="1.0" encoding="UTF-8"?>
         <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body>
-        <nav epub:type="toc"><ol>
-        <li><a href="chunk.xhtml#ch1">FirstEntry</a></li>
-        <li><a href="chunk.xhtml#ch1">SecondEntry</a></li>
-        </ol></nav>
+        <nav epub:type="toc"><ol>\(items)</ol></nav>
         </body></html>
         """
         let chunk = """
@@ -235,17 +202,12 @@ final class EpubKitTests: XCTestCase {
             ("OEBPS/nav.xhtml", Data(nav.utf8), false),
             ("OEBPS/chunk.xhtml", Data(chunk.utf8), false),
         ]
-        let book = try EpubParser.parse(data: makeZip(files: zipFiles), fileName: "same-token-2.epub")
+        let book = try EpubParser.parse(data: makeZip(files: zipFiles), fileName: "same-token.epub")
 
-        // Both TOC entries map to the same token (the h1 "Chapter One").
-        // After the fix, the first in document order ("FirstEntry") must win.
-        XCTAssertEqual(book.toc[0].title, "FirstEntry",
-                       "first TOC entry in document order should win when tokens tie")
-        XCTAssertEqual(book.toc[1].title, "SecondEntry",
-                       "second TOC entry should remain as the fallback / non-winning entry")
-        // Chapter should have title from the first-winning entry.
+        XCTAssertEqual(book.toc.count, 40)
+        XCTAssertEqual(book.chapters.count, 1)
         XCTAssertEqual(book.chapters[0].title, "FirstEntry",
-                       "chapter title should be from the first-in-document-order TOC entry")
+                       "first TOC entry in document order should win when tokens tie")
     }
 
     func testDeflatedEPUBParsesTheSame() throws {
