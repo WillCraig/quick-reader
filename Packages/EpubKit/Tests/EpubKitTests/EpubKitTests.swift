@@ -384,6 +384,180 @@ final class EpubKitTests: XCTestCase {
             [BookPosition(chapterIndex: 0, tokenIndex: 9), BookPosition(chapterIndex: 1, tokenIndex: 0)])
     }
 
+    // MARK: - Nav epub:type parsing
+
+    /// Issue #129: prefer nav[epub:type="toc"], fall back to first <nav>
+    func testNavTocPreference_LandmarksBeforeToc() throws {
+        // A nav document where landmarks nav appears before toc nav
+        let nav = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body>
+        <nav epub:type="landmarks"><ol><li><a href="chapter1.xhtml">Chapter 1</a></li></ol></nav>
+        <nav epub:type="toc"><ol><li><a href="chapter1.xhtml">Chapter 1</a></li><li><a href="chapter2.xhtml">Chapter 2</a></li></ol></nav>
+        </body></html>
+        """
+
+        let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:nav-test-1</dc:identifier>
+        <dc:title>Nav Test 1</dc:title>
+        <dc:creator opf:role="aut">Test Author</dc:creator>
+        <dc:language>en</dc:language>
+        </metadata>
+        <manifest>
+        <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="ch2" href="chapter2.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+        </package>
+        """
+
+        let chapter1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chapter 1</title></head><body><h1>Chapter 1</h1><p>Content...</p></body></html>
+        """
+
+        let chapter2 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chapter 2</title></head><body><h1>Chapter 2</h1><p>Content...</p></body></html>
+        """
+
+        let zipFiles: [(name: String, data: Data, deflate: Bool)] = [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("OEBPS/content.opf", Data(opf.utf8), false),
+            ("OEBPS/nav.xhtml", Data(nav.utf8), false),
+            ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), false),
+            ("OEBPS/chapter2.xhtml", Data(chapter2.utf8), false),
+        ]
+
+        let book = try EpubParser.parse(data: makeZip(files: zipFiles), fileName: "nav-test-1.epub")
+
+        // The toc nav should be selected (not the landmarks nav)
+        XCTAssertEqual(book.toc.count, 2, "toc nav entries should be used even when landmarks nav comes first")
+        XCTAssertEqual(book.toc[0].title, "Chapter 1")
+        XCTAssertEqual(book.toc[1].title, "Chapter 2")
+    }
+
+    /// Issue #129: fallback to first <nav> when no epub:type="toc"
+    func testNavTocPreference_NoTocTypeFallback() throws {
+        // A nav document with a single <nav> without epub:type
+        let nav = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body>
+        <nav><ol><li><a href="chapter1.xhtml">Chapter 1</a></li><li><a href="chapter2.xhtml">Chapter 2</a></li></ol></nav>
+        </body></html>
+        """
+
+        let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:nav-test-2</dc:identifier>
+        <dc:title>Nav Test 2</dc:title>
+        <dc:creator opf:role="aut">Test Author</dc:creator>
+        <dc:language>en</dc:language>
+        </metadata>
+        <manifest>
+        <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="ch2" href="chapter2.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+        </package>
+        """
+
+        let chapter1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chapter 1</title></head><body><h1>Chapter 1</h1><p>Content...</p></body></html>
+        """
+
+        let chapter2 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chapter 2</title></head><body><h1>Chapter 2</h1><p>Content...</p></body></html>
+        """
+
+        let zipFiles: [(name: String, data: Data, deflate: Bool)] = [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("OEBPS/content.opf", Data(opf.utf8), false),
+            ("OEBPS/nav.xhtml", Data(nav.utf8), false),
+            ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), false),
+            ("OEBPS/chapter2.xhtml", Data(chapter2.utf8), false),
+        ]
+
+        let book = try EpubParser.parse(data: makeZip(files: zipFiles), fileName: "nav-test-2.epub")
+
+        // Fallback to first <nav> should work when no epub:type="toc" exists
+        XCTAssertEqual(book.toc.count, 2, "first nav should be used as fallback when no toc nav exists")
+        XCTAssertEqual(book.toc[0].title, "Chapter 1")
+        XCTAssertEqual(book.toc[1].title, "Chapter 2")
+    }
+
+    /// Issue #129: toc nav first -> unchanged behavior
+    func testNavTocPreference_TocFirst() throws {
+        // A nav document where toc nav is the first (and only) nav
+        let nav = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body>
+        <nav epub:type="toc"><ol><li><a href="chapter1.xhtml">Chapter 1</a></li><li><a href="chapter2.xhtml">Chapter 2</a></li></ol></nav>
+        </body></html>
+        """
+
+        let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:nav-test-3</dc:identifier>
+        <dc:title>Nav Test 3</dc:title>
+        <dc:creator opf:role="aut">Test Author</dc:creator>
+        <dc:language>en</dc:language>
+        </metadata>
+        <manifest>
+        <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="ch2" href="chapter2.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+        </package>
+        """
+
+        let chapter1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chapter 1</title></head><body><h1>Chapter 1</h1><p>Content...</p></body></html>
+        """
+
+        let chapter2 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chapter 2</title></head><body><h1>Chapter 2</h1><p>Content...</p></body></html>
+        """
+
+        let zipFiles: [(name: String, data: Data, deflate: Bool)] = [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("OEBPS/content.opf", Data(opf.utf8), false),
+            ("OEBPS/nav.xhtml", Data(nav.utf8), false),
+            ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), false),
+            ("OEBPS/chapter2.xhtml", Data(chapter2.utf8), false),
+        ]
+
+        let book = try EpubParser.parse(data: makeZip(files: zipFiles), fileName: "nav-test-3.epub")
+
+        // Toc nav first should behave identically to previous behavior
+        XCTAssertEqual(book.toc.count, 2, "toc nav entries should be used when it is the first nav")
+        XCTAssertEqual(book.toc[0].title, "Chapter 1")
+        XCTAssertEqual(book.toc[1].title, "Chapter 2")
+    }
+
     // MARK: - Fixture construction
 
     private var coverBytes: Data {
