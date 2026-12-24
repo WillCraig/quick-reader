@@ -165,6 +165,198 @@ final class EpubKitTests: XCTestCase {
         XCTAssertEqual(book.coverData, coverBytes)
     }
 
+    // MARK: - Issue #128: cover lookup rejects non-image items
+
+    /// <meta name="cover"> pointing at a non-image item (e.g. XHTML) should
+    /// result in nil coverData — not XHTML bytes.
+    func testMetaCoverPointingAtXHTML() throws {
+        let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:meta-cover-xhtml</dc:identifier>
+        <dc:title>The Quiet Comet</dc:title>
+        <dc:creator opf:role="aut">Ada Example</dc:creator>
+        <dc:language>en</dc:language>
+        <meta name="cover" content="cover-xhtml"/>
+        </metadata>
+        <manifest>
+        <item id="cover-img" href="images/cover.png" media-type="image/png"/>
+        <item id="cover-xhtml" href="cover.xhtml" media-type="application/xhtml+xml"/>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+
+        let chapter1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter One</title></head><body><p>Chapter text.</p></body></html>
+        """
+
+        let zipFiles: [(name: String, data: Data, deflate: Bool)] = [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("OEBPS/content.opf", Data(opf.utf8), false),
+            ("OEBPS/cover.xhtml", Data("<html><body><h1>Cover</h1></body></html>".utf8), false),
+            ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), false),
+        ]
+
+        let book = try EpubParser.parse(data: makeZip(files: zipFiles), fileName: "meta-cover-xhtml.epub")
+        // The meta cover points at an XHTML item; coverData must be nil,
+        /// not the XHTML source bytes.
+        XCTAssertNil(book.coverData, "meta cover pointing at XHTML should yield nil coverData, got \(String(describing: book.coverData))")
+    }
+
+    /// `id="cover"` on a non-image item (e.g. XHTML) should result in no cover,
+    /// i.e. coverData nil. The meta-name-pointer and properties="cover-image"
+    /// paths are excluded by construction so only the id="cover" fallback is tested.
+    func testIdCoverOnXHTML() throws {
+        let container = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:id-cover-xhtml</dc:identifier>
+        <dc:title>The Quiet Comet</dc:title>
+        <dc:creator opf:role="aut">Ada Example</dc:creator>
+        <dc:language>en</dc:language>
+        </metadata>
+        <manifest>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+
+        let chapter1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter One</title></head><body><p>Chapter text.</p></body></html>
+        """
+
+        let zipFiles: [(name: String, data: Data, deflate: Bool)] = [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("OEBPS/content.opf", Data(opf.utf8), false),
+            ("OEBPS/cover.xhtml", Data("<html><body><h1>Cover</h1></body></html>".utf8), false),
+            ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), false),
+        ]
+
+        let book = try EpubParser.parse(data: makeZip(files: zipFiles), fileName: "id-cover-xhtml.epub")
+        // id="cover" points at XHTML; coverData must be nil.
+        XCTAssertNil(book.coverData, "id='cover' pointing at XHTML should yield nil coverData, got \(String(describing: book.coverData))")
+    }
+
+    /// Each legitimate image-cover path (properties="cover-image", meta-name,
+    /// id="cover") still returns image bytes for coverData.
+    func testImageCoverViaEachPath() throws {
+        // --- path 1: properties="cover-image" (EPUB 3) ---
+        // resolvedHref = OEBPS/images/cover.png (baseDir OEBPS/ + href images/cover.png)
+        let container1 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+        let opf1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:path1</dc:identifier>
+        <dc:title>Path1 Book</dc:title>
+        <dc:language>en</dc:language>
+        </metadata>
+        <manifest>
+        <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+
+        let chapter1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter One</title></head><body><p>Chapter text.</p></body></html>
+        """
+
+        let zip1: [(name: String, data: Data, deflate: Bool)] = [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container1.utf8), false),
+            ("OEBPS/content.opf", Data(opf1.utf8), false),
+            ("OEBPS/images/cover.png", Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]), false),
+            ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), false),
+        ]
+
+        let book1 = try EpubParser.parse(data: makeZip(files: zip1), fileName: "path1.epub")
+        XCTAssertEqual(book1.coverData, Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]),
+                       "properties='cover-image' path should return image bytes for coverData")
+
+        // --- path 2: <meta name="cover"> pointer (EPUB 2) ---
+        // resolvedHref = OEBPS/images/cover2.png
+        let container2 = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+        let opf2 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="2.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:path2</dc:identifier>
+        <dc:title>Path2 Book</dc:title>
+        <dc:language>en</dc:language>
+        <meta name="cover" content="cover-img2"/>
+        </metadata>
+        <manifest>
+        <item id="cover-img2" href="images/cover2.png" media-type="image/png"/>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+
+        let zip2: [(name: String, data: Data, deflate: Bool)] = [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container2.utf8), false),
+            ("OEBPS/content.opf", Data(opf2.utf8), false),
+            ("OEBPS/images/cover2.png", Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 5, 6, 7, 8]), false),
+            ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), false),
+        ]
+
+        let book2 = try EpubParser.parse(data: makeZip(files: zip2), fileName: "path2.epub")
+        XCTAssertEqual(book2.coverData, Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 5, 6, 7, 8]),
+                       "<meta name='cover'> path should return image bytes for coverData")
+
+        // --- path 3: id="cover" fallback (no meta, no properties="cover-image") ---
+        // resolvedHref = OEBPS/images/cover3.png
+        let container3 = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+
+        let opf3 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:path3</dc:identifier>
+        <dc:title>Path3 Book</dc:title>
+        <dc:language>en</dc:language>
+        </metadata>
+        <manifest>
+        <item id="cover" href="images/cover3.png" media-type="image/png"/>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+
+        let zip3: [(name: String, data: Data, deflate: Bool)] = [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container3.utf8), false),
+            ("OEBPS/content.opf", Data(opf3.utf8), false),
+            ("OEBPS/images/cover3.png", Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 10, 11, 12]), false),
+            ("OEBPS/chapter1.xhtml", Data(chapter1.utf8), false),
+        ]
+
+        let book3 = try EpubParser.parse(data: makeZip(files: zip3), fileName: "path3.epub")
+        XCTAssertEqual(book3.coverData, Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 10, 11, 12]),
+                       "id='cover' fallback path should return image bytes for coverData")
+    }
+
     // MARK: - EPUB 2 fixture (NCX, meta cover, calibre series)
 
     func testEPUB2NCXChaptersAndMetaCover() throws {

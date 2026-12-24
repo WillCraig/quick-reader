@@ -28,14 +28,18 @@ struct OPFDocument: Sendable {
     /// Cover manifest item: EPUB 3 `properties="cover-image"` wins,
     /// then the EPUB 2 meta-cover pointer, then an item literally
     /// id'd `cover` (a common producer habit).
+    ///
+    /// Only items whose mediaType starts with "image/" are accepted;
+    /// non-image items (e.g. cover.xhtml) fall through to the next
+    /// candidate, so that coverData never holds XHTML bytes.
     var coverItem: ManifestItemParsed? {
-        if let item = manifest.first(where: { $0.properties.contains("cover-image") }) {
+        if let item = manifest.first(where: { $0.properties.contains("cover-image") && $0.mediaType.lowercased().hasPrefix("image/") }) {
             return item
         }
-        if let metaCoverId, let item = manifestById[metaCoverId] {
+        if let metaCoverId, let item = manifestById[metaCoverId], item.mediaType.lowercased().hasPrefix("image/") {
             return item
         }
-        if let item = manifestById["cover"] {
+        if let item = manifestById["cover"], item.mediaType.lowercased().hasPrefix("image/") {
             return item
         }
         return nil
