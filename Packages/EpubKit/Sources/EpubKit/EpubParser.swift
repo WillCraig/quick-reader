@@ -199,10 +199,15 @@ public enum EpubParser {
                 cutsBySpine[item.spineIndex, default: []].append((item.tokenIndex, item.entry.title))
             }
             for spineIndex in cutsBySpine.keys {
+                // Deduplicate by token in document order first (so the first
+                // TOC entry in document order wins for any given token), then
+                // sort by token ascending. This avoids Swift's unstable sort
+                // when two entries share the same token — without this the
+                // retained title would be non-deterministic.
                 var seen = Set<Int>()
-                cutsBySpine[spineIndex] = cutsBySpine[spineIndex]!
-                    .sorted { $0.token < $1.token }
+                let deduped = cutsBySpine[spineIndex]!
                     .filter { seen.insert($0.token).inserted }
+                cutsBySpine[spineIndex] = deduped.sorted { $0.token < $1.token }
             }
         }
 
