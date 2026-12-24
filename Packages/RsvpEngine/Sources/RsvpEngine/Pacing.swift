@@ -27,6 +27,18 @@ public struct PacingConfig: Codable, Equatable, Sendable {
     /// scaled by ramp-in. 0 when smart pacing is off.
     public var paragraphBlankBeatMs: Double
 
+    /// SPEC §4.3 default word-length multipliers.
+    public static let defaultLength9To12Multiplier: Double = 1.2
+    public static let defaultLength13PlusMultiplier: Double = 1.4
+    public static let defaultCommaMultiplier: Double = 1.5
+    public static let defaultSemicolonColonMultiplier: Double = 1.5
+    public static let defaultSentenceEndMultiplier: Double = 2.0
+    public static let defaultParagraphEndMultiplier: Double = 2.5
+    public static let defaultNumberMultiplier: Double = 1.5
+    public static let defaultAllCapsMultiplier: Double = 1.3
+    public static let defaultParagraphFirstMultiplier: Double = 1.2
+    public static let defaultUrlEmailMultiplier: Double = 1.5
+
     public init(
         smartPacing: Bool = true,
         rampInEnabled: Bool = true,

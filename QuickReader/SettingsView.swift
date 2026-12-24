@@ -577,16 +577,16 @@ struct PacingEditorView: View {
                 }
 
                 Section("Multipliers") {
-                    multiplierRow("Word length 9–12 chars", $config.length9To12Multiplier, specDefault: 1.2)
-                    multiplierRow("Word length 13+ chars", $config.length13PlusMultiplier, specDefault: 1.4)
-                    multiplierRow("Comma", $config.commaMultiplier, specDefault: 1.5)
-                    multiplierRow("Semicolon / colon", $config.semicolonColonMultiplier, specDefault: 1.5)
-                    multiplierRow("End of sentence (. ! ?)", $config.sentenceEndMultiplier, specDefault: 2.0)
-                    multiplierRow("End of paragraph", $config.paragraphEndMultiplier, specDefault: 2.5)
-                    multiplierRow("Number token", $config.numberMultiplier, specDefault: 1.5)
-                    multiplierRow("All-caps / acronym (3+ caps)", $config.allCapsMultiplier, specDefault: 1.3)
-                    multiplierRow("Paragraph's first word", $config.paragraphFirstMultiplier, specDefault: 1.2)
-                    multiplierRow("URL / email token", $config.urlEmailMultiplier, specDefault: 1.5)
+                    multiplierRow("Word length 9–12 chars", $config.length9To12Multiplier, specDefault: PacingConfig.defaultLength9To12Multiplier)
+                    multiplierRow("Word length 13+ chars", $config.length13PlusMultiplier, specDefault: PacingConfig.defaultLength13PlusMultiplier)
+                    multiplierRow("Comma", $config.commaMultiplier, specDefault: PacingConfig.defaultCommaMultiplier)
+                    multiplierRow("Semicolon / colon", $config.semicolonColonMultiplier, specDefault: PacingConfig.defaultSemicolonColonMultiplier)
+                    multiplierRow("End of sentence (. ! ?)", $config.sentenceEndMultiplier, specDefault: PacingConfig.defaultSentenceEndMultiplier)
+                    multiplierRow("End of paragraph", $config.paragraphEndMultiplier, specDefault: PacingConfig.defaultParagraphEndMultiplier)
+                    multiplierRow("Number token", $config.numberMultiplier, specDefault: PacingConfig.defaultNumberMultiplier)
+                    multiplierRow("All-caps / acronym (3+ caps)", $config.allCapsMultiplier, specDefault: PacingConfig.defaultAllCapsMultiplier)
+                    multiplierRow("Paragraph's first word", $config.paragraphFirstMultiplier, specDefault: PacingConfig.defaultParagraphFirstMultiplier)
+                    multiplierRow("URL / email token", $config.urlEmailMultiplier, specDefault: PacingConfig.defaultUrlEmailMultiplier)
                     blankBeatRow
                 }
                 .disabled(!config.smartPacing)
@@ -620,9 +620,9 @@ struct PacingEditorView: View {
                     .monospacedDigit()
             }
             .accessibilityElement(children: .combine) // [a11y #36]
-            Slider(value: value, in: 0...4, step: 0.05)
+            Slider(value: value, in: 0...PacingSettings.maxMultiplier, step: 0.05)
                 .accessibilityLabel(title) // [a11y #36]
-                .accessibilityValue(String(format: "%.2f times, spec default %.1f times", value.wrappedValue, specDefault))
+                .accessibilityValue(String(format: "%.2f times", value.wrappedValue))
             Text("Spec default \(specDefault, specifier: "%.1f")×")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
