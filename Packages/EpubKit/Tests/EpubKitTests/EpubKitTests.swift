@@ -154,6 +154,62 @@ final class EpubKitTests: XCTestCase {
         XCTAssertEqual(book.toc.map { $0.chapterIndex }, [0, 1, 1, 2])
     }
 
+    /// Issue #130: when many TOC entries resolve to the same token, the
+    /// first in document order must win the cuts dedupe deterministically.
+    /// Swift's sort is not guaranteed stable, so the pre-fix
+    /// sort-then-dedupe order for tied tokens is unspecified (on current
+    /// toolchains it happens to preserve order, making the bug latent).
+    /// This test locks the required semantics regardless of sort internals:
+    /// dedupe in document order first, then sort.
+    func testTOCSameTokenKeepsFirstInDocumentOrder() throws {
+        let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="book-id" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+        <dc:identifier id="book-id">urn:uuid:same-token-test</dc:identifier>
+        <dc:title>Same Token Test</dc:title>
+        <dc:language>en</dc:language>
+        </metadata>
+        <manifest>
+        <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+        <item id="ch1" href="chunk.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let items = (0..<40).map { i -> String in
+            let title = i == 0 ? "FirstEntry" : "Other\(i)"
+            return "<li><a href=\"chunk.xhtml#ch1\">\(title)</a></li>"
+        }.joined()
+        let nav = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body>
+        <nav epub:type="toc"><ol>\(items)</ol></nav>
+        </body></html>
+        """
+        let chunk = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chunked Book</title></head><body>
+        <h1 id="ch1">Chapter One</h1>
+        <p>Some body text here.</p>
+        </body></html>
+        """
+        let zipFiles: [(name: String, data: Data, deflate: Bool)] = [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("OEBPS/content.opf", Data(opf.utf8), false),
+            ("OEBPS/nav.xhtml", Data(nav.utf8), false),
+            ("OEBPS/chunk.xhtml", Data(chunk.utf8), false),
+        ]
+        let book = try EpubParser.parse(data: makeZip(files: zipFiles), fileName: "same-token.epub")
+
+        XCTAssertEqual(book.toc.count, 40)
+        XCTAssertEqual(book.chapters.count, 1)
+        XCTAssertEqual(book.chapters[0].title, "FirstEntry",
+                       "first TOC entry in document order should win when tokens tie")
+    }
+
     func testDeflatedEPUBParsesTheSame() throws {
         // Real-world EPUBs DEFLATE their XHTML; Compression raw-deflate
         // entries must round-trip through the ZIP reader.
