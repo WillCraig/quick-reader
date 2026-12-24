@@ -42,16 +42,16 @@ public struct PacingConfig: Codable, Equatable, Sendable {
     public init(
         smartPacing: Bool = true,
         rampInEnabled: Bool = true,
-        length9To12Multiplier: Double = 1.2,
-        length13PlusMultiplier: Double = 1.4,
-        commaMultiplier: Double = 1.5,
-        semicolonColonMultiplier: Double = 1.5,
-        sentenceEndMultiplier: Double = 2.0,
-        paragraphEndMultiplier: Double = 2.5,
-        numberMultiplier: Double = 1.5,
-        allCapsMultiplier: Double = 1.3,
-        paragraphFirstMultiplier: Double = 1.2,
-        urlEmailMultiplier: Double = 1.5,
+        length9To12Multiplier: Double = PacingConfig.defaultLength9To12Multiplier,
+        length13PlusMultiplier: Double = PacingConfig.defaultLength13PlusMultiplier,
+        commaMultiplier: Double = PacingConfig.defaultCommaMultiplier,
+        semicolonColonMultiplier: Double = PacingConfig.defaultSemicolonColonMultiplier,
+        sentenceEndMultiplier: Double = PacingConfig.defaultSentenceEndMultiplier,
+        paragraphEndMultiplier: Double = PacingConfig.defaultParagraphEndMultiplier,
+        numberMultiplier: Double = PacingConfig.defaultNumberMultiplier,
+        allCapsMultiplier: Double = PacingConfig.defaultAllCapsMultiplier,
+        paragraphFirstMultiplier: Double = PacingConfig.defaultParagraphFirstMultiplier,
+        urlEmailMultiplier: Double = PacingConfig.defaultUrlEmailMultiplier,
         paragraphBlankBeatMs: Double = 250
     ) {
         self.smartPacing = smartPacing

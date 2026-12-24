@@ -622,7 +622,7 @@ struct PacingEditorView: View {
             .accessibilityElement(children: .combine) // [a11y #36]
             Slider(value: value, in: 0...PacingSettings.maxMultiplier, step: 0.05)
                 .accessibilityLabel(title) // [a11y #36]
-                .accessibilityValue(String(format: "%.2f times", value.wrappedValue))
+                .accessibilityValue(String(format: "%.2f times, spec default %.1f times", value.wrappedValue, specDefault))
             Text("Spec default \(specDefault, specifier: "%.1f")×")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
