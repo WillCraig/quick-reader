@@ -27,19 +27,31 @@ public struct PacingConfig: Codable, Equatable, Sendable {
     /// scaled by ramp-in. 0 when smart pacing is off.
     public var paragraphBlankBeatMs: Double
 
+    /// SPEC §4.3 default word-length multipliers.
+    public static let defaultLength9To12Multiplier: Double = 1.2
+    public static let defaultLength13PlusMultiplier: Double = 1.4
+    public static let defaultCommaMultiplier: Double = 1.5
+    public static let defaultSemicolonColonMultiplier: Double = 1.5
+    public static let defaultSentenceEndMultiplier: Double = 2.0
+    public static let defaultParagraphEndMultiplier: Double = 2.5
+    public static let defaultNumberMultiplier: Double = 1.5
+    public static let defaultAllCapsMultiplier: Double = 1.3
+    public static let defaultParagraphFirstMultiplier: Double = 1.2
+    public static let defaultUrlEmailMultiplier: Double = 1.5
+
     public init(
         smartPacing: Bool = true,
         rampInEnabled: Bool = true,
-        length9To12Multiplier: Double = 1.2,
-        length13PlusMultiplier: Double = 1.4,
-        commaMultiplier: Double = 1.5,
-        semicolonColonMultiplier: Double = 1.5,
-        sentenceEndMultiplier: Double = 2.0,
-        paragraphEndMultiplier: Double = 2.5,
-        numberMultiplier: Double = 1.5,
-        allCapsMultiplier: Double = 1.3,
-        paragraphFirstMultiplier: Double = 1.2,
-        urlEmailMultiplier: Double = 1.5,
+        length9To12Multiplier: Double = PacingConfig.defaultLength9To12Multiplier,
+        length13PlusMultiplier: Double = PacingConfig.defaultLength13PlusMultiplier,
+        commaMultiplier: Double = PacingConfig.defaultCommaMultiplier,
+        semicolonColonMultiplier: Double = PacingConfig.defaultSemicolonColonMultiplier,
+        sentenceEndMultiplier: Double = PacingConfig.defaultSentenceEndMultiplier,
+        paragraphEndMultiplier: Double = PacingConfig.defaultParagraphEndMultiplier,
+        numberMultiplier: Double = PacingConfig.defaultNumberMultiplier,
+        allCapsMultiplier: Double = PacingConfig.defaultAllCapsMultiplier,
+        paragraphFirstMultiplier: Double = PacingConfig.defaultParagraphFirstMultiplier,
+        urlEmailMultiplier: Double = PacingConfig.defaultUrlEmailMultiplier,
         paragraphBlankBeatMs: Double = 250
     ) {
         self.smartPacing = smartPacing
