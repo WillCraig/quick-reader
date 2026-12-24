@@ -383,6 +383,20 @@ final class TextBookParserTests: XCTestCase {
         """
     }
 
+    // MARK: - Explicit verse class marking (issue #132)
+
+    func testVerseClassConversationNotVerse() throws {
+        // "conversation" must NOT match as a verse class (substring false positive fix)
+        let html = """
+        <html><body>
+        <div class="conversation"><p>Hello world</p></div>
+        </body></html>
+        """
+        let book = try TextBookParser.parse(data: Data(html.utf8), format: .html, fileName: "conv.html")
+        XCTAssertEqual(book.chapters[0].verseBlocks.count, 0,
+                       "conversation class should NOT be detected as verse")
+    }
+
     /// Vinge-style hard-wrapped HTML: <br> line joins, <br><br>
     /// paragraph breaks, entities, a <pre>, a table, skipped
     /// head/style/script content. All words invented.

@@ -164,4 +164,100 @@ final class FullPageDataTests: XCTestCase {
         }
         return crc ^ 0xFFFF_FFFF
     }
+
+    // MARK: - Explicit verse class marking (issue #132)
+
+    func testVerseClassConversationNotVerse() throws {
+        // "conversation" must NOT match as a verse class (substring false positive fix)
+        let book = try makeTestBook(chapterHTML: """
+        <div class="conversation"><p>Hello world</p></div>
+        """)
+        XCTAssertEqual(book.chapters[0].verseBlocks.count, 0,
+                       "conversation class should NOT be detected as verse")
+    }
+
+    func testVerseClassUniversityNotVerse() throws {
+        // "university" must NOT match as a verse class (substring false positive fix)
+        let book = try makeTestBook(chapterHTML: """
+        <div class="university"><p>Hello world</p></div>
+        """)
+        XCTAssertEqual(book.chapters[0].verseBlocks.count, 0,
+                       "university class should NOT be detected as verse")
+    }
+
+    func testVerseClassVerseIsVerse() throws {
+        // "verse" exact match should detect as verse
+        let book = try makeTestBook(chapterHTML: """
+        <div class="verse"><p>Roses are red<br/>Violets are blue<br/>Sugar is sweet</p></div>
+        """)
+        XCTAssertEqual(book.chapters[0].verseBlocks.count, 1,
+                       "verse class should be detected as verse")
+        XCTAssertEqual(book.chapters[0].verseBlocks[0].kind, .verse)
+    }
+
+    func testVerseClassVersePrefixIsVerse() throws {
+        // "verse-*" prefix should detect as verse
+        let book = try makeTestBook(chapterHTML: """
+        <div class="verse-line"><p>Roses are red<br/>Violets are blue</p></div>
+        """)
+        XCTAssertEqual(book.chapters[0].verseBlocks.count, 1,
+                       "verse-line class should be detected as verse")
+        XCTAssertEqual(book.chapters[0].verseBlocks[0].kind, .verse)
+    }
+
+    func testVerseClassPoetryIsVerse() throws {
+        // "poetry" exact match should detect as verse
+        let book = try makeTestBook(chapterHTML: """
+        <div class="poetry"><p>Roses are red<br/>Violets are blue</p></div>
+        """)
+        XCTAssertEqual(book.chapters[0].verseBlocks.count, 1,
+                       "poetry class should be detected as verse")
+        XCTAssertEqual(book.chapters[0].verseBlocks[0].kind, .verse)
+    }
+
+    func testVerseClassPoemIsVerse() throws {
+        // "poem" exact match should detect as verse
+        let book = try makeTestBook(chapterHTML: """
+        <div class="poem"><p>Roses are red<br/>Violets are blue</p></div>
+        """)
+        XCTAssertEqual(book.chapters[0].verseBlocks.count, 1,
+                       "poem class should be detected as verse")
+        XCTAssertEqual(book.chapters[0].verseBlocks[0].kind, .verse)
+    }
+
+    func testVerseClassMultiTokenContainsVerse() throws {
+        // A multi-token class list containing "verse" amid others should detect as verse
+        let book = try makeTestBook(chapterHTML: """
+        <div class="fa verse poetry"><p>Roses are red<br/>Violets are blue</p></div>
+        """)
+        XCTAssertEqual(book.chapters[0].verseBlocks.count, 1,
+                       "multi-token class list with verse should be detected as verse")
+        XCTAssertEqual(book.chapters[0].verseBlocks[0].kind, .verse)
+    }
+
+    private func makeTestBook(chapterHTML: String) throws -> EpubBook {
+        let container = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+        <metadata><dc:title>Test Fixture</dc:title><dc:language>en</dc:language></metadata>
+        <manifest>
+        <item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let chapter = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Test Chapter</title></head><body>
+        \(chapterHTML)
+        </body></html>
+        """
+        return try EpubParser.parse(data: makeZip(files: [
+            ("mimetype", Data("application/epub+zip".utf8)),
+            ("META-INF/container.xml", Data(container.utf8)),
+            ("OEBPS/content.opf", Data(opf.utf8)),
+            ("OEBPS/chapter1.xhtml", Data(chapter.utf8)),
+        ]))
+    }
 }
