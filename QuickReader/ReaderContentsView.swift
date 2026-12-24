@@ -5,10 +5,22 @@ import SwiftUI
 enum ReadingTimeFormat {
     static func text(minutes: Double) -> String {
         if minutes < 1 { return "< 1 min" }
-        if minutes < 60 { return "\(Int(minutes.rounded())) min" }
+
         let hours = Int(minutes) / 60
-        let mins = Int(minutes) % 60
-        return mins == 0 ? "\(hours) h" : "\(hours) h \(mins) min"
+        let remainder = minutes - Double(hours * 60)
+        let roundedRemainder = remainder.rounded()
+
+        if Int(roundedRemainder) >= 60 {
+            // Rounded remainder carried over into an hour
+            return "\(hours + 1) h"
+        } else if hours > 0 {
+            let mins = Int(roundedRemainder)
+            return mins == 0 ? "\(hours) h" : "\(hours) h \(mins) min"
+        } else {
+            // minutes between 1 and 59.xx, no whole hours
+            let mins = Int(roundedRemainder)
+            return mins == 0 ? "< 1 min" : "\(mins) min"
+        }
     }
 }
 

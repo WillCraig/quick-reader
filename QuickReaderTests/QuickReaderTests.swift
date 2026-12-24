@@ -4,6 +4,51 @@ import Testing
 import RsvpEngine
 @testable import QuickReader
 
+// MARK: - ReadingTimeFormat
+
+@Suite("ReadingTimeFormat rounding boundary")
+struct ReadingTimeFormatTests {
+    @Test("59.6 min rounds to 1 h")
+    func fiftyNinePointSixMinRoundsTo1h() {
+        #expect(ReadingTimeFormat.text(minutes: 59.6) == "1 h")
+    }
+
+    @Test("59.4 min stays 59 min")
+    func fiftyNinePointFourMinStays59Min() {
+        #expect(ReadingTimeFormat.text(minutes: 59.4) == "59 min")
+    }
+
+    @Test("60.0 min is 1 h")
+    func sixtyMinIs1h() {
+        #expect(ReadingTimeFormat.text(minutes: 60.0) == "1 h")
+    }
+
+    @Test("65.3 min is 1 h 5 min")
+    func sixtyFivePointThreeMinIs1h5min() {
+        #expect(ReadingTimeFormat.text(minutes: 65.3) == "1 h 5 min")
+    }
+
+    @Test("0.5 min is < 1 min")
+    func zeroPointFiveMinIsLessThan1Min() {
+        #expect(ReadingTimeFormat.text(minutes: 0.5) == "< 1 min")
+    }
+
+    @Test("119.5 min rounds to 2 h")
+    func oneHundredNineteenPointFiveMinRoundsTo2h() {
+        #expect(ReadingTimeFormat.text(minutes: 119.5) == "2 h")
+    }
+
+    @Test("180.6 min is 3 h 1 min")
+    func oneEightyPointSixMinIs3h1min() {
+        #expect(ReadingTimeFormat.text(minutes: 180.6) == "3 h 1 min")
+    }
+
+    @Test("30.0 min is 30 min")
+    func thirtyMinIs30Min() {
+        #expect(ReadingTimeFormat.text(minutes: 30.0) == "30 min")
+    }
+}
+
 @Suite("Token contract smoke tests")
 struct TokenContractTests {
     @Test("BookPosition orders by chapter then token")
