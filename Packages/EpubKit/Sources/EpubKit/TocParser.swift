@@ -31,7 +31,15 @@ enum TocParser {
 
     static func parseNav(data: Data, navPath: String) throws -> [RawTocEntry] {
         let root = try XMLDOMParser.parse(data)
-        let navElement = root.firstDescendant(where: { $0.name == "nav" }) ?? root
+
+        // Prefer nav[epub:type="toc"], fall back to the first <nav>
+        let navElements = root.descendants(where: { $0.name == "nav" })
+        let tocNav = navElements.first(where: { element in
+            let typeValues = element.tokens(attribute: "type", localName: true)
+            return typeValues.contains("toc")
+        })
+        let navElement = tocNav ?? (navElements.first ?? root)
+
         let baseDir = EpubBookPath.directory(of: navPath)
         var entries: [RawTocEntry] = []
         collectNavLinks(in: navElement, listDepth: 0, baseDir: baseDir, into: &entries)
