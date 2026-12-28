@@ -415,7 +415,8 @@ struct LibraryView: View {
                 }
                 let existing = batchKnownBooks[index]
                 // §11 duplicate behavior "replace" skips the prompt and
-                // replaces in place (place kept when the stream matches).
+                // replaces in place (annotations migrate; the reading
+                // place is mapped into the new stream, #98).
                 if duplicateBehavior == "replace" {
                     let book = insertAndScheduleIndex(prepared, replacing: existing)
                     batchKnownBooks[index] = book
