@@ -17,8 +17,6 @@ DerivedData/
 # NOTE: Packages/ itself is tracked (local packages live there); per-package
 # .build/ dirs are ignored by the .build/ pattern below.
 .build/
-Package.resolved
-.swiftpm/
 .swiftpm/
 Pods/
 
