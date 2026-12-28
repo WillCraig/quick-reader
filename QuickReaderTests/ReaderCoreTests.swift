@@ -475,7 +475,8 @@ struct TokenCacheBackcompatTests {
             chapters: [[token("Hello", 0, paragraphStart: true)]],
             chapterTitles: ["Ch"],
             tableRefs: [.init(chapterIndex: 0, tokenIndex: 1)])
-        var object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(cache)) as? [String: Any])
+        let rawObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(cache))
+        var object = try #require(rawObject as? [String: Any])
         object.removeValue(forKey: "imagePlacements")
         object.removeValue(forKey: "verseBlocks")
         object["tableRefs"] = [["chapterIndex": 0, "tokenIndex": 1]]

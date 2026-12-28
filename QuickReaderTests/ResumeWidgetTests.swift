@@ -138,7 +138,8 @@ struct ResumeDeepLinkTests {
 
     @Test("Bare quickreader://resume parses to an empty resume request")
     func bareLink() throws {
-        let parsed = try #require(ResumeDeepLink.parse(try #require(URL(string: "quickreader://resume"))))
+        let url = try #require(URL(string: "quickreader://resume"))
+        let parsed = try #require(ResumeDeepLink.parse(url))
         #expect(parsed == ResumeDeepLinkRequest())
         #expect(parsed.resumePosition == nil)
     }
@@ -156,17 +157,23 @@ struct ResumeDeepLinkTests {
 
     @Test("Malformed resume links are rejected, never partially applied")
     func malformedRejected() throws {
-        #expect(ResumeDeepLink.parse(try #require(URL(string: "quickreader://resume?chapter=-1"))) == nil)
-        #expect(ResumeDeepLink.parse(try #require(URL(string: "quickreader://resume?token=abc"))) == nil)
-        #expect(ResumeDeepLink.parse(try #require(URL(string: "quickreader://resume?book=not-a-uuid"))) == nil)
-        #expect(ResumeDeepLink.parse(try #require(URL(string: "quickreader://other?chapter=1"))) == nil)
-        #expect(ResumeDeepLink.parse(try #require(URL(string: "https://resume?chapter=1"))) == nil)
+        for string in [
+            "quickreader://resume?chapter=-1",
+            "quickreader://resume?token=abc",
+            "quickreader://resume?book=not-a-uuid",
+            "quickreader://other?chapter=1",
+            "https://resume?chapter=1",
+        ] {
+            let url = try #require(URL(string: string))
+            #expect(ResumeDeepLink.parse(url) == nil, "\(string) should be rejected")
+        }
     }
 
     @Test("File URLs and other schemes are never resume links (the §7.4 import path stays separate)")
     func filesAreNotResumeLinks() throws {
         #expect(ResumeDeepLink.parse(URL(fileURLWithPath: "/tmp/novel.epub")) == nil)
-        #expect(ResumeDeepLink.parse(try #require(URL(string: "quickreader://resume.epub"))) == nil)
+        let epubURL = try #require(URL(string: "quickreader://resume.epub"))
+        #expect(ResumeDeepLink.parse(epubURL) == nil)
     }
 
     @Test("Builder refuses negative indices instead of emitting a link the parser would reject")
