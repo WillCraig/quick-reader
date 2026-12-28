@@ -15,8 +15,9 @@ import Foundation
 ///   (`smartPacing` / `rampIn` appear in both places, identical strings).
 ///
 /// @AppStorage remains the live per-device source (SYNC.md); the matching
-/// `GlobalSettings` fields are one-way mirrors written from SettingsView.
-/// Inbound record → key reconciliation is tracked by issue #99.
+/// `GlobalSettings` fields are the CloudKit mirror. Settings writes the
+/// unique record on change, and inbound record values are copied back
+/// into these keys (#99).
 public enum SettingsKeys {
     // RSVP (§11)
     public static let defaultWPM = "defaultWPM"

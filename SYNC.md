@@ -54,9 +54,11 @@ builds stay local until the toggle is enabled and a signed build is
 provisioned (note: SPEC §9 calls iCloud “on (default)” for book files in
 iCloud Drive — flipping the default is a coordinator decision, left as-is
 here). The Settings toggle is live: `SettingsView`'s “iCloud sync” toggle
-binds `@AppStorage("iCloudEnabled")` and mirrors changes into the synced
-`GlobalSettings` record; because the container is chosen at launch, toggling
-applies on next launch.
+binds `@AppStorage("iCloudEnabled")` and mirrors changes into the unique
+synced `GlobalSettings` record; because the container is chosen at launch,
+toggling applies on next launch. After the container exists, Settings
+copies the unique record back into `iCloudEnabled` (and the other mirrored
+keys) so a second device can pick up the gate for the following launch (#99).
 
 The fallback covers container **creation** failure (simulator without
 entitlement/account, unprovisioned container, …). The factory logs that
@@ -236,15 +238,30 @@ the F brief:
 binaries are what external storage is for, and covers are regenerable from
 the book file (§9) regardless.
 
+## Settings source of truth (#99)
+
+`@AppStorage` / UserDefaults stay the live per-device source: ReaderView and
+the launch iCloud gate read those keys, and the gate must be readable before
+a container exists. `GlobalSettings` is the CloudKit mirror of the matching
+fields (RSVP, reading, library, pacing JSON). Appearance, ORP bold/underline,
+Push-to-Read, and session-resume keys stay device-local.
+
+CloudKit cannot enforce uniqueness, so every read and write goes through
+`GlobalSettings.unique(in:)`, which keeps one record (lowest `id`) and
+deletes extras, merging non-default fields off a discarded duplicate.
+Settings copies live keys onto that record on change.
+`reconcileLiveSettings` copies a populated record back into UserDefaults
+when Settings appears, so inbound CloudKit values become the live settings.
+A never-mirrored default record plus already-stored live keys seeds the
+record from UserDefaults so an upgrade does not wipe local customizations.
+The iCloud default stays **off** (#100). Because the container is chosen at
+launch, an inbound `iCloudEnabled` change applies on the following launch.
+
 ## Known limits of this slice
 
 - No signed-device verification (by design: no signing/team in F). CloudKit
   creation fall-back is unit-tested with injected builders; real mirroring
   needs the portal provisioning above, then a two-device check.
-- `GlobalSettings` sync vs the launch gate: the gate reads `UserDefaults`
-  pre-container, and the live Settings toggle mirrors key → synced record on
-  change. Reconciling the synced record back into the key on a second device
-  (single source of truth) remains open.
 - iCloud Drive book-file storage (§9) is wired by issue #33
   (`BookFileStore`, above) including local fallback, per-book/global
   local-only gating, placeholder download-on-demand, and copy-only
@@ -260,6 +277,9 @@ equal-position metadata, ties, symmetry, NaN), `PositionFileStore`
 round-trip/corrupt/truncated/foreign-book/invalid/overwrite-no-temp-litter/
 stray-temp/remove, `BatchedPositionWriter` flush/debounce/cancel, and the
 container plan + factory fallback (injected builders — no CloudKit needed).
+`QuickReaderTests/SettingsAuditTests.swift` (issue #99): unique
+`GlobalSettings` collapse, inbound record values landing in live
+UserDefaults, upgrade seeding from stored keys, and outbound mirroring.
 `QuickReaderTests/BookFileStoreTests.swift` (issue #33): storage policy
 truth table (gate precedence, cache-always-local), per-book registry,
 location resolution, placeholder/download classification, migration

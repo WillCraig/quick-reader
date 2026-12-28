@@ -7,9 +7,11 @@ import SwiftData
 /// of Settings uses (`@AppStorage`) — under `pacing.*` keys, reusing the
 /// pre-existing `smartPacing` / `rampIn` keys so SettingsView and ReaderView
 /// keep observing the toggles. Every global save is also mirrored as JSON
-/// onto the synced `GlobalSettings` record (§9) via
-/// `mirrorToGlobalSettings(_:context:)`. A per-book override is one JSON
-/// blob on `BookSettings.pacingConfigJSON` (nil = global, §29).
+/// onto the unique synced `GlobalSettings` record (§9) via
+/// `mirrorToGlobalSettings(_:context:)`. Inbound CloudKit values are copied
+/// back into these keys by `GlobalSettings.reconcileLiveSettings` (#99).
+/// A per-book override is one JSON blob on `BookSettings.pacingConfigJSON`
+/// (nil = global, §29).
 ///
 /// `SessionPacer` itself stays in RsvpEngine; ReaderView rebuilds the
 /// effective `PacingConfig` from here on every frame computation, so edits
@@ -125,16 +127,15 @@ public enum PacingSettings {
 
     // MARK: - GlobalSettings sync mirror (§9)
 
-    /// Writes the config onto the singleton `GlobalSettings` record (created
-    /// on first mirror), which CloudKit syncs when iCloud is on. This is the
-    /// outbound half; inbound record-to-UserDefaults reconciliation is the
-    /// known limit already flagged in SYNC.md.
+    /// Writes the config onto the unique `GlobalSettings` record (created
+    /// on first mirror), which CloudKit syncs when iCloud is on.
     @MainActor
     public static func mirrorToGlobalSettings(_ config: PacingConfig, context: ModelContext) {
-        let existing = (try? context.fetch(FetchDescriptor<GlobalSettings>()))?.first
-        let record = existing ?? GlobalSettings()
-        if existing == nil { context.insert(record) }
-        record.pacingConfigJSON = encode(config)
+        let record = GlobalSettings.unique(in: context)
+        let sanitizedConfig = sanitized(config)
+        record.pacingConfigJSON = encode(sanitizedConfig)
+        record.smartPacing = sanitizedConfig.smartPacing
+        record.rampIn = sanitizedConfig.rampInEnabled
         context.saveOrLog("mirror pacing to GlobalSettings")
     }
 
