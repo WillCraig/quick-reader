@@ -18,8 +18,6 @@ import UIKit
 public struct FullPageContent: Sendable {
     public var built: ChapterTextBuilder.Built
     public var tokens: [Token]
-    /// (character range in built text, footnote text) for tap popovers.
-    public var footnoteMarkers: [(range: Range<Int>, text: String)]
     /// Footnotes anchored in this chapter (for the † token segments).
     public var footnotes: [FootnoteRef]
     /// Ordered render blocks: text runs split at paragraph/heading/
@@ -30,7 +28,6 @@ public struct FullPageContent: Sendable {
         let base = ChapterTextBuilder.build(tokens: chapterTokens)
         var text = base.text
         var ranges = base.ranges
-        var markers: [(Range<Int>, String)] = []
 
         // Footnote daggers after anchored tokens (process back-to-front so
         // offsets stay valid).
@@ -44,7 +41,6 @@ public struct FullPageContent: Sendable {
             ranges = ranges.enumerated().map { idx, r in
                 idx > note.tokenIndex ? (r.lowerBound + 1)..<(r.upperBound + 1) : r
             }
-            markers.append(((anchorEnd..<(anchorEnd + 1)), note.text))
         }
 
         let blocks = ContentBlockBuilder.build(
@@ -55,7 +51,7 @@ public struct FullPageContent: Sendable {
 
         return FullPageContent(
             built: ChapterTextBuilder.Built(text: text, ranges: ranges),
-            tokens: chapterTokens, footnoteMarkers: markers,
+            tokens: chapterTokens,
             footnotes: notes.sorted { $0.tokenIndex < $1.tokenIndex },
             blocks: blocks)
     }
@@ -698,7 +694,6 @@ struct FullPageReaderView: View {
     @State private var noDefinitionTerm: String?
     @State private var enlargedImage: UIImage?
     @State private var enlargedScale: CGFloat = 1
-    @State private var enlargedOffset: CGSize = .zero
     // Scroll mode (§5 continuous)
     @State private var hasScrolled = false
     @State private var lastReportedToken: Int?
@@ -824,7 +819,7 @@ struct FullPageReaderView: View {
         } message: {
             Text("No dictionary definition for “\(noDefinitionTerm ?? "")” on this device. The system dictionary may not be downloaded yet (Settings → General → Dictionary).")
         }
-        .fullScreenCover(isPresented: Binding(get: { enlargedImage != nil }, set: { if !$0 { enlargedImage = nil; enlargedScale = 1; enlargedOffset = .zero } })) {
+        .fullScreenCover(isPresented: Binding(get: { enlargedImage != nil }, set: { if !$0 { enlargedImage = nil; enlargedScale = 1 } })) {
             if let enlargedImage { imageZoomView(enlargedImage) }
         }
         .onAppear {
@@ -967,11 +962,10 @@ struct FullPageReaderView: View {
                     .resizable()
                     .scaledToFit()
                     .scaleEffect(enlargedScale)
-                    .offset(enlargedOffset)
             }
             .simultaneousGesture(MagnifyGesture()
                 .onChanged { enlargedScale = min(max($0.magnification, 1), 5) })
-            .onTapGesture(count: 2) { enlargedScale = 1; enlargedOffset = .zero }
+            .onTapGesture(count: 2) { enlargedScale = 1 }
             Button {
                 enlargedImage = nil
             } label: {

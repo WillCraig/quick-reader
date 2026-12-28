@@ -52,7 +52,7 @@ public struct PacingConfig: Codable, Equatable, Sendable {
         allCapsMultiplier: Double = PacingConfig.defaultAllCapsMultiplier,
         paragraphFirstMultiplier: Double = PacingConfig.defaultParagraphFirstMultiplier,
         urlEmailMultiplier: Double = PacingConfig.defaultUrlEmailMultiplier,
-        paragraphBlankBeatMs: Double = 250
+        paragraphBlankBeatMs: Double = Pacing.defaultParagraphBlankBeatMs
     ) {
         self.smartPacing = smartPacing
         self.rampInEnabled = rampInEnabled

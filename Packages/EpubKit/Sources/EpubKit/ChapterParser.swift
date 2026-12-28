@@ -59,14 +59,12 @@ enum GutenbergBoilerplate {
 
 struct ChapterWalkResult: Sendable {
     var tokens: [Token]
-    var text: String
     var footnotes: [FootnoteDefinitionCollected]
     var noterefs: [NoterefCollected]
     var tables: [TableCollected]
     /// Element ids in the body → (spineIndex, insertion tokenIndex),
     /// used to resolve footnote backlinks to their reference anchor.
     var bodyIDPositions: [String: (spineIndex: Int, tokenIndex: Int)]
-    var imageHrefs: [String]
     var images: [ImageCollected]
     var verseBlocks: [VerseCollected]
 }
@@ -248,7 +246,6 @@ final class ChapterWalker {
     private(set) var noterefs: [NoterefCollected] = []
     private(set) var tables: [TableCollected] = []
     private(set) var bodyIDPositions: [String: (spineIndex: Int, tokenIndex: Int)] = [:]
-    private(set) var imageHrefs: [String] = []
     private(set) var images: [ImageCollected] = []
     private(set) var verseBlocks: [VerseCollected] = []
 
@@ -338,15 +335,13 @@ final class ChapterWalker {
 
     func walk(document: XMLElement) -> ChapterWalkResult {
         walkIteratively(document: document)
-        let (tokens, text) = ChapterTokenizer.makeTokens(from: characters, chapterIndex: spineIndex)
+        let (tokens, _) = ChapterTokenizer.makeTokens(from: characters, chapterIndex: spineIndex)
         return ChapterWalkResult(
             tokens: tokens,
-            text: text,
             footnotes: footnotes,
             noterefs: noterefs,
             tables: tables,
             bodyIDPositions: bodyIDPositions,
-            imageHrefs: imageHrefs,
             images: images,
             verseBlocks: deduplicatedVerseBlocks())
     }
@@ -567,7 +562,6 @@ final class ChapterWalker {
                 if tag == "img" {
                     if let src = element.attribute("src"), !src.isEmpty {
                         let resolved = EpubBookPath.resolve(baseDir: baseDirectory, href: src)
-                        imageHrefs.append(resolved)
                         let alt = element.attribute("alt")?
                             .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
                         images.append(ImageCollected(
