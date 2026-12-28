@@ -77,49 +77,66 @@ enum PdfTokenizer {
 
     /// Joins a paragraph's lines into one string, returning the joined
     /// text plus, for each character, the index of the source line it came
-    /// from (used to propagate bold/italic/heading per token).
+    /// from (used to propagate bold/italic/heading per token) and its
+    /// offset in the *original* paragraph text (the lines joined with
+    /// "\n"), plus that original text's total length.
     ///
     /// Hyphen rules: a line ending in `-` (or U+2010/U+2011) after a letter,
     /// with the next line starting with a lowercase letter, is rejoined
     /// with the hyphen dropped ("hyphen-" + "ated" → "hyphenated").
     /// A following capital/digit keeps the hyphen (true compounds).
     /// A soft hyphen (U+00AD) is always dropped and joined directly.
-    static func joinedText(forParagraph lines: [ExtractedLine]) -> (text: String, sourceLinePerCharacter: [Int]) {
+    ///
+    /// The original-offset map is the PDF counterpart of RsvpEngine's
+    /// `rejoinedCharacters` map (#137): a token's `characterOffset` must
+    /// point into the original text even after a rejoined word, so a
+    /// dropped hyphen and its line break still count there.
+    static func joinedText(forParagraph lines: [ExtractedLine]) -> (text: String, sourceLinePerCharacter: [Int], originalOffsetPerCharacter: [Int], originalLength: Int) {
         var characters: [Character] = []
         var source: [Int] = []
+        var originalOffsets: [Int] = []
+        // Cursor into the original paragraph text (lines joined "\n"):
+        // the offset the next original character will occupy.
+        var originalCursor = 0
+        func appendLine(_ lineCharacters: [Character], lineIndex: Int) {
+            characters.append(contentsOf: lineCharacters)
+            source.append(contentsOf: repeatElement(lineIndex, count: lineCharacters.count))
+            originalOffsets.append(contentsOf: originalCursor..<(originalCursor + lineCharacters.count))
+            originalCursor += lineCharacters.count
+        }
         for (index, line) in lines.enumerated() {
             let lineCharacters = Array(line.text)
             guard index > 0 else {
-                characters.append(contentsOf: lineCharacters)
-                source.append(contentsOf: repeatElement(index, count: lineCharacters.count))
+                appendLine(lineCharacters, lineIndex: index)
                 continue
             }
             if let lastChar = characters.last {
                 let secondLast: Character? = characters.count > 1 ? characters[characters.count - 2] : nil
                 let nextFirst = lineCharacters.first
                 if lastChar == "\u{00AD}" {
-                    characters.removeLast(); source.removeLast()
-                    characters.append(contentsOf: lineCharacters)
-                    source.append(contentsOf: repeatElement(index, count: lineCharacters.count))
+                    characters.removeLast(); source.removeLast(); originalOffsets.removeLast()
+                    originalCursor += 1 // skip the original "\n" at the break
+                    appendLine(lineCharacters, lineIndex: index)
                     continue
                 }
                 if "-‐‑".contains(lastChar),
                    let secondLast, secondLast.isLetter,
                    let nextFirst {
                     if nextFirst.isLowercase {
-                        characters.removeLast(); source.removeLast()
+                        characters.removeLast(); source.removeLast(); originalOffsets.removeLast()
                     }
-                    characters.append(contentsOf: lineCharacters)
-                    source.append(contentsOf: repeatElement(index, count: lineCharacters.count))
+                    originalCursor += 1 // skip the original "\n" at the break
+                    appendLine(lineCharacters, lineIndex: index)
                     continue
                 }
             }
             characters.append(" ")
             source.append(index)
-            characters.append(contentsOf: lineCharacters)
-            source.append(contentsOf: repeatElement(index, count: lineCharacters.count))
+            originalOffsets.append(originalCursor)
+            originalCursor += 1 // the separator stands in for the original "\n"
+            appendLine(lineCharacters, lineIndex: index)
         }
-        return (String(characters), source)
+        return (String(characters), source, originalOffsets, originalCursor)
     }
 
     // MARK: Punctuation class (SPEC §4.3 pacing signals)

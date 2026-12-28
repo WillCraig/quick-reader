@@ -512,10 +512,12 @@ public enum PdfIngestor {
                 let paragraphs = PdfTokenizer.paragraphs(from: lines)
                 var pageStartPosition: BookPosition?
                 for paragraph in paragraphs {
-                    let (joined, sourceLinePerCharacter) = PdfTokenizer.joinedText(forParagraph: paragraph)
+                    let (joined, sourceLinePerCharacter, originalOffsetPerCharacter, originalLength) = PdfTokenizer.joinedText(forParagraph: paragraph)
                     let paragraphBase = firstParagraphInChapter ? 0 : chapterSourceLength + 2
                     firstParagraphInChapter = false
-                    chapterSourceLength = paragraphBase + joined.count
+                    // #137: accumulate the *original* paragraph length so
+                    // later paragraphs' bases don't drift after rejoins.
+                    chapterSourceLength = paragraphBase + originalLength
 
                     let titleKey = boundary.title.map(ExtractedLine.normalize) ?? ""
                     var tokenRangeStart: Int? = nil
@@ -541,7 +543,10 @@ public enum PdfIngestor {
                             text: tokenText,
                             chapterIndex: chapterIndex,
                             tokenIndex: tokens.count - chapterStartTokenCount,
-                            characterOffset: paragraphBase + start,
+                            // #137: map the joined-text index back into
+                            // the original paragraph text (dropped
+                            // hyphens/line breaks still count there).
+                            characterOffset: paragraphBase + (start < originalOffsetPerCharacter.count ? originalOffsetPerCharacter[start] : start),
                             isParagraphStart: start == joined.firstIndex(where: { !$0.isWhitespace }).map {
                                 joined.distance(from: joined.startIndex, to: $0)
                             },
