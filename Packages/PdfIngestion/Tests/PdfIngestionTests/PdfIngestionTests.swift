@@ -1057,6 +1057,29 @@ final class PdfIngestionTests: XCTestCase {
         XCTAssertEqual(T.punctuationClass(of: "word，", isParagraphEnd: false), .comma)
     }
 
+    /// #136 follow-up: the production stream passes next-token text, so
+    /// sentence-final `etc.` before a capital classes `.sentenceEnd`
+    /// (not the old PDF-only `.none`) in ingested tokens.
+    func testIngestedEtcBeforeCapitalIsSentenceEnd() throws {
+        let data = try makePDF(pages: [
+            [
+                .init(text: "We bought apples, bread, cheese, etc. She cooked dinner tonight.", x: 72, y: 700),
+                .init(text: "More ordinary sentences follow on this first page here.", x: 72, y: 680),
+                .init(text: "Another line of plain body text keeps the page reflowable.", x: 72, y: 660),
+            ],
+            [
+                .init(text: "The second page carries enough ordinary prose to classify.", x: 72, y: 700),
+                .init(text: "It also ends with a normal sentence for the token stream.", x: 72, y: 680),
+            ],
+        ])
+        guard case .reflow(let result) = try PdfIngestor.ingest(pdf: data) else {
+            XCTFail("Expected .reflow")
+            return
+        }
+        let etc = try XCTUnwrap(result.tokens.first { $0.text == "etc." })
+        XCTAssertEqual(etc.punctuationClass, .sentenceEnd)
+    }
+
     func testStandalonePageNumberDetection() {
         typealias L = PdfLineExtractor
         // #141: detection now requires document context; a value is a
