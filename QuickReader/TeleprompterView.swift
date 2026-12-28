@@ -541,7 +541,8 @@ private struct TeleprompterScrollView: UIViewRepresentable {
         )
         if coordinator.signature != signature {
             coordinator.signature = signature
-            coordinator.built = ChapterTextBuilder.build(tokens: tokens)
+            let built = ChapterTextBuilder.build(tokens: tokens)
+            coordinator.built = built
             coordinator.tokenNSRanges = Self.utf16TokenRanges(for: built)
             coordinator.playback = TeleprompterPlayback(
                 tokens: tokens,
