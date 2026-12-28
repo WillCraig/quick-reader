@@ -22,10 +22,10 @@ if [ -x /usr/bin/grep ]; then GREP=/usr/bin/grep; else GREP=grep; fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG_DIR="${TEST_LOG_DIR:-$ROOT/.build/acceptance-logs}"
-mkdir -p "$LOG_DIR"
-STAMP="$(date +%Y%m%d-%H%M%S)"
-RUN_DIR="$LOG_DIR/run-$STAMP"
-mkdir -p "$RUN_DIR"
+# Setup failures must be loud (issue #158): without -e, an unchecked
+# mkdir/mktemp would let the run continue into confusing downstream errors.
+mkdir -p "$LOG_DIR" || { echo "ERROR: cannot create log directory: $LOG_DIR" >&2; exit 1; }
+RUN_DIR="$(mktemp -d "$LOG_DIR/run-XXXXXX")" || { echo "ERROR: cannot create run directory under: $LOG_DIR" >&2; exit 1; }
 
 NAMES=()
 RESULTS=()
@@ -85,9 +85,16 @@ run_suite() {
   fi
 }
 
-if [ "${REGENERATE_PROJECT:-}" = "1" ] && command -v xcodegen >/dev/null 2>&1; then
+if [ "${REGENERATE_PROJECT:-}" = "1" ]; then
+  if ! command -v xcodegen >/dev/null 2>&1; then
+    echo "ERROR: REGENERATE_PROJECT=1 but xcodegen was not found on PATH." >&2
+    exit 1
+  fi
   echo "Running xcodegen generate (REGENERATE_PROJECT=1)..."
-  (cd "$ROOT" && xcodegen generate)
+  if ! (cd "$ROOT" && xcodegen generate); then
+    echo "ERROR: xcodegen generate failed." >&2
+    exit 1
+  fi
 fi
 
 for pkg in RsvpEngine EpubKit PdfIngestion Acceptance; do
@@ -99,7 +106,8 @@ if [ "${SKIP_APP:-}" = "1" ]; then
 else
   SIM_NAME="${SIM_NAME:-iPhone 17}"
   AVAILABLE="$(xcrun simctl list devices available 2>/dev/null || true)"
-  if ! printf '%s\n' "$AVAILABLE" | "$GREP" -Eq "^[[:space:]]*${SIM_NAME}[[:space:]]*\("; then
+  # Fixed-string match (issue #158): SIM_NAME must not be read as a regex.
+  if ! printf '%s\n' "$AVAILABLE" | "$GREP" -Fq -- "$SIM_NAME ("; then
     FALLBACK="$(printf '%s\n' "$AVAILABLE" \
       | sed -n 's/^[[:space:]]*\(iPhone[^()]*\) ([0-9A-Fa-f-]*) .*/\1/p' \
       | head -1 | sed 's/[[:space:]]*$//')"
@@ -117,7 +125,8 @@ else
       -project "$ROOT/QuickReader.xcodeproj" \
       -scheme QuickReader \
       -destination "platform=iOS Simulator,name=$SIM_NAME" \
-      -derivedDataPath "$ROOT/.build/DerivedData-acceptance"
+      -derivedDataPath "$ROOT/.build/DerivedData-acceptance" \
+      CODE_SIGNING_ALLOWED=NO
 fi
 
 echo

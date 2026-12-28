@@ -85,10 +85,11 @@ struct TokenContractTests {
 
 @Suite("SwiftData model smoke tests")
 struct ModelTests {
-    @Test("In-memory container stores a book and its position")
+    @Test("File-backed container stores a book and its position")
     @MainActor
     func bookPositionPersistence() throws {
-        let container = try QuickReaderModelContainer.make(inMemoryOnly: true)
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
         let context = container.mainContext
 
         let book = Book(title: "Utilitarianism", author: "John Stuart Mill", format: .epub, shelf: .currentlyReading)

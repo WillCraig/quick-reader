@@ -39,13 +39,15 @@ private func syntheticFlowY(count: Int, topPadding: CGFloat = 105) -> [CGFloat] 
 @Suite("Teleprompter exact token sync (§6/§4.2)")
 struct TeleprompterSyncTests {
     private let viewportHeight: CGFloat = 300
-    private var contentHeight: CGFloat {
+    private func makeContentHeight() throws -> CGFloat {
         // Generous content so no token's anchored offset clamps short.
-        syntheticFlowY(count: 80).last! + TeleprompterSync.bottomPadding(viewportHeight: viewportHeight, lineHeight: 36)
+        let last = try #require(syntheticFlowY(count: 80).last)
+        return last + TeleprompterSync.bottomPadding(viewportHeight: viewportHeight, lineHeight: 36)
     }
 
     @Test("Every token round-trips: anchored offset -> token at anchor")
-    func everyTokenRoundTrips() {
+    func everyTokenRoundTrips() throws {
+        let contentHeight = try makeContentHeight()
         let flowY = syntheticFlowY(count: 80)
         for index in flowY.indices {
             let offset = TeleprompterSync.anchoredOffsetY(
@@ -59,7 +61,8 @@ struct TeleprompterSyncTests {
     }
 
     @Test("Anchored offsets are strictly increasing, including within a line")
-    func offsetsStrictlyIncreasing() {
+    func offsetsStrictlyIncreasing() throws {
+        let contentHeight = try makeContentHeight()
         let flowY = syntheticFlowY(count: 80)
         var previous: CGFloat = -1
         for index in flowY.indices {
@@ -73,7 +76,8 @@ struct TeleprompterSyncTests {
     }
 
     @Test("Teleprompter <-> RSVP core: BookPosition round-trip at a known token")
-    func teleprompterRSVPPositionRoundTrip() {
+    func teleprompterRSVPPositionRoundTrip() throws {
+        let contentHeight = try makeContentHeight()
         let chapter0 = makeTokens(count: 12, chapter: 0)
         let chapter2 = makeTokens(count: 40, chapter: 2)
         let chapters = [chapter0, makeTokens(count: 0, chapter: 1), chapter2]
@@ -87,10 +91,10 @@ struct TeleprompterSyncTests {
             viewportHeight: viewportHeight, contentHeight: contentHeight
         )
         // Leaving teleprompter: token at the anchor becomes the position.
-        let backToken = TeleprompterSync.tokenIndex(
+        let backToken = try #require(TeleprompterSync.tokenIndex(
             atAnchorContentY: offset + TeleprompterSync.anchorY(viewportHeight: viewportHeight),
             tokenFlowY: flowY
-        )!
+        ))
         let teleprompterPosition = BookPosition(chapterIndex: 2, tokenIndex: backToken)
         #expect(teleprompterPosition == rsvpPosition)
 
@@ -116,7 +120,8 @@ struct TeleprompterSyncTests {
     }
 
     @Test("Fractional playhead interpolates between token anchors")
-    func playheadInterpolation() {
+    func playheadInterpolation() throws {
+        let contentHeight = try makeContentHeight()
         let flowY = syntheticFlowY(count: 20)
         let anchor = TeleprompterSync.anchorY(viewportHeight: viewportHeight)
         let mid = TeleprompterSync.offsetY(
@@ -132,7 +137,8 @@ struct TeleprompterSyncTests {
     }
 
     @Test("Last token reaches the anchor exactly (bottom padding, no clamp-short)")
-    func lastTokenAnchorsExactly() {
+    func lastTokenAnchorsExactly() throws {
+        let contentHeight = try makeContentHeight()
         let flowY = syntheticFlowY(count: 80)
         let offset = TeleprompterSync.anchoredOffsetY(
             forToken: 79, tokenFlowY: flowY,
@@ -149,7 +155,8 @@ struct TeleprompterSyncTests {
     }
 
     @Test("Out-of-range token indexes clamp to first/last anchored offsets")
-    func anchoredOffsetClamps() {
+    func anchoredOffsetClamps() throws {
+        let contentHeight = try makeContentHeight()
         let flowY = syntheticFlowY(count: 20)
         let first = TeleprompterSync.anchoredOffsetY(forToken: 0, tokenFlowY: flowY, viewportHeight: viewportHeight, contentHeight: contentHeight)
         let last = TeleprompterSync.anchoredOffsetY(forToken: 19, tokenFlowY: flowY, viewportHeight: viewportHeight, contentHeight: contentHeight)
@@ -348,7 +355,7 @@ struct TeleprompterPlaybackTests {
     }
 
     @Test("Scrub derivation feeds playback seek: same token both directions")
-    func scrubThenPlaySameToken() {
+    func scrubThenPlaySameToken() throws {
         let tokens = makeTokens(count: 40)
         let flowY = syntheticFlowY(count: tokens.count)
         // User scrubs so token 21 sits at the anchor.
@@ -356,10 +363,10 @@ struct TeleprompterPlaybackTests {
             forToken: 21, tokenFlowY: flowY,
             viewportHeight: 300, contentHeight: 10_000
         )
-        let scrubbed = TeleprompterSync.tokenIndex(
+        let scrubbed = try #require(TeleprompterSync.tokenIndex(
             atAnchorContentY: offset + TeleprompterSync.anchorY(viewportHeight: 300),
             tokenFlowY: flowY
-        )!
+        ))
         var playback = TeleprompterPlayback(
             tokens: tokens, startTokenIndex: 0,
             pacer: TeleprompterPacer(wpm: 600, config: metronome)

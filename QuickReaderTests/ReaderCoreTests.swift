@@ -17,13 +17,33 @@ private func token(_ text: String, _ index: Int, _ cls: PunctuationClass = .none
 struct ORPAnchorTests {
     @Test("ORP center is invariant across words at stub-measured widths")
     func anchorInvariance() {
-        let words = ["a", "I", "the", "reading", "phenomenology", "Recommendations", "1,000", "x9!", "antidisestablishmentarianism", "Don't"]
+        // Direct ORP index mapping (§4.1 table, issue #151): rank by
+        // letter/digit count (1–3→0, 4–5→1, 6–8→2, 9–12→3, 13+→4),
+        // returned as a Character offset into the original word, so
+        // punctuation never becomes the focal character (`1,000` → the
+        // second digit; `Don't` → `o`).
+        let expected: [(word: String, index: Int, char: Character)] = [
+            ("a", 0, "a"),
+            ("I", 0, "I"),
+            ("the", 0, "t"),
+            ("reading", 2, "a"),
+            ("phenomenology", 4, "o"),
+            ("Recommendations", 4, "m"),
+            ("1,000", 2, "0"),
+            ("x9!", 0, "x"),
+            ("antidisestablishmentarianism", 4, "d"),
+            ("Don't", 1, "o"),
+        ]
+        for (word, index, char) in expected {
+            #expect(ORP.orpIndex(for: word) == index, "ORP index for \(word)")
+            #expect(ORP.orpCharacter(in: word) == char, "ORP character for \(word)")
+        }
         let width: CGFloat = 500
         let anchor = ORPGeometry.anchorX(width: width)
         #expect(anchor == 200)
-        // Stub measurer: 10pt per Character, ORP width 10pt.
-        for word in words {
-            let orpIndex = ORP.orpIndex(for: word)
+        // Stub measurer: 10pt per Character, ORP width 10pt. Placed by
+        // the asserted index above, the ORP center stays at the anchor.
+        for (word, orpIndex, _) in expected {
             let preWidth = CGFloat(orpIndex) * 10
             let orpWidth: CGFloat = 10
             let origin = ORPGeometry.wordOriginX(anchorX: anchor, preORPWidth: preWidth, orpWidth: orpWidth)
@@ -121,8 +141,8 @@ struct SentencePeekTests {
     }
 
     @Test("Peek around a middle word gives prev/current/next")
-    func peekMiddle() {
-        let peek = SentencePeekModel.peek(in: chapter, around: 3)!
+    func peekMiddle() throws {
+        let peek = try #require(SentencePeekModel.peek(in: chapter, around: 3))
         #expect(peek.current.tokenRange == 2..<4)
         #expect(peek.previous?.tokenRange == 0..<2)
         #expect(peek.next?.tokenRange == 4..<6)
@@ -130,11 +150,11 @@ struct SentencePeekTests {
     }
 
     @Test("Peek at book edges has nil neighbours, never crashes")
-    func peekEdges() {
-        let first = SentencePeekModel.peek(in: chapter, around: 0)!
+    func peekEdges() throws {
+        let first = try #require(SentencePeekModel.peek(in: chapter, around: 0))
         #expect(first.previous == nil)
         #expect(first.current.tokenRange == 0..<2)
-        let last = SentencePeekModel.peek(in: chapter, around: 6)!
+        let last = try #require(SentencePeekModel.peek(in: chapter, around: 6))
         #expect(last.next == nil)
         #expect(last.current.tokenRange == 6..<7)
         #expect(SentencePeekModel.peek(in: [], around: 0) == nil)
@@ -154,10 +174,10 @@ struct PositionSyncTests {
     }
 
     @Test("Every token round-trips offset -> token -> offset")
-    func roundTrip() {
+    func roundTrip() throws {
         let built = ChapterTextBuilder.build(tokens: tokens)
         for index in tokens.indices {
-            let offset = ChapterTextBuilder.characterOffset(ofToken: index, in: built)!
+            let offset = try #require(ChapterTextBuilder.characterOffset(ofToken: index, in: built))
             #expect(ChapterTextBuilder.tokenIndex(forCharacterOffset: offset, in: built) == index)
             // Middle of the token maps back to the same token.
             let mid = offset + max(0, (tokens[index].text.count - 1) / 2)
@@ -180,23 +200,23 @@ struct PositionSyncTests {
     }
 
     @Test("Footnote dagger shifts following ranges but token lookup still syncs")
-    func footnoteShift() {
+    func footnoteShift() throws {
         let notes = [FootnoteRef(id: "n1", chapterIndex: 0, tokenIndex: 1, text: "A note.")]
         let content = FullPageContent.build(chapterTokens: tokens, footnotes: notes, tableMarkers: [], chapterIndex: 0)
         #expect(content.footnoteMarkers.count == 1)
         #expect(content.footnoteMarkers.first?.text == "A note.")
         // Token 2 ("brown.") still resolves by its (shifted) start offset.
-        let range = content.characterRange(ofToken: 2)!
+        let range = try #require(content.characterRange(ofToken: 2))
         #expect(content.tokenIndex(forCharacterOffset: range.lowerBound) == 2)
         #expect(content.built.text.contains("†"))
     }
 
     @Test("RSVP<->FullPage exact sync: same BookPosition resolves in both")
-    func exactSync() {
+    func exactSync() throws {
         let position = BookPosition(chapterIndex: 0, tokenIndex: 3)
         let built = ChapterTextBuilder.build(tokens: tokens)
-        let offset = ChapterTextBuilder.characterOffset(ofToken: position.tokenIndex, in: built)!
-        let back = ChapterTextBuilder.tokenIndex(forCharacterOffset: offset, in: built)!
+        let offset = try #require(ChapterTextBuilder.characterOffset(ofToken: position.tokenIndex, in: built))
+        let back = try #require(ChapterTextBuilder.tokenIndex(forCharacterOffset: offset, in: built))
         #expect(BookPosition(chapterIndex: 0, tokenIndex: back) == position)
     }
 }
@@ -311,7 +331,7 @@ struct FullPageBlockTests {
     }
 
     @Test("Blocks interleave image/table at insertion tokens, verse stays one block")
-    func blockOrder() {
+    func blockOrder() throws {
         let blocks = content().blocks
         let kinds = blocks.map { block -> String in
             switch block.kind {
@@ -329,10 +349,10 @@ struct FullPageBlockTests {
         #expect(kinds.contains("image"))
         #expect(kinds.contains("verse"))
         #expect(kinds.contains("table"))
-        let imageIdx = kinds.firstIndex(of: "image")!
+        let imageIdx = try #require(kinds.firstIndex(of: "image"))
         #expect(blocks[imageIdx].tokenRange == 3..<3)
         #expect(blocks[imageIdx].firstTokenIndex == 3)
-        let verseIdx = kinds.firstIndex(of: "verse")!
+        let verseIdx = try #require(kinds.firstIndex(of: "verse"))
         if case .verse(let kind, let lines) = blocks[verseIdx].kind {
             #expect(kind == "verse")
             #expect(lines.map { $0.map(\.text) } == [["Roses", "red"], ["blue"]])
@@ -351,15 +371,16 @@ struct FullPageBlockTests {
     }
 
     @Test("Table rows survive into the block; empty-range sync unaffected")
-    func tableBlock() {
+    func tableBlock() throws {
         let content = content()
-        let table = content.blocks.first { $0.isTable }!
+        let table = try #require(content.blocks.first { $0.isTable })
         if case .table(let marker) = table.kind {
             #expect(marker.rows == [["A", "B"]])
             #expect(marker.caption == "T")
         } else { Issue.record("expected table block") }
         // Token mapping still resolves through the built text (§4.2).
-        #expect(content.tokenIndex(forCharacterOffset: content.characterRange(ofToken: 5)!.lowerBound) == 5)
+        let range = try #require(content.characterRange(ofToken: 5))
+        #expect(content.tokenIndex(forCharacterOffset: range.lowerBound) == 5)
     }
 }
 
@@ -393,10 +414,10 @@ struct PaginationTests {
             return []
         }
         #expect(flattened.map(\.tokenIndex) == Array(0..<400))
-        // Each fragment (more than one token) fits the page.
+        // Each fragment fits the page (no overflow slack, issue #151).
         for fragment in fragments {
             let height = BlockMeasurer.height(of: fragment, width: 300, fontSize: 17, maxHeight: 220)
-            #expect(height <= 220 + 30) // slack for paragraph-spacing estimates
+            #expect(height <= 220, "fragment height \(height) exceeds page height 220")
         }
     }
 }
@@ -454,7 +475,8 @@ struct TokenCacheBackcompatTests {
             chapters: [[token("Hello", 0, paragraphStart: true)]],
             chapterTitles: ["Ch"],
             tableRefs: [.init(chapterIndex: 0, tokenIndex: 1)])
-        var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(cache)) as! [String: Any]
+        let rawObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(cache))
+        var object = try #require(rawObject as? [String: Any])
         object.removeValue(forKey: "imagePlacements")
         object.removeValue(forKey: "verseBlocks")
         object["tableRefs"] = [["chapterIndex": 0, "tokenIndex": 1]]
@@ -539,7 +561,7 @@ struct SelectedFontMeasurementTests {
         #expect(monoFragments.count >= sfFragments.count)
         for fragment in monoFragments {
             let height = BlockMeasurer.height(of: fragment, width: 260, fontSize: 19, maxHeight: 240, fontName: "Monospaced")
-            #expect(height <= 240 + 40)
+            #expect(height <= 240, "fragment height \(height) exceeds page height 240")
         }
         let flattened = monoFragments.flatMap { fragment -> [Token] in
             if case .paragraph(let tokens) = fragment.kind { return tokens }
@@ -550,8 +572,16 @@ struct SelectedFontMeasurementTests {
 
     @Test("Unknown/imported-missing font names fall back to a sized system font")
     func unknownFontFallback() {
-        #expect(qrFont(name: "NoSuchImportedFaceXYZ", size: 22).pointSize == 22)
-        #expect(qrFont(name: "OpenDyslexic", size: 22).pointSize == 22)
+        // Verify the fallback face itself (issue #151), not just the size:
+        // an unavailable name resolves to the regular system font.
+        let system = UIFont.systemFont(ofSize: 22)
+        for name in ["NoSuchImportedFaceXYZ", "OpenDyslexic"] {
+            let font = qrFont(name: name, size: 22)
+            #expect(font.pointSize == 22)
+            #expect(font.familyName == system.familyName, "\(name) should fall back to the system family")
+            #expect(font.fontName == system.fontName, "\(name) should fall back to the system face")
+            #expect(font.fontName != name)
+        }
     }
 }
 

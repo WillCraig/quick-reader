@@ -113,9 +113,9 @@ struct BookStoragePolicyTests {
 @Suite("Per-book local-only registry (SPEC §11)")
 struct BookLocalOnlyStoreTests {
     @Test("Round-trip: flag on/off per book, other books unaffected")
-    func roundTrip() {
+    func roundTrip() throws {
         let suite = "BookLocalOnlyTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let a = UUID()
         let b = UUID()
@@ -314,7 +314,7 @@ struct BookFileStoreDefaultAndUsageTests {
         let iCloud = try makeBookTempDirectory()
         defer { try? FileManager.default.removeItem(at: iCloud) }
         let suite = "BookFileStoreDefaultTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
         // Absent key -> false (scaffold default), matching SyncContainerPlan.

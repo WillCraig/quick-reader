@@ -5,7 +5,7 @@ import Testing
 @testable import QuickReader
 
 // Reading stats (SPEC §8/§9, issue #32): pure aggregation with fixed dates
-// plus recorder delta behavior against an in-memory store. No streaks —
+// plus recorder delta behavior against a file-backed store. No streaks —
 // §8 forbids them; totals/per-book/windows/trend are what get verified.
 
 private var utcCalendar: Calendar {
@@ -106,7 +106,7 @@ struct ReadingStatsAggregationTests {
     }
 
     @Test("Day buckets land on the session's end day, zero-filled elsewhere, oldest first")
-    func dayBucketing() {
+    func dayBucketing() throws {
         let sessions = [
             summary(daysAgo: 0, words: 100, seconds: 60),
             summary(daysAgo: 0, words: 50, seconds: 30),
@@ -119,7 +119,8 @@ struct ReadingStatsAggregationTests {
         #expect(stats.days.first?.sessionCount == 1)
         #expect(stats.days.last?.words == 150)
         #expect(stats.days.last?.sessionCount == 2)
-        #expect(abs(stats.days.last!.averageWPM - 100) < 0.001)
+        let lastDay = try #require(stats.days.last)
+        #expect(abs(lastDay.averageWPM - 100) < 0.001)
         #expect(stats.days[15].words == 0)
         #expect(stats.totalWords == 1219)
     }
@@ -151,7 +152,8 @@ struct StatsRecorderTests {
     @Test("Flush records delta words/seconds/wpm with segment start/end positions")
     @MainActor
     func flushRecordsDelta() throws {
-        let container = try QuickReaderModelContainer.make(inMemoryOnly: true)
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
         let context = container.mainContext
         let book = Book(title: "Utilitarianism", author: "Mill")
         context.insert(book)
@@ -177,7 +179,8 @@ struct StatsRecorderTests {
     @Test("Repeat flush at the same counters records nothing (pause+background co-fire)")
     @MainActor
     func repeatFlushIsNoOp() throws {
-        let container = try QuickReaderModelContainer.make(inMemoryOnly: true)
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
         let context = container.mainContext
         let book = Book(title: "Book", author: "Author")
         context.insert(book)
@@ -196,7 +199,8 @@ struct StatsRecorderTests {
     @Test("Second segment records only the new delta, starting where playback resumed")
     @MainActor
     func secondSegmentDelta() throws {
-        let container = try QuickReaderModelContainer.make(inMemoryOnly: true)
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
         let context = container.mainContext
         let book = Book(title: "Book", author: "Author")
         context.insert(book)
@@ -220,7 +224,8 @@ struct StatsRecorderTests {
     @Test("Sub-second bursts are dropped and do not pollute the next session")
     @MainActor
     func tinyBurstDropped() throws {
-        let container = try QuickReaderModelContainer.make(inMemoryOnly: true)
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
         let context = container.mainContext
         let book = Book(title: "Book", author: "Author")
         context.insert(book)
