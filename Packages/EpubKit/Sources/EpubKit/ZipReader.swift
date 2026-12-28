@@ -23,6 +23,19 @@ struct ZipArchive: Sendable {
         var localHeaderOffset: Int
     }
 
+    /// Absolute cap on one entry's inflated size (issue #85). A normal
+    /// novel EPUB entry is a few MiB at most; 128 MiB leaves generous
+    /// headroom for image-heavy books while bounding a hostile entry's
+    /// expansion regardless of its compressed size. Entries claiming
+    /// more are rejected with an ``EpubError`` before any inflation
+    /// allocation, never by trapping on a failed huge allocation.
+    static let maxUncompressedEntrySize = 128 * 1024 * 1024
+
+    /// Bounded scratch chunk used by the streaming inflate (issue #85):
+    /// output grows only as bytes are actually produced, in chunks of
+    /// this size, instead of preallocating the header-claimed size.
+    static let inflateChunkSize = 64 * 1024
+
     let fileName: String
     let entries: [Entry]
     /// Archive bytes, materialised once at init (not per entry read).
@@ -153,6 +166,15 @@ struct ZipArchive: Sendable {
         guard let entry = byName[name] else {
             throw EpubError.missingFile(file: fileName, path: name)
         }
+        // Absolute per-entry cap (issue #85), checked before copying or
+        // inflating anything: a header claiming more is rejected outright
+        // instead of driving a huge allocation. Thrown per entry, so the
+        // caller's partial-import handling can skip just this entry.
+        guard entry.uncompressedSize >= 0, entry.uncompressedSize <= Self.maxUncompressedEntrySize else {
+            throw EpubError.corruptZip(
+                file: fileName,
+                detail: "entry \(name) expands to \(entry.uncompressedSize) bytes, over the \(Self.maxUncompressedEntrySize)-byte limit for a single EPUB entry")
+        }
         let bytes = self.bytes
         func u16(_ offset: Int) throws -> Int {
             guard offset >= 0, offset + 2 <= bytes.count else {
@@ -225,34 +247,96 @@ struct ZipArchive: Sendable {
         EpubBookPath.candidateEntryNames(for: path).contains { containsEntry(named: $0) }
     }
 
+    /// Bounded incremental inflate (issue #85): decodes through a
+    /// streaming ``compression_stream`` into a fixed-size scratch chunk,
+    /// appending produced bytes to the output as they arrive. A lying
+    /// header therefore never forces a `expectedSize` allocation up
+    /// front — output memory grows only with bytes the stream actually
+    /// produces, and decoding aborts (throws) as soon as it produces
+    /// more than the declared (already capped) size.
     static func inflateRawDeflate(_ compressed: [UInt8], expectedSize: Int, entryName: String, fileName: String) throws -> Data {
+        guard expectedSize >= 0 else {
+            throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) claims an implausible expanded size")
+        }
+        // Absolute cap first: no allocation or decoding work at all for
+        // an entry over the limit, whatever its compressed size claims.
+        guard expectedSize <= maxUncompressedEntrySize else {
+            throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) expands to \(expectedSize) bytes, over the \(maxUncompressedEntrySize)-byte limit for a single EPUB entry")
+        }
         if expectedSize == 0 { return Data() }
         // DEFLATE cannot expand input by more than ~1032x; refusing absurd
-        // claims up front keeps a lying header from forcing a huge allocation.
-        let maxPlausible = compressed.count * 1032 + 1024 * 1024
+        // claims up front keeps a lying header from forcing work, with the
+        // multiplication checked so it cannot itself overflow/trap.
+        let (ratioProduct, overflowed) = compressed.count.multipliedReportingOverflow(by: 1032)
+        let maxPlausible = overflowed ? Int.max : ratioProduct + 1024 * 1024
         guard expectedSize <= maxPlausible else {
             throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) claims an implausible expanded size")
         }
         guard !compressed.isEmpty else {
             throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) is truncated")
         }
-        var output = [UInt8](repeating: 0, count: expectedSize)
-        let written: Int = compressed.withUnsafeBufferPointer { src in
-            output.withUnsafeMutableBufferPointer { dst in
-                // COMPRESSION_ZLIB in Apple's Compression framework is the
-                // raw DEFLATE format (RFC 1951, `deflateInit2(..., -15, ...)`
-                // in zlib terms) — precisely ZIP method 8's payload.
-                compression_decode_buffer(
-                    dst.baseAddress!,
-                    dst.count,
-                    src.baseAddress!,
-                    src.count,
-                    nil,
-                    COMPRESSION_ZLIB
-                )
+
+        var output: [UInt8] = []
+        // Bounded initial reservation only; the buffer grows toward
+        // `expectedSize` solely as decoding actually produces bytes.
+        output.reserveCapacity(min(expectedSize, inflateChunkSize * 4))
+
+        // `compression_stream_init` zeroes the buffer fields, so the
+        // placeholder pointers here are never dereferenced; they only
+        // satisfy Swift's non-null pointer import of the C struct.
+        var dstPlaceholder: UInt8 = 0
+        var srcPlaceholder: UInt8 = 0
+        var stream = compression_stream(dst_ptr: &dstPlaceholder, dst_size: 0, src_ptr: &srcPlaceholder, src_size: 0, state: nil)
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) could not be inflated")
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        // COMPRESSION_ZLIB in Apple's Compression framework is the raw
+        // DEFLATE format (RFC 1951, `deflateInit2(..., -15, ...)` in zlib
+        // terms) — precisely ZIP method 8's payload.
+        try compressed.withUnsafeBufferPointer { src in
+            guard let srcBase = src.baseAddress else {
+                throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) is truncated")
+            }
+            var chunk = [UInt8](repeating: 0, count: inflateChunkSize)
+            try chunk.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else {
+                    throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) could not be inflated")
+                }
+                stream.src_ptr = srcBase
+                stream.src_size = src.count
+                stream.dst_ptr = dstBase
+                stream.dst_size = dst.count
+                while true {
+                    let srcBefore = stream.src_size
+                    let dstBefore = stream.dst_size
+                    let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    let produced = dstBefore - stream.dst_size
+                    if produced > 0 {
+                        guard output.count + produced <= expectedSize else {
+                            throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) expands beyond its declared \(expectedSize) bytes")
+                        }
+                        output.append(contentsOf: UnsafeBufferPointer(start: dstBase, count: produced))
+                    }
+                    if status == COMPRESSION_STATUS_END { break }
+                    guard status == COMPRESSION_STATUS_OK else {
+                        throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) could not be inflated")
+                    }
+                    // With FINALIZE set, a call that neither consumes
+                    // input nor produces output means the stream ended
+                    // early (truncated/corrupt); bail instead of looping.
+                    if produced == 0, stream.src_size == srcBefore {
+                        throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) is truncated")
+                    }
+                    if stream.dst_size == 0 {
+                        stream.dst_ptr = dstBase
+                        stream.dst_size = dst.count
+                    }
+                }
             }
         }
-        guard written == expectedSize else {
+        guard output.count == expectedSize else {
             throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) could not be inflated")
         }
         return Data(output)
