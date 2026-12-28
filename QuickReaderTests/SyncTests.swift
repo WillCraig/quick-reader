@@ -457,9 +457,13 @@ struct ModelContainerFactoryTests {
     @MainActor
     func factoryCloudSuccess() throws {
         let cloudCalls = Counter()
+        var storeURLs: [URL] = []
+        defer { storeURLs.forEach { TestStore.removeStore(at: $0) } }
         let made = try ModelContainerFactory.make(plan: SyncContainerPlan(kind: .cloudKitWithLocalFallback)) {
             cloudCalls.increment()
-            return try QuickReaderModelContainer.make(inMemoryOnly: true)
+            let made = try TestStore.makeContainer()
+            storeURLs.append(made.storeURL)
+            return made.container
         } makeLocalContainer: {
             throw StubBuilderError()
         } makeInMemoryContainer: {
@@ -474,12 +478,16 @@ struct ModelContainerFactoryTests {
     func factoryCloudFailureFallsBackToLocal() throws {
         let cloudCalls = Counter()
         let localCalls = Counter()
+        var storeURLs: [URL] = []
+        defer { storeURLs.forEach { TestStore.removeStore(at: $0) } }
         let made = try ModelContainerFactory.make(plan: SyncContainerPlan(kind: .cloudKitWithLocalFallback)) {
             cloudCalls.increment()
             throw StubBuilderError()
         } makeLocalContainer: {
             localCalls.increment()
-            return try QuickReaderModelContainer.make(inMemoryOnly: true)
+            let made = try TestStore.makeContainer()
+            storeURLs.append(made.storeURL)
+            return made.container
         } makeInMemoryContainer: {
             throw StubBuilderError()
         }
@@ -496,11 +504,15 @@ struct ModelContainerFactoryTests {
     @Test("Factory: local-only plan never attempts CloudKit")
     func factoryLocalPlanSkipsCloud() throws {
         let cloudCalls = Counter()
+        var storeURLs: [URL] = []
+        defer { storeURLs.forEach { TestStore.removeStore(at: $0) } }
         let made = try ModelContainerFactory.make(plan: SyncContainerPlan(kind: .localOnly)) {
             cloudCalls.increment()
             throw StubBuilderError()
         } makeLocalContainer: {
-            try QuickReaderModelContainer.make(inMemoryOnly: true)
+            let made = try TestStore.makeContainer()
+            storeURLs.append(made.storeURL)
+            return made.container
         } makeInMemoryContainer: {
             throw StubBuilderError()
         }
@@ -511,13 +523,17 @@ struct ModelContainerFactoryTests {
     @Test("Factory: in-memory plan only builds the in-memory container")
     func factoryInMemoryPlan() throws {
         let inMemoryCalls = Counter()
+        var storeURLs: [URL] = []
+        defer { storeURLs.forEach { TestStore.removeStore(at: $0) } }
         let made = try ModelContainerFactory.make(plan: SyncContainerPlan(kind: .inMemory)) {
             throw StubBuilderError()
         } makeLocalContainer: {
             throw StubBuilderError()
         } makeInMemoryContainer: {
             inMemoryCalls.increment()
-            return try QuickReaderModelContainer.make(inMemoryOnly: true)
+            let made = try TestStore.makeContainer()
+            storeURLs.append(made.storeURL)
+            return made.container
         }
         #expect(made.effectiveKind == .inMemory)
         #expect(inMemoryCalls.value == 1)

@@ -82,23 +82,11 @@ struct PacingSettingsTests {
     @Test("Mirroring writes one GlobalSettings record and updates it")
     @MainActor
     func globalSettingsMirror() throws {
-        // File-backed store at a unique URL, not in-memory: parallel suites
-        // (ModelTests) also create in-memory containers, and two in-memory
-        // SwiftData stores deallocating concurrently crash in SwiftData's
-        // destructor. A unique file store coexists safely.
-        let storeURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("qr-mirror-\(UUID().uuidString).store")
-        defer {
-            for suffix in ["", "-wal", "-shm"] {
-                try? FileManager.default.removeItem(
-                    at: URL(string: storeURL.absoluteString + suffix) ?? storeURL
-                )
-            }
-        }
-        let configuration = ModelConfiguration(
-            schema: QuickReaderModelContainer.schema, url: storeURL, cloudKitDatabase: .none
-        )
-        let container = try ModelContainer(for: QuickReaderModelContainer.schema, configurations: [configuration])
+        // File-backed store via the shared helper (issue #150): parallel
+        // in-memory stores crash in SwiftData's destructor; a unique
+        // file store coexists safely.
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
         let context = container.mainContext
         var custom = PacingConfig()
         custom.sentenceEndMultiplier = 3.0
