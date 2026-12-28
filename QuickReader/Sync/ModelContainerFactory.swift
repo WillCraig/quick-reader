@@ -1,5 +1,8 @@
 import Foundation
 import SwiftData
+import os
+
+private let syncLogger = Logger(subsystem: "com.willcraig.QuickReader", category: "sync")
 
 // MARK: - Model container factory (SPEC §9)
 //
@@ -57,6 +60,9 @@ public enum ModelContainerFactory {
                     effectiveKind: .cloudKitWithLocalFallback
                 )
             } catch {
+                // #102: log the creation failure so a local-only fallback
+                // is diagnosable after launch.
+                syncLogger.error("CloudKit container creation failed; falling back to local-only: \(error.localizedDescription, privacy: .public)")
                 return MadeModelContainer(
                     container: try makeLocalContainer(),
                     effectiveKind: .localOnly
@@ -95,6 +101,12 @@ public enum ModelContainerFactory {
     /// then build. Throws only if even the chosen local/in-memory store
     /// cannot be created (the app's last-resort in-memory catch remains).
     public static func makeForLaunch(inMemoryOnly: Bool = false) throws -> MadeModelContainer {
-        try make(plan: SyncContainerPlan.launchPlan(inMemoryOnly: inMemoryOnly))
+        let plan = SyncContainerPlan.launchPlan(inMemoryOnly: inMemoryOnly)
+        let made = try make(plan: plan)
+        // Persist the *effective* kind so Settings can show local-only
+        // after a CloudKit fallback (#102). The iCloud toggle itself is
+        // unchanged.
+        EffectiveSyncState.record(plan: plan, effectiveKind: made.effectiveKind)
+        return made
     }
 }

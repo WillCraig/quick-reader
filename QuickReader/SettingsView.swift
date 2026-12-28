@@ -467,6 +467,11 @@ struct SettingsView: View {
             Text("On = your library syncs via iCloud when available, with a safe local fallback. The choice is made when the app launches, so this applies on next launch; it needs a signed build with iCloud provisioned.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            // #102: the toggle is the requested gate; this is what launch
+            // actually built, so a CloudKit fallback is visible.
+            Text(EffectiveSyncState.settingsCaption(for: EffectiveSyncState.current()))
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             VStack(alignment: .leading) {
                 HStack {

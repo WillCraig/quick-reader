@@ -535,6 +535,60 @@ struct ModelContainerFactoryTests {
         context.insert(Book(title: "Fallback Book", author: "Tester"))
         try context.save()
         #expect(try context.fetchCount(FetchDescriptor<Book>()) == 1)
+        // #102: a failed CloudKit build reports local-only fallback.
+        let plan = SyncContainerPlan(kind: .cloudKitWithLocalFallback)
+        #expect(
+            EffectiveSyncState.display(plan: plan, effectiveKind: made.effectiveKind)
+                == .localOnlyAfterCloudKitFallback
+        )
+        let caption = EffectiveSyncState.settingsCaption(
+            for: .localOnlyAfterCloudKitFallback
+        )
+        #expect(caption.localizedCaseInsensitiveContains("local only"))
+        #expect(!caption.localizedCaseInsensitiveContains("syncing with iCloud"))
+    }
+
+    @Test("Settings: CloudKit success reports syncing with iCloud (#102)")
+    func settingsShowsSyncingWhenCloudKitBuilt() {
+        let display = EffectiveSyncState.display(
+            plan: SyncContainerPlan(kind: .cloudKitWithLocalFallback),
+            effectiveKind: .cloudKitWithLocalFallback
+        )
+        #expect(display == .syncingWithICloud)
+        #expect(
+            EffectiveSyncState.settingsCaption(for: display)
+                .localizedCaseInsensitiveContains("syncing with iCloud")
+        )
+    }
+
+    @Test("Settings: iCloud off is local-only by choice, not a CloudKit fallback (#102)")
+    func settingsShowsLocalOnlyWhenICloudOff() {
+        let display = EffectiveSyncState.display(
+            plan: SyncContainerPlan(kind: .localOnly),
+            effectiveKind: .localOnly
+        )
+        #expect(display == .localOnly)
+        let caption = EffectiveSyncState.settingsCaption(for: display)
+        #expect(caption.localizedCaseInsensitiveContains("local only"))
+        #expect(!caption.localizedCaseInsensitiveContains("could not start"))
+    }
+
+    @Test("Launch state records CloudKit fallback so Settings can read it (#102)")
+    func recordedFallbackIsReadableBySettings() throws {
+        let suite = "qr-sync-state-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        EffectiveSyncState.record(
+            plan: SyncContainerPlan(kind: .cloudKitWithLocalFallback),
+            effectiveKind: .localOnly,
+            defaults: defaults
+        )
+        let recorded = try #require(EffectiveSyncState.current(defaults: defaults))
+        #expect(recorded == .localOnlyAfterCloudKitFallback)
+        #expect(
+            EffectiveSyncState.settingsCaption(for: recorded)
+                .localizedCaseInsensitiveContains("local only")
+        )
     }
 
     @Test("Factory: local-only plan never attempts CloudKit")
