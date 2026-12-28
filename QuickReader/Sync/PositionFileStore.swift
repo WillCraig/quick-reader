@@ -291,7 +291,15 @@ public final class BatchedPositionWriter: @unchecked Sendable {
     }
 
     deinit {
-        pendingWorkItem?.cancel()
+        // Issue #97: flush a still-pending position instead of dropping
+        // it when the writer is released before a flush (the last batch
+        // window would otherwise be lost). Safe from any thread:
+        // `pendingPosition` is guarded by `lock` (not queue-confined),
+        // `flush()` releases `lock` before `store.save` — the same
+        // ordering as the pause path — and it cancels the timer, while
+        // the timer block's weak capture (plus its strong temporary
+        // while running) means no concurrent write can race this.
+        _ = flush()
     }
 
     public var hasPendingWrite: Bool {

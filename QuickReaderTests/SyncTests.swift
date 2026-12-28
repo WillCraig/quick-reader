@@ -448,6 +448,23 @@ struct PositionFileStoreTests {
         await awaitWriterQueueDrain(queue, after: 0.12)
         #expect(store.load(bookID: bookID) == replacement)
     }
+
+    @Test("deinit flushes the pending position instead of dropping it (issue #97)")
+    func batchedDeinitFlushesPending() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PositionFileStore(directory: dir)
+        let bookID = UUID()
+        // Long debounce: the timer cannot fire before release, so only
+        // the deinit flush can persist the position.
+        var writer: BatchedPositionWriter? = BatchedPositionWriter(store: store, debounceInterval: 60)
+        writer?.schedule(payload(bookID: bookID, chapter: 1, token: 10))
+        let latest = payload(bookID: bookID, chapter: 3, token: 300)
+        writer?.schedule(latest)
+        #expect(writer?.hasPendingWrite == true)
+        writer = nil // release without an explicit flush
+        #expect(store.load(bookID: bookID) == latest)
+    }
 }
 
 // MARK: - Container plan & factory fallback (SPEC §9)
