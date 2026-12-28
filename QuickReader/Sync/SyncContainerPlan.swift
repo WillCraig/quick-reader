@@ -35,10 +35,10 @@ public struct SyncContainerPlan: Equatable, Sendable {
     public static let cloudKitContainerIdentifier = "iCloud.com.willcraig.QuickReader"
 
     /// UserDefaults/@AppStorage key for the §11 iCloud on/off gate. Matches
-    /// `SettingsView`'s `@AppStorage("iCloudEnabled")` and mirrors
+    /// `SettingsView`'s `@AppStorage(SettingsKeys.iCloudEnabled)` and mirrors
     /// `GlobalSettings.iCloudEnabled`; read at launch before any container
     /// exists (the synced record itself can only be read afterwards).
-    public static let iCloudEnabledDefaultsKey = "iCloudEnabled"
+    public static let iCloudEnabledDefaultsKey = SettingsKeys.iCloudEnabled
 
     public static func decide(inMemoryOnly: Bool, iCloudEnabled: Bool) -> SyncContainerPlan {
         if inMemoryOnly {

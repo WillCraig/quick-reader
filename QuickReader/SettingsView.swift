@@ -11,38 +11,38 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     @Environment(\.modelContext) private var modelContext
     // RSVP
-    @AppStorage("defaultWPM") private var defaultWPM = 450
-    @AppStorage("perBookSpeedMemory") private var perBookSpeedMemory = true
-    @AppStorage("chunkSize") private var chunkSize = 1
-    @AppStorage("previewTrailLength") private var previewTrailLength = 4
-    @AppStorage("orpColorHex") private var orpColorHex = "#FF3B30"
-    @AppStorage("orpBold") private var orpBold = false
-    @AppStorage("orpUnderline") private var orpUnderline = false
-    @AppStorage("smartPacing") private var smartPacing = true
-    @AppStorage("rampIn") private var rampIn = true
-    @AppStorage("pauseAtChapterEnd") private var pauseAtChapterEnd = false
-    @AppStorage("titleCardDuration") private var titleCardDuration = 1.2
+    @AppStorage(SettingsKeys.defaultWPM) private var defaultWPM = SettingsDefaults.defaultWPM
+    @AppStorage(SettingsKeys.perBookSpeedMemory) private var perBookSpeedMemory = SettingsDefaults.perBookSpeedMemory
+    @AppStorage(SettingsKeys.chunkSize) private var chunkSize = SettingsDefaults.chunkSize
+    @AppStorage(SettingsKeys.previewTrailLength) private var previewTrailLength = SettingsDefaults.previewTrailLength
+    @AppStorage(SettingsKeys.orpColorHex) private var orpColorHex = SettingsDefaults.orpColorHex
+    @AppStorage(SettingsKeys.orpBold) private var orpBold = SettingsDefaults.orpBold
+    @AppStorage(SettingsKeys.orpUnderline) private var orpUnderline = SettingsDefaults.orpUnderline
+    @AppStorage(SettingsKeys.smartPacing) private var smartPacing = SettingsDefaults.smartPacing
+    @AppStorage(SettingsKeys.rampIn) private var rampIn = SettingsDefaults.rampIn
+    @AppStorage(SettingsKeys.pauseAtChapterEnd) private var pauseAtChapterEnd = SettingsDefaults.pauseAtChapterEnd
+    @AppStorage(SettingsKeys.titleCardDuration) private var titleCardDuration = SettingsDefaults.titleCardDuration
 
     // Reading
-    @AppStorage("defaultReadingMode") private var defaultReadingMode = "rsvp"
-    @AppStorage("paginationMode") private var paginationMode = "paginated"
-    @AppStorage("keepScreenAwake") private var keepScreenAwake = true
-    @AppStorage("sessionRecap") private var sessionRecap = true
+    @AppStorage(SettingsKeys.defaultReadingMode) private var defaultReadingMode = SettingsDefaults.defaultReadingMode
+    @AppStorage(SettingsKeys.paginationMode) private var paginationMode = SettingsDefaults.paginationMode
+    @AppStorage(SettingsKeys.keepScreenAwake) private var keepScreenAwake = SettingsDefaults.keepScreenAwake
+    @AppStorage(SettingsKeys.sessionRecap) private var sessionRecap = SettingsDefaults.sessionRecap
     @AppStorage(PushToReadSetting.key) private var pushToRead = PushToReadSetting.defaultEnabled
 
     // Appearance
-    @AppStorage("pageFont") private var pageFont = "New York"
-    @AppStorage("stripFont") private var stripFont = "SF Pro"
-    @AppStorage("pageFontSize") private var pageFontSize = 17.0
-    @AppStorage("stripFontSize") private var stripFontSize = 34.0
-    @AppStorage("pageTheme") private var pageTheme = "paper"
-    @AppStorage("stripTheme") private var stripTheme = "oledBlack"
-    @AppStorage("autoSwitchDark") private var autoSwitchDark = false
+    @AppStorage(SettingsKeys.pageFont) private var pageFont = SettingsDefaults.pageFont
+    @AppStorage(SettingsKeys.stripFont) private var stripFont = SettingsDefaults.stripFont
+    @AppStorage(SettingsKeys.pageFontSize) private var pageFontSize = SettingsDefaults.pageFontSize
+    @AppStorage(SettingsKeys.stripFontSize) private var stripFontSize = SettingsDefaults.stripFontSize
+    @AppStorage(SettingsKeys.pageTheme) private var pageTheme = SettingsDefaults.pageTheme
+    @AppStorage(SettingsKeys.stripTheme) private var stripTheme = SettingsDefaults.stripTheme
+    @AppStorage(SettingsKeys.autoSwitchDark) private var autoSwitchDark = SettingsDefaults.autoSwitchDark
 
     // Library
-    @AppStorage("iCloudEnabled") private var iCloudEnabled = false
-    @AppStorage("finishedThreshold") private var finishedThreshold = 0.98
-    @AppStorage("duplicateBehavior") private var duplicateBehavior = "ask"
+    @AppStorage(SettingsKeys.iCloudEnabled) private var iCloudEnabled = SettingsDefaults.iCloudEnabled
+    @AppStorage(SettingsKeys.finishedThreshold) private var finishedThreshold = SettingsDefaults.finishedThreshold
+    @AppStorage(SettingsKeys.duplicateBehavior) private var duplicateBehavior = SettingsDefaults.duplicateBehavior
 
     @Query(sort: \Book.title) private var books: [Book]
 
@@ -90,6 +90,9 @@ struct SettingsView: View {
         .onChange(of: smartPacing) { _, _ in syncPacingMirror() }
         .onChange(of: rampIn) { _, _ in syncPacingMirror() }
         .onChange(of: iCloudEnabled) { _, _ in syncICloudGateMirror() }
+        .onChange(of: defaultReadingMode) { _, _ in syncReadingPreferencesMirror() }
+        .onChange(of: paginationMode) { _, _ in syncReadingPreferencesMirror() }
+        .onChange(of: duplicateBehavior) { _, _ in syncReadingPreferencesMirror() }
         .task {
             refreshStorageUsed()
             importedFontNames = ImportedFontStore.availablePostScriptNames()
@@ -106,6 +109,20 @@ struct SettingsView: View {
         if existing == nil { modelContext.insert(record) }
         record.iCloudEnabled = iCloudEnabled
         modelContext.saveOrLog("mirror iCloud gate to GlobalSettings")
+    }
+
+    /// Mirrors the live @AppStorage reading/library preferences onto the
+    /// synced GlobalSettings record (§9), following the iCloud-gate
+    /// pattern above. @AppStorage stays the live per-device source;
+    /// inbound record → key reconciliation is #99.
+    private func syncReadingPreferencesMirror() {
+        let existing = (try? modelContext.fetch(FetchDescriptor<GlobalSettings>()))?.first
+        let record = existing ?? GlobalSettings()
+        if existing == nil { modelContext.insert(record) }
+        record.defaultModeRaw = defaultReadingMode
+        record.paginationRaw = paginationMode
+        record.duplicateBehaviorRaw = duplicateBehavior
+        modelContext.saveOrLog("mirror reading preferences to GlobalSettings")
     }
 
     // MARK: Data helpers (§11 Data, #35)

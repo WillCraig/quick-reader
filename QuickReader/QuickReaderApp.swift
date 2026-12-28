@@ -76,8 +76,8 @@ struct QuickReaderApp: App {
 private struct RootView: View {
     @Query(sort: \PositionRecord.updatedAt, order: .reverse) private var positions: [PositionRecord]
     @Query(sort: \Book.lastReadAt, order: .reverse) private var books: [Book]
-    @AppStorage("lastBookID") private var lastBookID = ""
-    @AppStorage("returnedToLibrary") private var returnedToLibrary = true
+    @AppStorage(SettingsKeys.lastBookID) private var lastBookID = SettingsDefaults.lastBookID
+    @AppStorage(SettingsKeys.returnedToLibrary) private var returnedToLibrary = SettingsDefaults.returnedToLibrary
     /// EPUB/PDF files handed to us by "Open in Quick Reader" (Mail /
     /// Files / AirDrop, SPEC §7.4 #26), forwarded to LibraryView which
     /// owns the import queue. Held here so a file that arrives while
@@ -167,7 +167,7 @@ private struct RootView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            if proxy.size.height < 260 {
+            if proxy.size.height < StripLayout.maxHeight {
                 // Strip shape (§2): RSVP only, minimal chrome.
                 if let book = lastBook, !book.isPdfPageMode {
                     // --- Resume Widget (#17) delimited: exact-position override ---

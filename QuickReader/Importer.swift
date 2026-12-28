@@ -1240,7 +1240,7 @@ public enum BookDeleter {
         }
         ResumeSnapshotStore.clear(in: ResumeSnapshotStore.sharedDefaults())
         UserDefaults.standard.removeObject(forKey: BookLocalOnlyStore.defaultsKey)
-        UserDefaults.standard.removeObject(forKey: "lastBookID")
+        UserDefaults.standard.removeObject(forKey: SettingsKeys.lastBookID)
         return true
     }
 
@@ -1266,8 +1266,8 @@ public enum BookDeleter {
         }
         BookLocalOnlyStore.remove(bookID: captured.bookID, defaults: defaults)
         defaults.removeObject(forKey: "verseStepChoice-\(captured.bookID.uuidString)")
-        if defaults.string(forKey: "lastBookID") == captured.bookID.uuidString {
-            defaults.removeObject(forKey: "lastBookID")
+        if defaults.string(forKey: SettingsKeys.lastBookID) == captured.bookID.uuidString {
+            defaults.removeObject(forKey: SettingsKeys.lastBookID)
         }
     }
 }

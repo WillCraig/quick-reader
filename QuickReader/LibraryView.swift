@@ -21,7 +21,7 @@ struct LibraryView: View {
     /// [a11y #36] §12 RTL import notice (plain message, not an error).
     @State private var importNotice: String?
     /// §11 duplicate behavior: "ask" (default) or "replace" (auto-replace).
-    @AppStorage("duplicateBehavior") private var duplicateBehavior = "ask"
+    @AppStorage(SettingsKeys.duplicateBehavior) private var duplicateBehavior = SettingsDefaults.duplicateBehavior
 
     /// Files waiting to enter the import pipeline (fileImporter,
     /// Open-in via `incomingURLs`, drag-and-drop). Drained one file at a
@@ -42,7 +42,7 @@ struct LibraryView: View {
     @State private var bookToRemove: Book?
     /// File currently importing, for the progress banner.
     @State private var importingFileName: String?
-    @AppStorage("defaultWPM") private var defaultWPM = 450
+    @AppStorage(SettingsKeys.defaultWPM) private var defaultWPM = SettingsDefaults.defaultWPM
     /// Books known to the running batch (§7.4): seeded from the live
     /// `@Query` list at batch start and updated on every insert, so
     /// per-file duplicate checks always run against the current
