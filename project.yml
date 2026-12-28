@@ -117,9 +117,11 @@ targets:
   # showing the last-read book + progress, tap = quickreader://resume
   # deep link to the exact position. Reads only the small snapshot the
   # app publishes to App Group "group.com.willcraig.QuickReader"
-  # (entitled on both targets; automatic signing provisions it). The
-  # shared ResumeSnapshot.swift is compiled into both targets so the
-  # writer/reader contract cannot drift.
+  # (NOT yet entitled on either target — see the entitlements comments;
+  # until the App Group capability is added to both targets in the
+  # Xcode GUI the snapshot store fails closed and the widget shows its
+  # empty state). The shared ResumeSnapshot.swift is compiled into
+  # both targets so the writer/reader contract cannot drift.
   QuickReaderWidget:
     type: app-extension
     platform: iOS

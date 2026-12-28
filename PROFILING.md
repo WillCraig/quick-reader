@@ -29,11 +29,13 @@ brief's "iPhone 17 simulator" was substituted with the booted iPhone 18
 Pro, noted here and in the PR).
 
 - `xcodebuild … build` (generic iOS Simulator): **SUCCEEDED**.
-- App unit tests (Simulator): **24 passed** — including real-font ORP
-  shaping metrics (`WordShaper`: positive widths, ORP width > 0,
-  pre+ORP ≤ total) and pure anchor-invariance geometry across a word list.
-- Package tests (macOS `swift test`): RsvpEngine **101**, EpubKit **9**,
-  PdfIngestion **10** — all pass after contract unification.
+- App unit tests (Simulator): **257 declared** (Swift Testing `@Test`
+  count, regenerated for #163 — method in [ACCEPTANCE.md](ACCEPTANCE.md)) —
+  including real-font ORP shaping metrics (`WordShaper`: positive widths,
+  ORP width > 0, pre+ORP ≤ total) and pure anchor-invariance geometry
+  across a word list.
+- Package tests (macOS `swift test`): RsvpEngine **121**, EpubKit **56**,
+  PdfIngestion **19** (same regenerated declared-test counting method).
 - Simulator smoke: app installed + launched on the booted simulator,
   Library rendered, Import present, no crash (screenshot checked).
 

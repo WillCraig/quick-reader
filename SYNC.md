@@ -10,8 +10,10 @@ a pure §9 position-conflict resolver, and a crash-safe local position file.
 - **Entitlements:** [`QuickReader/QuickReader.entitlements`](QuickReader/QuickReader.entitlements)
   declares that container under
   `com.apple.developer.icloud-container-identifiers`, enables the `CloudKit`
-  and `CloudDocuments` iCloud services, and sets `aps-environment` to
-  `development`. For book source files in iCloud Drive (issue #33) it also
+  and `CloudDocuments` iCloud services, and deliberately does **not** set
+  `aps-environment` (nothing in the app uses Push — issue #47 — so the key is
+  omitted rather than making provisioning fight automatic signing for an
+  unused capability). For book source files in iCloud Drive (issue #33) it also
   declares the **separate** `com.apple.developer.ubiquity-container-identifiers`
   key with the same `iCloud.com.willcraig.QuickReader` container — that key
   is what `url(forUbiquityContainerIdentifier:)` requires on device; the
@@ -26,10 +28,11 @@ a pure §9 position-conflict resolver, and a crash-safe local position file.
   resolves the container identifier from the entitlements above.
 - **What a signed build still needs (out of scope here — no release signing in
   this workstream):** a `DEVELOPMENT_TEAM`, the container created/provisioned in
-  the Apple Developer portal for that team, the iCloud + Push Notifications
-  capabilities on the App ID, and `aps-environment: production` for release
-  builds. Until then the app builds and runs unsigned/local-only; nothing in
-  the simulator/CI build requires an account.
+  the Apple Developer portal for that team, and the iCloud capability
+  (CloudKit + CloudDocuments) on the App ID. No Push Notifications capability
+  and no `aps-environment` are needed (nothing uses Push, #47). Until then the
+  app builds and runs unsigned/local-only; nothing in the simulator/CI build
+  requires an account.
 
 ## Launch-time container plan (local-only mode)
 
@@ -50,9 +53,10 @@ container exists. Current scaffold default is **off** in both stores, so stock
 builds stay local until the toggle is enabled and a signed build is
 provisioned (note: SPEC §9 calls iCloud “on (default)” for book files in
 iCloud Drive — flipping the default is a coordinator decision, left as-is
-here). The Settings toggle UI itself is disabled in the scaffold
-(workstream A/E territory) and was not changed by F; the launch gate already
-honors the key it will write.
+here). The Settings toggle is live: `SettingsView`'s “iCloud sync” toggle
+binds `@AppStorage("iCloudEnabled")` and mirrors changes into the synced
+`GlobalSettings` record; because the container is chosen at launch, toggling
+applies on next launch.
 
 The fallback covers container **creation** failure (simulator without
 entitlement/account, unprovisioned container, …). It cannot catch schema
@@ -91,8 +95,8 @@ same `SyncContainerPlan.cloudKitContainerIdentifier`, into
 `Documents/Books`). Inputs, in precedence order:
 
 1. **Global §11 gate off** (`iCloudEnabled` UserDefaults key — the same key
-   `SyncContainerPlan` reads; `SettingsView`'s toggle is another slice's
-   file and is currently disabled in the scaffold) → local.
+   `SyncContainerPlan` reads at launch and `SettingsView`'s live “iCloud
+   sync” toggle writes) → local.
 2. **Per-book local-only** (§11 “local-only books”) → local. The flag lives
    in `BookLocalOnlyStore` (UserDefaults key `localOnlyBookIDs`, by book
    UUID) and gates this device's writes/reads via
@@ -234,8 +238,9 @@ the book file (§9) regardless.
   creation fall-back is unit-tested with injected builders; real mirroring
   needs the portal provisioning above, then a two-device check.
 - `GlobalSettings` sync vs the launch gate: the gate reads `UserDefaults`
-  pre-container; reconciling the synced record with the key (single source
-  of truth) belongs with whoever wires the Settings UI toggle live.
+  pre-container, and the live Settings toggle mirrors key → synced record on
+  change. Reconciling the synced record back into the key on a second device
+  (single source of truth) remains open.
 - iCloud Drive book-file storage (§9) is wired by issue #33
   (`BookFileStore`, above) including local fallback, per-book/global
   local-only gating, placeholder download-on-demand, and copy-only

@@ -27,7 +27,7 @@ scripts/run_all_tests.sh            # all suites, teed logs, PASS/FAIL summary
   the verification run fell back to *iPhone 18 Pro*). Override with
   `SIM_NAME=...`; `SKIP_APP=1` runs packages only; `REGENERATE_PROJECT=1`
   runs `xcodegen generate` first.
-- Logs land in `.build/acceptance-logs/run-<timestamp>/` (gitignored).
+- Logs land in `.build/acceptance-logs/run-<random>/` (via `mktemp -d`, gitignored).
   The script exits nonzero if any suite fails.
 - Local real-book fetch (Mill, public domain): `scripts/fetch_gutenberg.sh`
   downloads into `Packages/Acceptance/FixturesLocal/` — gitignored,
@@ -37,12 +37,20 @@ scripts/run_all_tests.sh            # all suites, teed logs, PASS/FAIL summary
 
 | Suite | Tests | Covers |
 |---|---:|---|
-| `Packages/RsvpEngine` | 101 | Tokenizer/Pacing/ORP.orpIndex/Chunker/RsvpCursor/SessionPacer units |
-| `Packages/EpubKit` | 9 | EPUB3/2 parsing, footnotes, tables, index, partial import |
+| `Packages/RsvpEngine` | 121 | Tokenizer/Pacing/ORP.orpIndex/Chunker/RsvpCursor/SessionPacer units |
+| `Packages/EpubKit` | 56 | EPUB3/2 parsing, footnotes, tables, full-text index, partial import |
 | `Packages/PdfIngestion` | 19 | PDF reflow/Path B/OCR, headers, columns, emphasis, outline→chapters (hand-written outline PDF + env-guarded real-Turing check, skips without `LOCAL_TURING_PDF`), fixture-5 OCR quality (env-guarded; skips without `QR_SCANNED_FIXTURE_PDF`) |
-| `Packages/Acceptance` | 21 | This harness (below) |
-| App (`QuickReaderTests`) | 3 | SwiftData/token-contract smoke tests on simulator |
-| **Total** | **153** | |
+| `Packages/Acceptance` | 24 | This harness (below) |
+| App (`QuickReaderTests`) | 257 | Swift Testing app suites on simulator: reader core/ORP/pagination, sync + position file, reading stats, teleprompter sync, settings audit, import routes, book sheets/files, resume widget, search index, token-cache format |
+| **Total** | **477** | |
+
+Counting method (regenerated 2026-12-27, issue #163): static declaration
+counts — every XCTest `func test…()` under `Packages/*/Tests` plus every
+Swift Testing `@Test` under `QuickReaderTests/`. Env-guarded tests count
+as declared (they skip at runtime without their local fixtures), and no
+parameterized `@Test(arguments:)` declarations exist, so declaration
+count equals test-case count. README.md and PROFILING.md use this same
+method.
 
 Acceptance suite (`Packages/Acceptance/Tests/AcceptanceTests/`):
 
@@ -54,6 +62,8 @@ Acceptance suite (`Packages/Acceptance/Tests/AcceptanceTests/`):
 | `SentencePeekTests` | 6 | §4.5 prev/cur/next window incl. chapter boundaries; position Codable round-trip |
 | `PerfHarnessTests` | 2 | §14 Mac-proxy perf (cold decode to token 50,000; 10k pacing loop) |
 | `ManifestTests` | 3 | §13 `fixtures/manifest.json` schema + generator/manifest drift pin |
+| `TextAcceptanceTests` | 2 | §13 #1 TXT twin (Gutenberg header/footer strip), §13 #3 Vinge-style HTML stand-in (§7.3, #48) |
+| `MobyDickLocalTests` | 1 | Real-book EPUB3 leg, env-guarded by `QR_MOBY_EPUB3` (skips without a local pg2701 file) |
 
 ## §13 fixtures (`Packages/Acceptance/fixtures/manifest.json`)
 
@@ -127,13 +137,19 @@ entries to the in-code generators so the JSON can never silently drift.
    check (a) same word on screen, (b) stopwatch/console-timestamped
    launch-to-word time < 300 ms. Simulator timing is not a substitute.
 5. **Read on iPad, open on iPhone → position per §9 conflict rule** —
-   *Blocked-on Workstream F (SwiftData/CloudKit sync); automated substitute
-   shipped.* Automated: `BookPosition` Codable round-trips in
+   *Implemented (Workstream F) + automated; cross-device device leg manual.*
+   Automated: the full §9 rule in `QuickReaderTests/SyncTests.swift`
+   (truth table (a)/(b)/(c′) incl. the 30 s boundary, ties, symmetry, NaN;
+   crash-safe `PositionFileStore`; `BatchedPositionWriter` batching;
+   container-plan/factory local fallback — see [SYNC.md](SYNC.md)), plus
+   `BookPosition` Codable round-trips in
    `EpubAcceptanceTests`/`SentencePeekTests` (the unit that survives a
-   device switch). Manual once F lands: read ≥30 s on iPad to a noted word,
-   open on iPhone and confirm the further-and-newer rule picks that word;
-   then open briefly (<30 s session) on the other device and confirm the
-   §9 rule does not rewind it.
+   device switch). Manual remains: on signed builds with the iCloud
+   container provisioned, read ≥30 s on iPad to a noted word, open on
+   iPhone and confirm the further-and-newer rule picks that word; then
+   open briefly (<30 s session) on the other device and confirm the §9
+   rule does not rewind it. The simulator has no iCloud account, so real
+   mirroring is not simulator-verifiable.
 6. **Strip window at minimum height … resize mid-playback** — *Manual;
    blocked-on app strip UI.* Exact steps on iPad: Stage Manager strip at
    minimum height, confirm word + preview trail + controls usable; drag to
