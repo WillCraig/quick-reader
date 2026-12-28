@@ -318,6 +318,60 @@ final class ChunkAndCursorTests: XCTestCase {
         XCTAssertEqual(cursor.position, BookPosition(chapterIndex: 2, tokenIndex: 0))
     }
 
+    /// Chapters whose last chapter is empty, so a request for it has no
+    /// later non-empty chapter to fall forward to.
+    private func trailingEmptyChapters() -> [[Token]] {
+        [
+            [token("a", tokenIndex: 0), token("b", tokenIndex: 1), token("c", tokenIndex: 2)],
+            [],
+        ]
+    }
+
+    func testCursorGoToChapterEmptyTrailingChapterLandsOnPreviousLastToken() {
+        // Backward fallback (issue #143): with no later non-empty chapter,
+        // requesting the empty trailing chapter lands on the LAST token
+        // of the previous non-empty chapter — the same landing
+        // normalizedPosition/go(to:) and retreat() use — not its first.
+        var cursor = RsvpCursor(chapters: trailingEmptyChapters())
+        XCTAssertTrue(cursor.goToChapter(1))
+        XCTAssertEqual(cursor.position, BookPosition(chapterIndex: 0, tokenIndex: 2))
+        XCTAssertEqual(cursor.currentToken?.text, "c")
+        // Already at the landing position: requesting it again does not move.
+        XCTAssertFalse(cursor.goToChapter(1))
+        // Several trailing empty chapters fall back past all of them.
+        var multiEmpty = RsvpCursor(chapters: [[token("a", tokenIndex: 0), token("b", tokenIndex: 1)], [], []])
+        XCTAssertTrue(multiEmpty.goToChapter(2))
+        XCTAssertEqual(multiEmpty.position, BookPosition(chapterIndex: 0, tokenIndex: 1))
+    }
+
+    func testCursorEmptyTrailingChapterPathsAgree() {
+        // goToChapter, go(to:), init/normalizedPosition, and an
+        // out-of-range request clamped onto the empty trailing chapter
+        // must all land on the same position: the last token of the
+        // previous non-empty chapter.
+        let chapters = trailingEmptyChapters()
+        let expected = BookPosition(chapterIndex: 0, tokenIndex: 2)
+
+        var viaChapterJump = RsvpCursor(chapters: chapters)
+        XCTAssertTrue(viaChapterJump.goToChapter(1))
+
+        var viaGoTo = RsvpCursor(chapters: chapters)
+        viaGoTo.go(to: BookPosition(chapterIndex: 1, tokenIndex: 0))
+
+        var viaOutOfRange = RsvpCursor(chapters: chapters)
+        viaOutOfRange.go(to: BookPosition(chapterIndex: 99, tokenIndex: 0))
+
+        let viaInit = RsvpCursor(chapters: chapters, position: BookPosition(chapterIndex: 1, tokenIndex: 0))
+        let viaNormalized = RsvpCursor.normalizedPosition(BookPosition(chapterIndex: 1, tokenIndex: 0), in: chapters)
+
+        XCTAssertEqual(viaChapterJump.position, expected)
+        XCTAssertEqual(viaGoTo.position, expected)
+        XCTAssertEqual(viaOutOfRange.position, expected)
+        XCTAssertEqual(viaInit.position, expected)
+        XCTAssertEqual(viaNormalized, expected)
+        XCTAssertEqual(viaChapterJump.position, viaGoTo.position)
+    }
+
     func testCursorNextAndPreviousChapterSkipEmpty() {
         var cursor = RsvpCursor(chapters: sampleChapters())
         XCTAssertTrue(cursor.goToNextChapter())

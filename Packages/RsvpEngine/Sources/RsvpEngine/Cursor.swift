@@ -5,7 +5,11 @@ import Foundation
 /// it never runs past the first/last token, and it skips empty chapters.
 /// Chapter jumps land on the first token of the target chapter
 /// (`previousChapter` goes to the *previous* chapter even mid-chapter —
-/// use `go(to:)` to land mid-chapter).
+/// use `go(to:)` to land mid-chapter). The exception is the backward
+/// empty-chapter fallback (no later non-empty chapter): it lands on
+/// the *last* token of the previous non-empty chapter, matching
+/// `go(to:)`/`normalizedPosition` and `retreat()` — moving backward
+/// reaches the end of the previous chapter first. See `goToChapter(_:)`.
 public struct RsvpCursor: Equatable, Sendable {
     public let chapters: [[Token]]
     public private(set) var position: BookPosition
@@ -121,9 +125,12 @@ public struct RsvpCursor: Equatable, Sendable {
         advance(byWords: Chunker.normalizedChunkSize(chunkSize))
     }
 
-    /// Jumps to the first token of `chapterIndex` (skipping forward, then
-    /// backward, past empty chapters, so an empty requested chapter lands
-    /// on the nearest non-empty chapter instead). Returns **whether the
+    /// Jumps to the first token of `chapterIndex`. An empty requested
+    /// chapter falls back to the nearest non-empty chapter: forward to
+    /// its first token when one follows, otherwise backward to its
+    /// *last* token — the same landing `normalizedPosition`/`go(to:)`
+    /// (and `retreat()`) use, since moving backward reaches the end of
+    /// the previous chapter first. Returns **whether the
     /// position actually changed**: `false` when already at the landing
     /// position, when the index is out of range, or when no chapter has
     /// tokens — and in the empty-chapter case the landing chapter may
@@ -139,7 +146,8 @@ public struct RsvpCursor: Equatable, Sendable {
         } else if let next = nextNonEmptyChapter(after: chapterIndex) {
             position = BookPosition(chapterIndex: next, tokenIndex: 0)
         } else if let previous = previousNonEmptyChapter(before: chapterIndex) {
-            position = BookPosition(chapterIndex: previous, tokenIndex: 0)
+            // Backward fallback: last token, matching normalizedPosition.
+            position = BookPosition(chapterIndex: previous, tokenIndex: chapters[previous].count - 1)
         }
         return position != before
     }
@@ -226,6 +234,7 @@ public struct RsvpCursor: Equatable, Sendable {
         }
         // Empty chapter: prefer the next non-empty chapter's first token,
         // otherwise the previous non-empty chapter's last token.
+        // goToChapter(_:) uses the same backward landing so both agree.
         var index = chapter + 1
         while index < chapters.count {
             if !chapters[index].isEmpty {
