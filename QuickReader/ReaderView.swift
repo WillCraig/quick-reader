@@ -382,10 +382,14 @@ struct ReaderView: View {
         .task(id: resizeSettleCounter) {
             guard resizeSettleCounter > 0 else { return }
             try? await Task.sleep(for: .milliseconds(400))
-            if wasPlayingBeforeResize {
-                wasPlayingBeforeResize = false
-                if !showsPeek { isPlaying = true }
-            }
+            guard !Task.isCancelled else { return }
+            guard wasPlayingBeforeResize else { return }
+            wasPlayingBeforeResize = false
+            // #112: resume only the resize pause itself. A play/pause (or
+            // peek) during the settle window clears the flag at its call
+            // site, and !isPlaying keeps a user-started playback from
+            // being double-started here.
+            if !isPlaying, !showsPeek { isPlaying = true }
         }
         .task { await loadBook() }
         .onDisappear {
@@ -404,6 +408,7 @@ struct ReaderView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 pushToReadController.reset()
+                wasPlayingBeforeResize = false // #112: no auto-resume after backgrounding
                 if isPlaying { isPlaying = false }
                 savePosition()
             }
@@ -426,6 +431,7 @@ struct ReaderView: View {
         .onChange(of: mode) { old, new in
             if pushToReadController.isHolding {
                 pushToReadController.reset()
+                wasPlayingBeforeResize = false // #112
                 if isPlaying { isPlaying = false }
             }
             lastReaderMode = new.rawValue
@@ -441,7 +447,7 @@ struct ReaderView: View {
             if new == .teleprompter { teleStartToken = position.tokenIndex }
         }
         .onChange(of: showsPeek) { _, peek in
-            if peek { isPlaying = false }
+            if peek { wasPlayingBeforeResize = false; isPlaying = false } // #112
         }
         .onChange(of: position) { _, newPosition in
             // §5/#21: first entry into a verse/code block asks once per
@@ -449,7 +455,7 @@ struct ReaderView: View {
             guard verseChoiceStored == nil, !verseBlocks.isEmpty,
                   VerseLineStepper.verseBlock(containing: newPosition.tokenIndex, chapterIndex: newPosition.chapterIndex, in: verseBlocks) != nil
             else { return }
-            isPlaying = false
+            wasPlayingBeforeResize = false; isPlaying = false // #112
             showsVerseChoice = true
         }
         .alert("Poetry or code detected", isPresented: $showsVerseChoice) {
@@ -494,7 +500,7 @@ struct ReaderView: View {
                 isPdfPageMode: book.isPdfPageMode,
                 preloadedChapters: chapters.isEmpty ? nil : chapters
             ) { pos in
-                isPlaying = false
+                wasPlayingBeforeResize = false; isPlaying = false // #112
                 setPosition(pos)
                 highlightToken = pos.tokenIndex
             }
@@ -570,7 +576,7 @@ struct ReaderView: View {
                     onPositionChange: { token in firstVisibleToken = token },
                     onJumpToRSVP: { token in
                         setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: token))
-                        pacer.restart(); isPlaying = false; mode = .rsvp
+                        pacer.restart(); wasPlayingBeforeResize = false; isPlaying = false; mode = .rsvp // #112
                     },
                     onSelectChapter: { idx in
                         setPosition(BookPosition(chapterIndex: idx, tokenIndex: 0))
@@ -1156,6 +1162,7 @@ struct ReaderView: View {
 
     private func beginPlayback() {
         guard !isPlaying, !showsPeek, !chapters.isEmpty else { return }
+        wasPlayingBeforeResize = false // #112: user play takes ownership; cancel pending resize resume
         pacer.resume()
         // Recompute current frame under the resume ramp (§4.3).
         frameDuration = computeDuration(at: position)
@@ -1164,6 +1171,9 @@ struct ReaderView: View {
     }
 
     private func pausePlayback() {
+        // #112: a user pause always cancels a pending resize auto-resume,
+        // even when playback is already paused by the resize itself.
+        wasPlayingBeforeResize = false
         guard isPlaying else { return }
         isPlaying = false
     }
