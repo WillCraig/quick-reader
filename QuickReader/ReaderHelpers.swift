@@ -423,10 +423,12 @@ public enum ImportedFontStore {
         // path instead of returning nil; unreadable/missing files simply
         // have no PostScript name so callers fall back to the file stem.
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL)
-        guard CFArrayGetCount(descriptors) > 0,
-              let first = CFArrayGetValueAtIndex(descriptors, 0) else { return nil }
-        let descriptor = unsafeBitCast(first, to: CTFontDescriptor.self)
+        // #90: an invalid font file can yield a nil/empty descriptors
+        // array; bridge-cast to [CTFontDescriptor] (fails soft to nil)
+        // instead of CFArrayGetCount on a possibly-nil array plus an
+        // unsafeBitCast of its element.
+        guard let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
+              let descriptor = descriptors.first else { return nil }
         guard let name = CTFontDescriptorCopyAttribute(descriptor, kCTFontPostScriptNameKey) as? String else { return nil }
         return name.isEmpty ? nil : name
     }

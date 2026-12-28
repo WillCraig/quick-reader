@@ -194,4 +194,17 @@ struct ImportedFontStoreTests {
         let url = URL(fileURLWithPath: "/nonexistent-dir/MyFont.ttf")
         #expect(ImportedFontStore.pickerTag(for: url) == "MyFont")
     }
+
+    // #90: an existing but invalid font file must not crash
+    // postScriptName (nil/empty CoreText descriptors); it simply has
+    // no PostScript name and the picker tag falls back to the stem.
+    @Test("Invalid font file yields no PostScript name, no crash (#90)")
+    func invalidFontFile() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qr-not-a-font-\(UUID().uuidString).ttf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("this is not a font file".utf8).write(to: url)
+        #expect(ImportedFontStore.postScriptName(for: url) == nil)
+        #expect(ImportedFontStore.pickerTag(for: url) == url.deletingPathExtension().lastPathComponent)
+    }
 }

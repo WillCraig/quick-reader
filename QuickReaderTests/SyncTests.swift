@@ -557,6 +557,30 @@ struct ModelContainerFactoryTests {
         #expect(made.effectiveKind == .inMemory)
         #expect(inMemoryCalls.value == 1)
     }
+
+    // #90: launch resolution must never trap — primary failure falls
+    // back, and double failure resolves to nil (the app's launch-error
+    // screen) instead of the old force-try crash.
+    @Test("Launch: primary failure falls back to the in-memory container")
+    @MainActor
+    func launchPrimaryFailureFallsBack() throws {
+        let made = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: made.storeURL) }
+        let resolved = QuickReaderApp.resolveLaunchContainer(
+            makePrimary: { throw StubBuilderError() },
+            makeFallback: { made.container }
+        )
+        #expect(resolved === made.container)
+    }
+
+    @Test("Launch: double failure resolves to nil, no crash (#90)")
+    func launchDoubleFailureIsNil() {
+        let resolved = QuickReaderApp.resolveLaunchContainer(
+            makePrimary: { throw StubBuilderError() },
+            makeFallback: { throw StubBuilderError() }
+        )
+        #expect(resolved == nil)
+    }
 }
 
 // MARK: - Restore-path wiring (SPEC §9 resolver on book-open, §4.6 periodic)

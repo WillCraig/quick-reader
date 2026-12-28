@@ -197,6 +197,10 @@ enum WordShaper {
     /// Rasterizes one shaped line into a bitmap at the display scale
     /// (top-left origin, baseline inset by descent+leading so the
     /// bitmap matches the metrics layout positions by).
+    /// #90: never traps when rasterization fails (e.g. `makeImage()`
+    /// returning nil under memory pressure) — falls back to a
+    /// transparent image at the word's pixel size so layout stays
+    /// sane and the word simply draws blank for that frame.
     static func render(line: CTLine, width: CGFloat, height: CGFloat, descent: CGFloat, leading: CGFloat, contentsScale: CGFloat) -> CGImage {
         let scale = max(contentsScale, 1)
         let pixelWidth = max(1, Int((width * scale).rounded(.up)))
@@ -207,19 +211,44 @@ enum WordShaper {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else {
-            // Unreachable in practice; a transparent 1x1 keeps layout sane.
-            let tiny = CGContext(
-                data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-            return tiny.makeImage()!
+            return transparentImage(width: 1, height: 1)
         }
         context.scaleBy(x: scale, y: scale)
         // Default y-up context: baseline sits descent+leading above
         // the bottom edge, ascent rises toward the top (leading last).
         context.translateBy(x: 0, y: descent + leading)
         CTLineDraw(line, context)
-        return context.makeImage()!
+        return context.makeImage() ?? transparentImage(width: pixelWidth, height: pixelHeight)
+    }
+
+    /// Transparent bitmap fallback for a failed word raster (#90).
+    /// Tries the requested size, then 1×1, then a UIKit renderer; a
+    /// 1×1 allocation failing after all three means the process is
+    /// being jetsammed regardless — CGImage has no non-failable
+    /// constructor, so that unreachable bottom traps with a message
+    /// instead of a bare force-unwrap.
+    private static func transparentImage(width: Int, height: Int) -> CGImage {
+        let w = max(1, width), h = max(1, height)
+        if let context = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+           let image = context.makeImage() {
+            return image
+        }
+        if w != 1 || h != 1,
+           let context = CGContext(
+               data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
+               space: CGColorSpaceCreateDeviceRGB(),
+               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+           let image = context.makeImage() {
+            return image
+        }
+        let rendered = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }
+        if let image = rendered.cgImage {
+            return image
+        }
+        preconditionFailure("RsvpStripView: could not allocate a transparent fallback image (#90)")
     }
 }
 

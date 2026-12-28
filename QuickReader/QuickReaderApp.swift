@@ -1,6 +1,9 @@
 import SwiftUI
 import RsvpEngine
 import SwiftData
+import os
+
+private let launchLogger = Logger(subsystem: "com.willcraig.QuickReader", category: "launch")
 
 /// App entry (SPEC §2, §3, §15): SwiftUI shell, window-size adaptive.
 ///
@@ -18,7 +21,10 @@ struct QuickReaderApp: App {
     /// iCloud gate is on, local-only otherwise, in-memory for previews/tests.
     /// CloudKit creation failure falls back to local-only; see
     /// `SyncContainerPlan` / `ModelContainerFactory` and SYNC.md.
-    let modelContainer: ModelContainer
+    /// Nil only when even the last-resort in-memory store failed to
+    /// build (#90): `body` then shows a launch-error screen instead of
+    /// trapping — a store failure must never crash launch.
+    let modelContainer: ModelContainer?
 
     init() {
         // --- fonts-themes #30 delimited hook: imported fonts ---
@@ -26,18 +32,43 @@ struct QuickReaderApp: App {
         // Fonts directory so picker choices survive relaunch (§10).
         _ = ImportedFontStore.registerAllImportedFonts()
         // --- End fonts-themes #30 delimited hook ---
+        modelContainer = Self.resolveLaunchContainer()
+    }
+
+    /// Launch container resolution (#90): primary launch store, then
+    /// the last-resort in-memory store (previews/tests path), else nil
+    /// after logging both errors. Builders are injectable so the
+    /// double-failure path is testable without breaking the real store.
+    static func resolveLaunchContainer(
+        makePrimary: () throws -> ModelContainer = { try ModelContainerFactory.makeForLaunch().container },
+        makeFallback: () throws -> ModelContainer = { try QuickReaderModelContainer.make(inMemoryOnly: true) }
+    ) -> ModelContainer? {
         do {
-            modelContainer = try ModelContainerFactory.makeForLaunch().container
+            return try makePrimary()
         } catch {
-            // Last-resort in-memory store so the shell still launches (previews/tests path).
-            modelContainer = try! QuickReaderModelContainer.make(inMemoryOnly: true)
+            launchLogger.error("Launch container failed, trying in-memory fallback: \(error.localizedDescription, privacy: .public)")
+            do {
+                return try makeFallback()
+            } catch {
+                launchLogger.error("In-memory fallback container also failed: \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
         }
     }
 
     var body: some Scene {
         WindowGroup {
-            RootView()
-                .modelContainer(modelContainer)
+            if let modelContainer {
+                RootView()
+                    .modelContainer(modelContainer)
+            } else {
+                // #90: surface the launch failure instead of crashing.
+                ContentUnavailableView(
+                    "Couldn't open your library",
+                    systemImage: "exclamationmark.triangle",
+                    description: Text("Quick Reader couldn't create its local store. Relaunch the app; if this keeps happening, reinstall it — your book files are not affected.")
+                )
+            }
         }
     }
 }
