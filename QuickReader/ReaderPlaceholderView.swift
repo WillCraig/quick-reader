@@ -41,8 +41,8 @@ struct ReaderPlaceholderView: View {
                 .multilineTextAlignment(.center)
 
             Text(onMakeReadable != nil
-                ? "This scanned PDF needs OCR before it can be read in the strip. OCR is manual only (§7.2)."
-                : "Import a book in the Library (full-height window) and it will open here in the strip (§2).")
+                ? "This scanned PDF needs OCR before it can be read in the strip. OCR is manual only."
+                : "Import a book in the Library (full-height window) and it will open here in the strip.")
                 .font(.footnote)
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)

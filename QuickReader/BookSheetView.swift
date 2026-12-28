@@ -22,6 +22,9 @@ struct BookSheetView: View {
     @State private var showsCreateBookmark = false
     @State private var editingHighlight: Highlight?
     @State private var editingBookmark: Bookmark?
+    /// #93: failed saves on user-initiated paths (navigate, delete,
+    /// note/label/cover edits) are shown instead of silently lost.
+    @State private var saveErrorMessage: String?
 
     var body: some View {
         List {
@@ -56,7 +59,7 @@ struct BookSheetView: View {
                 Section("Scanned PDF") {
                     Text(book.ingestionDescription ?? "Scanned — page view, OCR not run")
                         .font(.subheadline).foregroundStyle(.secondary)
-                    Text("RSVP is unavailable until OCR runs. Open the book and tap “Make readable” — OCR is manual only (SPEC §7.2).")
+                    Text("RSVP is unavailable until OCR runs. Open the book and tap “Make readable” — OCR is manual only.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } else if let description = book.ingestionDescription {
@@ -153,7 +156,7 @@ struct BookSheetView: View {
 
             Section("Chapters") {
                 if (book.chapters ?? []).isEmpty {
-                    Text("No chapter list yet — TOC arrives with ingestion (SPEC §7).")
+                    Text("No chapter list was found for this book.")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach((book.chapters ?? []).sorted { $0.chapterIndex < $1.chapterIndex }, id: \.id) { chapter in
@@ -225,7 +228,7 @@ struct BookSheetView: View {
                 }
                 .accessibilityHint("Bookmarks your saved place") // [a11y #36]
                 if book.isPdfPageMode {
-                    Text("Highlights and bookmarks need a readable text stream — tap “Make readable” in the book first (SPEC §7.2).")
+                    Text("Highlights and bookmarks need readable text — tap “Make readable” in the book first.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -234,6 +237,14 @@ struct BookSheetView: View {
         }
         .navigationTitle("Book")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("Couldn't save", isPresented: Binding(
+            get: { saveErrorMessage != nil },
+            set: { if !$0 { saveErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { saveErrorMessage = nil }
+        } message: {
+            Text(saveErrorMessage ?? "")
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Edit") { showsMetadataEditor = true }
@@ -257,7 +268,7 @@ struct BookSheetView: View {
         .sheet(isPresented: $showsCoverPicker) {
             BookCoverImagePickerView(book: book) { preparedCoverData in
                 book.coverData = preparedCoverData
-                try? modelContext.save()
+                return modelContext.saveOrLog("save cover from book images")
             }
         }
         .sheet(isPresented: $showsCreateHighlight) {
@@ -269,21 +280,21 @@ struct BookSheetView: View {
         .sheet(item: $editingHighlight) { highlight in
             NoteEditorView(
                 title: "Highlight Note",
-                prompt: "Saved with the highlight and synced (§9). Empty clears the note.",
+                prompt: "Saved with the highlight and synced. Empty clears the note.",
                 initialText: highlight.note ?? ""
             ) { newNote in
                 highlight.note = newNote
-                try? modelContext.save()
+                return modelContext.saveOrLog("save highlight note")
             }
         }
         .sheet(item: $editingBookmark) { bookmark in
             NoteEditorView(
                 title: "Bookmark Label",
-                prompt: "Saved with the bookmark and synced (§9). Empty clears the label.",
+                prompt: "Saved with the bookmark and synced. Empty clears the label.",
                 initialText: bookmark.label ?? ""
             ) { newLabel in
                 bookmark.label = newLabel
-                try? modelContext.save()
+                return modelContext.saveOrLog("save bookmark label")
             }
         }
     }
@@ -330,18 +341,27 @@ struct BookSheetView: View {
         record.chapterIndex = position.chapterIndex
         record.tokenIndex = position.tokenIndex
         record.updatedAt = Date()
-        try? modelContext.save()
-        showsReader = true
+        if modelContext.saveOrLog("save jump target") {
+            showsReader = true
+        } else {
+            saveErrorMessage = "Your place couldn't be saved, so the reader wasn't opened. Please try again."
+        }
     }
 
     private func deleteHighlight(_ highlight: Highlight) {
         modelContext.delete(highlight)
-        try? modelContext.save()
+        if !modelContext.saveOrLog("delete highlight") {
+            modelContext.rollback()
+            saveErrorMessage = "The highlight couldn't be deleted because your changes couldn't be saved. Please try again."
+        }
     }
 
     private func deleteBookmark(_ bookmark: Bookmark) {
         modelContext.delete(bookmark)
-        try? modelContext.save()
+        if !modelContext.saveOrLog("delete bookmark") {
+            modelContext.rollback()
+            saveErrorMessage = "The bookmark couldn't be deleted because your changes couldn't be saved. Please try again."
+        }
     }
 
     @ViewBuilder
@@ -492,7 +512,9 @@ enum CoverImagePickerLogic {
 /// Details (stages the cover until Save, like the photo path).
 struct BookCoverImagePickerView: View {
     let book: Book
-    var onPick: (Data) -> Void
+    /// Returns whether the pick was accepted/saved; the picker only
+    /// dismisses on success (#93), so a failed save stays visible.
+    var onPick: (Data) -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @State private var archive: EpubImageArchive?
@@ -646,8 +668,11 @@ struct BookCoverImagePickerView: View {
             }.value
             applyingHref = nil
             if let data, let prepared = CoverImagePickerLogic.preparedCoverData(from: data) {
-                onPick(prepared)
-                dismiss()
+                if onPick(prepared) {
+                    dismiss()
+                } else {
+                    applyFailed = true
+                }
             } else {
                 applyFailed = true
             }

@@ -287,6 +287,8 @@ struct BookMetadataEditorView: View {
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var pendingCoverData: Data?
     @State private var coverChanged = false
+    /// #93: shown (and the sheet stays open) when a save fails.
+    @State private var saveErrorMessage: String?
     // #27 remainder: cover-from-book-images picker (EPUB only).
     @State private var showsBookImagePicker = false
 
@@ -345,7 +347,7 @@ struct BookMetadataEditorView: View {
                     Text("Cover")
                 } footer: {
                     if book.format == .epub {
-                        Text("Or pick a cover from images already inside the book (SPEC §7.5).")
+                        Text("Or pick a cover from images already inside the book.")
                     } else {
                         Text("Photo covers only for PDF books.")
                     }
@@ -353,6 +355,14 @@ struct BookMetadataEditorView: View {
             }
             .navigationTitle("Edit Details")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("Couldn't save", isPresented: Binding(
+                get: { saveErrorMessage != nil },
+                set: { if !$0 { saveErrorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { saveErrorMessage = nil }
+            } message: {
+                Text(saveErrorMessage ?? "")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -376,8 +386,10 @@ struct BookMetadataEditorView: View {
             // it lands on the book only when Save runs (save() below).
             .sheet(isPresented: $showsBookImagePicker) {
                 BookCoverImagePickerView(book: book) { prepared in
+                    // Staged only (lands on Save) — nothing to save yet.
                     pendingCoverData = prepared
                     coverChanged = true
+                    return true
                 }
             }
         }
@@ -386,8 +398,11 @@ struct BookMetadataEditorView: View {
     private func save() {
         draft.apply(to: book)
         if coverChanged { book.coverData = pendingCoverData }
-        try? modelContext.save()
-        dismiss()
+        if modelContext.saveOrLog("save book details") {
+            dismiss()
+        } else {
+            saveErrorMessage = "Your changes couldn't be saved. Please try again."
+        }
     }
 }
 
@@ -402,6 +417,8 @@ struct CreateHighlightView: View {
     @State private var finishedLoading = false
     @State private var manualText = ""
     @State private var note = ""
+    /// #93: shown (and the sheet stays open) when a save fails.
+    @State private var saveErrorMessage: String?
 
     private var position: BookPosition { book.bookPosition }
 
@@ -456,6 +473,14 @@ struct CreateHighlightView: View {
             }
             .navigationTitle("Highlight Here")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("Couldn't save", isPresented: Binding(
+                get: { saveErrorMessage != nil },
+                set: { if !$0 { saveErrorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { saveErrorMessage = nil }
+            } message: {
+                Text(saveErrorMessage ?? "")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -509,8 +534,11 @@ struct CreateHighlightView: View {
         }
         highlight.book = book
         modelContext.insert(highlight)
-        try? modelContext.save()
-        dismiss()
+        if modelContext.saveOrLog("save highlight") {
+            dismiss()
+        } else {
+            saveErrorMessage = "The highlight couldn't be saved. Please try again."
+        }
     }
 }
 
@@ -520,6 +548,8 @@ struct CreateBookmarkView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var label = ""
+    /// #93: shown (and the sheet stays open) when a save fails.
+    @State private var saveErrorMessage: String?
 
     private var position: BookPosition { book.bookPosition }
 
@@ -537,6 +567,14 @@ struct CreateBookmarkView: View {
             }
             .navigationTitle("Bookmark Here")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("Couldn't save", isPresented: Binding(
+                get: { saveErrorMessage != nil },
+                set: { if !$0 { saveErrorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { saveErrorMessage = nil }
+            } message: {
+                Text(saveErrorMessage ?? "")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -557,8 +595,11 @@ struct CreateBookmarkView: View {
         let bookmark = AnnotationFactory.makeBookmark(at: position, label: label)
         bookmark.book = book
         modelContext.insert(bookmark)
-        try? modelContext.save()
-        dismiss()
+        if modelContext.saveOrLog("save bookmark") {
+            dismiss()
+        } else {
+            saveErrorMessage = "The bookmark couldn't be saved. Please try again."
+        }
     }
 }
 
@@ -569,9 +610,11 @@ struct NoteEditorView: View {
     let prompt: String
     @Environment(\.dismiss) private var dismiss
     @State private var text: String
-    var onSave: (String?) -> Void
+    /// Returns whether the edit saved; the sheet only dismisses on
+    /// success (#93), so a failed save stays visible for a retry.
+    var onSave: (String?) -> Bool
 
-    init(title: String, prompt: String, initialText: String, onSave: @escaping (String?) -> Void) {
+    init(title: String, prompt: String, initialText: String, onSave: @escaping (String?) -> Bool) {
         self.title = title
         self.prompt = prompt
         _text = State(initialValue: initialText)
@@ -595,8 +638,9 @@ struct NoteEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        onSave(AnnotationFactory.normalizedNote(text))
-                        dismiss()
+                        if onSave(AnnotationFactory.normalizedNote(text)) {
+                            dismiss()
+                        }
                     }
                 }
             }

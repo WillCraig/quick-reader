@@ -135,7 +135,7 @@ public enum PacingSettings {
         let record = existing ?? GlobalSettings()
         if existing == nil { context.insert(record) }
         record.pacingConfigJSON = encode(config)
-        try? context.save()
+        context.saveOrLog("mirror pacing to GlobalSettings")
     }
 
     // MARK: - UserDefaults probing (unset ≠ stored 0/false)

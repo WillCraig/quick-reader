@@ -36,6 +36,8 @@ struct PerBookSettingsView: View {
     @State private var stripFontSize: Double?
     @State private var pacingJSON: String?
     @State private var showsPacingEditor = false
+    /// #93: shown (and the sheet stays open) when Done can't save.
+    @State private var saveErrorMessage: String?
 
     init(book: Book) {
         self.book = book
@@ -66,7 +68,7 @@ struct PerBookSettingsView: View {
                 }
                 Text(perBookSpeedMemory
                     ? "Global default is \(globalDefaultWPM) wpm. Changes while reading also land here when per-book speed memory is on."
-                    : "Per-book speed memory is off in Settings (§11), so a stored override speed is not used.")
+                    : "Per-book speed memory is off in Settings, so a stored override speed is not used.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -98,14 +100,14 @@ struct PerBookSettingsView: View {
                 if pacingJSON != nil {
                     if let config = PacingSettings.decode(pacingJSON) {
                         Text(config.smartPacing
-                            ? "Smart Pacing on\(config.rampInEnabled ? ", ramp-in on" : "") — custom multipliers (§4.3)."
+                            ? "Smart Pacing on\(config.rampInEnabled ? ", ramp-in on" : "") — custom multipliers."
                             : "Smart Pacing off for this book (metronome).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Button("Edit pacing for this book…") { showsPacingEditor = true }
                 }
-                Text("Off = the global Advanced Pacing values from Settings (§4.3/§23).")
+                Text("Off = the global Advanced Pacing values from Settings.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -175,14 +177,25 @@ struct PerBookSettingsView: View {
         }
         .navigationTitle("Book Settings")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("Couldn't save", isPresented: Binding(
+            get: { saveErrorMessage != nil },
+            set: { if !$0 { saveErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { saveErrorMessage = nil }
+        } message: {
+            Text(saveErrorMessage ?? "")
+        }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { dismiss() }
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Done") {
-                    apply()
-                    dismiss()
+                    if apply() {
+                        dismiss()
+                    } else {
+                        saveErrorMessage = "Your settings couldn't be saved. Please try again."
+                    }
                 }
             }
         }
@@ -193,12 +206,13 @@ struct PerBookSettingsView: View {
 
     /// Writes the override state onto the book's `BookSettings` (created
     /// only when something is actually overridden). All-nil clears every
-    /// field back to "use global".
-    private func apply() {
+    /// field back to "use global". Returns whether the save succeeded
+    /// (#93; `true` when there was nothing to write).
+    private func apply() -> Bool {
         let hasOverrides = overrideWPM != nil || chunkSize != nil || trailLength != nil
             || pageTheme != nil || stripTheme != nil || pageFontSize != nil
             || stripFontSize != nil || pacingJSON != nil
-        guard hasOverrides || book.settings != nil else { return }
+        guard hasOverrides || book.settings != nil else { return true }
         let settings = book.settings ?? {
             let created = BookSettings()
             created.book = book
@@ -214,7 +228,7 @@ struct PerBookSettingsView: View {
         settings.pageFontSize = pageFontSize
         settings.stripFontSize = stripFontSize
         settings.pacingConfigJSON = pacingJSON
-        try? modelContext.save()
+        return modelContext.saveOrLog("save per-book settings")
     }
 
     // MARK: - Bindings (override toggles seed from the current global value)

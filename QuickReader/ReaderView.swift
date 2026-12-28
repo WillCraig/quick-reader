@@ -115,6 +115,15 @@ struct ReaderView: View {
     }
     @State private var counters = SessionCounters()
     private var playingSeconds: Double { counters.playingSeconds }
+    /// #117: pending debounced persists for the speed slider/stepper and
+    /// pinch font-size ticks. Held in a reference box (like the session
+    /// counters) so scheduling a save never invalidates the view body.
+    private final class DebouncedSaveBox {
+        var task: Task<Void, Never>?
+        func cancel() { task?.cancel(); task = nil }
+    }
+    @State private var wpmSaveBox = DebouncedSaveBox()
+    @State private var stripFontSaveBox = DebouncedSaveBox()
     /// §9 crash-safe local position file, batched writes (§4.6). Owned here
     /// so the pause path flushes it and `advanceFrame` schedules periodic
     /// writes through the same writer.
@@ -382,6 +391,10 @@ struct ReaderView: View {
         .task { await loadBook() }
         .onDisappear {
             // [stats #32] Flush even mid-play (isPlaying may still be true here).
+            // Pending debounced speed/font saves are moot: savePosition()
+            // below saves the whole context, override values included.
+            wpmSaveBox.cancel()
+            stripFontSaveBox.cancel()
             pushToReadController.reset()
             _ = statsRecorder.flush(book: book, context: modelContext,
                                     currentWords: wordsThisSession, currentSeconds: playingSeconds,
@@ -525,7 +538,7 @@ struct ReaderView: View {
     private var modePane: some View {
         if chapters.isEmpty {
             ContentUnavailableView("No readable text yet", systemImage: "doc.text.magnifyingglass",
-                                   description: Text("This book has no token stream. Re-import it, or use “Make readable” for scanned PDFs (SPEC §7.2)."))
+                                   description: Text("This book has no readable text yet. Re-import it, or use “Make readable” for scanned PDFs."))
         } else {
             switch mode {
             case .rsvp:
@@ -580,7 +593,10 @@ struct ReaderView: View {
                     startTokenIndex: teleStartToken,
                     wpm: pacer.wpm,
                     fontSize: CGFloat(effectivePageFontSize) + 4,
-                    onPositionApprox: { pos in setPosition(pos) }
+                    onPositionApprox: { pos in setPosition(pos) },
+                    // #107: stable book/cache id for the teleprompter's
+                    // cheap rebuild signature (changes on rebuild/OCR).
+                    signatureHint: "\(book.id.uuidString)|\(book.tokenCacheFileName ?? "")"
                 )
                 .id("tele-\(position.chapterIndex)-\(teleStartToken)")
             }
@@ -621,7 +637,7 @@ struct ReaderView: View {
             },
             onPinchFont: { delta in
                 let next = min(72, max(16, CGFloat(effectiveStripFontSize) * delta))
-                setStripFontSize(next)
+                setStripFontSize(next, persistDebounced: true)
             },
             onShowControls: {
                 showsControls = true
@@ -772,7 +788,7 @@ struct ReaderView: View {
                 .accessibilityHidden(true) // [a11y #36] decorative; the slider names the value
             Slider(value: Binding(
                 get: { Double(pacer.wpm) },
-                set: { setWpm(Int($0), flash: false) }
+                set: { setWpm(Int($0), flash: false, persistDebounced: true) }
             ), in: 100...1000, step: 10)
             .accessibilityLabel("Speed") // [a11y #36]
             .accessibilityValue("\(pacer.wpm) words per minute")
@@ -784,7 +800,7 @@ struct ReaderView: View {
                 .accessibilityHidden(true) // [a11y #36] slider value announces it
             // [a11y #36] Touch-only duplicate of the slider above;
             // hidden from VoiceOver so speed is one adjustable element.
-            Stepper("", value: Binding(get: { pacer.wpm }, set: { setWpm($0) }),
+            Stepper("", value: Binding(get: { pacer.wpm }, set: { setWpm($0, persistDebounced: true) }),
                     in: 100...1000, step: 10)
                 .labelsHidden()
                 .accessibilityHidden(true)
@@ -862,9 +878,18 @@ struct ReaderView: View {
                 let prepared = try await BookImporter().rebuild(sourceFileName: source)
                 BookImporter.scheduleSearchIndexPersist(for: prepared)
                 apply(cache: prepared.tokenCache())
+                // #96: point the record at the new cache, re-sync the
+                // chapter records from the prepared book, save, and only
+                // then delete the superseded cache + its search index.
+                let previousTokenCacheFileName = book.tokenCacheFileName
                 book.tokenCacheFileName = prepared.tokenCacheFileName
                 book.fileHash = prepared.fileHash
-                try? modelContext.save()
+                book.syncChapterRecords(from: prepared)
+                if modelContext.saveOrLog("save rebuilt token cache"),
+                   previousTokenCacheFileName != prepared.tokenCacheFileName {
+                    BookImporter.removeTokenCacheFiles(
+                        tokenCacheFileName: previousTokenCacheFileName)
+                }
                 loaded = true
                 return
             } catch {
@@ -973,14 +998,17 @@ struct ReaderView: View {
             book.isPdfPageMode = false
             book.isOCR = true
             book.ingestionDescription = prepared.ingestionDescription
+            // #96: capture the superseded cache before overwriting, then
+            // delete it (+ its index) once the new record has saved.
+            let previousTokenCacheFileName = book.tokenCacheFileName
             book.tokenCacheFileName = prepared.tokenCacheFileName
-            book.wordCount = prepared.wordCount
-            book.chapterCount = prepared.chapters.count
-            book.chapters = prepared.chapters.enumerated().map {
-                ChapterInfoRecord(chapterIndex: $0.offset, title: $0.element.title, tokenCount: $0.element.tokens.count)
-            }
+            book.syncChapterRecords(from: prepared)
             book.position = PositionRecord(chapterIndex: 0, tokenIndex: 0)
-            try? modelContext.save()
+            if modelContext.saveOrLog("save OCR text"),
+               previousTokenCacheFileName != prepared.tokenCacheFileName {
+                BookImporter.removeTokenCacheFiles(
+                    tokenCacheFileName: previousTokenCacheFileName)
+            }
             BookImporter.scheduleSearchIndexPersist(for: prepared)
             apply(cache: prepared.tokenCache())
         } catch {
@@ -1151,16 +1179,38 @@ struct ReaderView: View {
         showsPeek = true
     }
 
-    private func setWpm(_ value: Int, flash: Bool = true) {
+    /// Applies a speed change. Discrete actions (swipe, keyboard) persist
+    /// immediately; continuous ones (slider ticks, stepper presses — #117)
+    /// only update in memory and debounce the SwiftData save, so a drag
+    /// across the slider no longer saves (and mirrors to CloudKit) per tick.
+    /// The pending value is also flushed by the next `savePosition()`
+    /// (pause/background/disappear), which saves the whole context.
+    private func setWpm(_ value: Int, flash: Bool = true, persistDebounced: Bool = false) {
         let snapped = Pacing.snappedWpm(value)
         pacer.wpm = snapped
         // §11 per-book speed memory: persist the chosen speed on this book
         // (and only then — the toggle off means global default always wins).
         if perBookSpeedMemory {
             ensureBookSettings().overrideWPM = snapped
-            try? modelContext.save()
+            if persistDebounced {
+                scheduleWpmSave()
+            } else {
+                _ = modelContext.saveOrLog("save reading speed")
+            }
         }
         if flash { flashSpeed(snapped) }
+    }
+
+    /// #117: (re)arms the debounced speed save; each new tick cancels the
+    /// previous timer, so only the settled value is written.
+    private func scheduleWpmSave() {
+        wpmSaveBox.cancel()
+        wpmSaveBox.task = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled, perBookSpeedMemory else { return }
+            ensureBookSettings().overrideWPM = pacer.wpm
+            _ = modelContext.saveOrLog("save reading speed")
+        }
     }
 
     /// The book's settings record, created on first write (§29).
@@ -1174,12 +1224,23 @@ struct ReaderView: View {
     }
 
     /// Pinch / ⌘± strip size (§4.4): writes the per-book override when one
-    /// is in effect, otherwise the global strip size as before.
-    private func setStripFontSize(_ points: CGFloat) {
+    /// is in effect, otherwise the global strip size as before. Pinch is a
+    /// continuous gesture, so its writes debounce like the speed slider
+    /// (#117); ⌘± keyboard steps persist immediately.
+    private func setStripFontSize(_ points: CGFloat, persistDebounced: Bool = false) {
         let value = Double(points.rounded())
         if book.settings?.stripFontSize != nil {
             ensureBookSettings().stripFontSize = value
-            try? modelContext.save()
+            if persistDebounced {
+                stripFontSaveBox.cancel()
+                stripFontSaveBox.task = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(600))
+                    guard !Task.isCancelled else { return }
+                    _ = modelContext.saveOrLog("save strip font size")
+                }
+            } else {
+                _ = modelContext.saveOrLog("save strip font size")
+            }
         } else {
             stripFontSize = value
         }
@@ -1237,7 +1298,7 @@ struct ReaderView: View {
                                     currentWords: wordsThisSession, currentSeconds: playingSeconds,
                                     endPosition: position)
         }
-        try? modelContext.save()
+        modelContext.saveOrLog("save reading position")
         // §9/§4.6: every save (pause, disappear, background, finish —
         // plus the periodic task above) also writes the crash-safe local
         // position file, flushed immediately so no batch window loses it.
@@ -1395,8 +1456,8 @@ struct PdfPagePane: View {
                 }
             }
             .buttonStyle(.borderedProminent)
-            .accessibilityHint("Runs on-device OCR to make this PDF readable as text (SPEC §7.2)") // [a11y #36]
-            Text("OCR runs on-device only when you tap — never automatically (SPEC §7.2).")
+            .accessibilityHint("Runs on-device OCR to make this PDF readable as text") // [a11y #36]
+            Text("OCR runs on-device only when you tap — never automatically.")
                 .font(.caption2).foregroundStyle(.tertiary)
         }
         .task(id: pageIndex) { await loadPage() }

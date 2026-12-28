@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import SwiftData
 import RsvpEngine
 
@@ -318,6 +319,33 @@ public final class ReadingSession {
     }
 }
 
+// MARK: - Centralized save (#93)
+
+extension ModelContext {
+    /// Saves the context, logging any failure instead of swallowing it
+    /// with `try?`. Returns whether the save succeeded so user-initiated
+    /// paths can surface the failure (keep the editor open, show an
+    /// alert) instead of dismissing as if the change had persisted.
+    /// Periodic/background saves (position writes) rely on the log: there
+    /// is no useful UI to present while the reader is pausing or leaving.
+    @discardableResult
+    public func saveOrLog(_ operation: String) -> Bool {
+        do {
+            try save()
+            return true
+        } catch {
+            Logger.persistence.error(
+                "SwiftData save failed (\(operation, privacy: .public)): \(error.localizedDescription, privacy: .public)"
+            )
+            return false
+        }
+    }
+}
+
+private extension Logger {
+    static let persistence = Logger(subsystem: "com.willcraig.QuickReader", category: "persistence")
+}
+
 // MARK: - Container
 
 public enum QuickReaderModelContainer {
@@ -386,7 +414,7 @@ enum PreviewSample {
         wanted.chapterCount = 1
         context.insert(wanted)
 
-        try? context.save()
+        context.saveOrLog("preview sample data")
         return container
     }
 }

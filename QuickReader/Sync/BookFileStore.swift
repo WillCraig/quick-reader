@@ -135,6 +135,12 @@ public enum BookLocalOnlyStore {
         if localOnly { ids.append(bookID.uuidString) }
         defaults.set(ids, forKey: defaultsKey)
     }
+
+    /// Drops a book's registry entry (book deleted — #95). Removing an
+    /// unregistered id is a no-op.
+    public static func remove(bookID: UUID, defaults: UserDefaults = .standard) {
+        setLocalOnly(false, bookID: bookID, defaults: defaults)
+    }
 }
 
 // MARK: - Ubiquity download state (placeholder → downloaded, §9)

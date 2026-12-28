@@ -34,7 +34,7 @@ struct ReadingStatsView: View {
                 ContentUnavailableView {
                     Label("No reading sessions yet", systemImage: "chart.bar")
                 } description: {
-                    Text("Play a book in the RSVP strip and your words, time, and average speed will be recorded here (SPEC §8).")
+                    Text("Play a book in the RSVP strip and your words, time, and average speed will be recorded here.")
                 }
             } else {
                 List {

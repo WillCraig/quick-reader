@@ -15,6 +15,9 @@ struct LibraryView: View {
     @State private var showsImporter = false
     @State private var isImporting = false
     @State private var importError: String?
+    /// #93: a failed SwiftData save on a user-initiated path (import
+    /// insert, book removal) — surfaced instead of silently lost.
+    @State private var saveErrorMessage: String?
     /// [a11y #36] §12 RTL import notice (plain message, not an error).
     @State private var importNotice: String?
     /// §11 duplicate behavior: "ask" (default) or "replace" (auto-replace).
@@ -213,6 +216,14 @@ struct LibraryView: View {
         } message: {
             Text(importError ?? "")
         }
+        .alert("Couldn't save", isPresented: Binding(
+            get: { saveErrorMessage != nil },
+            set: { if !$0 { saveErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { saveErrorMessage = nil }
+        } message: {
+            Text(saveErrorMessage ?? "")
+        }
         // [a11y #36] §12: an RTL book imports fine and opens in Full Page;
         // say so plainly at import instead of failing or staying silent.
         .alert("Right-to-left book imported", isPresented: Binding(
@@ -292,10 +303,17 @@ struct LibraryView: View {
 
     @MainActor
     private func removeBook(_ book: Book) {
-        modelContext.delete(book)
-        try? modelContext.save()
-        bookToRemove = nil
-        purgeOrphanedBookFiles()
+        // #95: one shared routine — record + source/cache/index in both
+        // storage locations, position file, widget snapshot and
+        // per-book defaults. On a failed save the deletion is rolled
+        // back and the failure is shown (#93) instead of silently kept.
+        if BookDeleter.delete(book, in: modelContext) {
+            bookToRemove = nil
+            purgeOrphanedBookFiles()
+        } else {
+            bookToRemove = nil
+            saveErrorMessage = "“\(book.title)” couldn't be removed because your library changes couldn't be saved. Please try again."
+        }
     }
 
     private var promptAlertTitle: String {
@@ -310,9 +328,9 @@ struct LibraryView: View {
         switch prompt.kind {
         case .partial:
             let problems = prompt.prepared.warnings.joined(separator: " ")
-            return "\u{201C}\(prompt.prepared.title)\u{201D} was only partly readable. \(problems) Import what parsed (\(prompt.prepared.chapters.count) chapter\(prompt.prepared.chapters.count == 1 ? "" : "s")), or cancel? (SPEC \u{00A7}12)"
+            return String(localized: "\u{201C}\(prompt.prepared.title)\u{201D} was only partly readable. \(problems) Import what parsed (\(prompt.prepared.chapters.count) chapter\(prompt.prepared.chapters.count == 1 ? "" : "s")), or cancel?")
         case .duplicate(let existing, _, _):
-            return "\u{201C}\(prompt.prepared.title)\u{201D} looks like a book you already have (\(existing.title)). Replace it, keep both copies, or cancel (SPEC \u{00A7}7.4)."
+            return String(localized: "\u{201C}\(prompt.prepared.title)\u{201D} looks like a book you already have (\(existing.title)). Replace it, keep both copies, or cancel.")
         }
     }
 
@@ -441,6 +459,12 @@ struct LibraryView: View {
     @MainActor
     private func insertAndScheduleIndex(_ prepared: PreparedBook, replacing existing: Book? = nil) -> Book {
         let book = BookInserter.insert(prepared, into: modelContext, replacing: existing)
+        // #93: BookInserter already logs a failed save; surface it here
+        // too (still-unsaved changes = the save did not persist), so the
+        // user learns the import may not survive a relaunch.
+        if modelContext.hasChanges {
+            saveErrorMessage = "“\(prepared.title)” was imported, but your library changes couldn't be saved. It may disappear — please try importing again."
+        }
         BookImporter.scheduleSearchIndexPersist(for: prepared)
         return book
     }
@@ -515,7 +539,13 @@ struct LibraryView: View {
             }
             return names
         })
-        _ = BookImporter.purgeOrphanedFiles(referencedFileNames: referenced)
+        // #94: sweep the local container AND the iCloud Drive location
+        // (sources written while sync was on live there), not just local.
+        let store = BookFileStore.makeDefault()
+        _ = BookImporter.purgeOrphanedFiles(
+            referencedFileNames: referenced,
+            directories: store.sourceSearchDirectories + [store.cacheDirectory]
+        )
     }
 
     /// The one-tap resume target: most-recently-read book (the @Query
@@ -652,7 +682,7 @@ struct LibraryView: View {
         ContentUnavailableView {
             Label("No books yet", systemImage: "books.vertical")
         } description: {
-            Text("Import a DRM-free EPUB, PDF, TXT, Markdown, or HTML file (SPEC §7) and it will appear here.")
+            Text("Import a DRM-free EPUB, PDF, TXT, Markdown, or HTML file and it will appear here.")
         } actions: {
             Button("Import Book…") { showsImporter = true }
                 .buttonStyle(.borderedProminent)

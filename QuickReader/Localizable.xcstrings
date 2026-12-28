@@ -1,0 +1,347 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "RSVP is unavailable until OCR runs. Open the book and tap “Make readable” — OCR is manual only.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "RSVP is unavailable until OCR runs. Open the book and tap “Make readable” — OCR is manual only."
+          }
+        }
+      }
+    },
+    "No chapter list was found for this book.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No chapter list was found for this book."
+          }
+        }
+      }
+    },
+    "Highlights and bookmarks need readable text — tap “Make readable” in the book first.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Highlights and bookmarks need readable text — tap “Make readable” in the book first."
+          }
+        }
+      }
+    },
+    "Saved with the highlight and synced. Empty clears the note.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved with the highlight and synced. Empty clears the note."
+          }
+        }
+      }
+    },
+    "Saved with the bookmark and synced. Empty clears the label.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved with the bookmark and synced. Empty clears the label."
+          }
+        }
+      }
+    },
+    "Import a DRM-free EPUB, PDF, TXT, Markdown, or HTML file and it will appear here.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import a DRM-free EPUB, PDF, TXT, Markdown, or HTML file and it will appear here."
+          }
+        }
+      }
+    },
+    "ORP bold (color-blind aid)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ORP bold (color-blind aid)"
+          }
+        }
+      }
+    },
+    "ORP underline (color-blind aid)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ORP underline (color-blind aid)"
+          }
+        }
+      }
+    },
+    "Adjust every pacing multiplier": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adjust every pacing multiplier"
+          }
+        }
+      }
+    },
+    "The RSVP word size is set here and does not follow Dynamic Type, by design. All other text in the app does.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The RSVP word size is set here and does not follow Dynamic Type, by design. All other text in the app does."
+          }
+        }
+      }
+    },
+    "On = your library syncs via iCloud when available, with a safe local fallback. The choice is made when the app launches, so this applies on next launch; it needs a signed build with iCloud provisioned.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On = your library syncs via iCloud when available, with a safe local fallback. The choice is made when the app launches, so this applies on next launch; it needs a signed build with iCloud provisioned."
+          }
+        }
+      }
+    },
+    "Smart Pacing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Smart Pacing"
+          }
+        }
+      }
+    },
+    "Ramp-in (first 10 words)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ramp-in (first 10 words)"
+          }
+        }
+      }
+    },
+    "Smart Pacing off = metronome-constant speed; ramp-in still applies on its own toggle.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Smart Pacing off = metronome-constant speed; ramp-in still applies on its own toggle."
+          }
+        }
+      }
+    },
+    "Reset pacing to defaults": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset pacing to defaults"
+          }
+        }
+      }
+    },
+    "Defaults are the standard pacing table (blank beat 250 ms). Reset applies immediately, no restart.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Defaults are the standard pacing table (blank beat 250 ms). Reset applies immediately, no restart."
+          }
+        }
+      }
+    },
+    "Default 250 ms — brief blank pause after a paragraph-end word.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Default 250 ms — brief blank pause after a paragraph-end word."
+          }
+        }
+      }
+    },
+    "Per-book speed memory is off in Settings, so a stored override speed is not used.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Per-book speed memory is off in Settings, so a stored override speed is not used."
+          }
+        }
+      }
+    },
+    "Off = the global Advanced Pacing values from Settings.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off = the global Advanced Pacing values from Settings."
+          }
+        }
+      }
+    },
+    "This book is in a right-to-left language. It opens in Full Page; RSVP for right-to-left books is planned for a later version.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This book is in a right-to-left language. It opens in Full Page; RSVP for right-to-left books is planned for a later version."
+          }
+        }
+      }
+    },
+    "This scanned PDF needs OCR before it can be read in the strip. OCR is manual only.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This scanned PDF needs OCR before it can be read in the strip. OCR is manual only."
+          }
+        }
+      }
+    },
+    "Import a book in the Library (full-height window) and it will open here in the strip.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import a book in the Library (full-height window) and it will open here in the strip."
+          }
+        }
+      }
+    },
+    "Search isn't available for scanned page-mode books. Run “Make readable” (OCR) to create searchable text.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search isn't available for scanned page-mode books. Run “Make readable” (OCR) to create searchable text."
+          }
+        }
+      }
+    },
+    "Play a book in the RSVP strip and your words, time, and average speed will be recorded here.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Play a book in the RSVP strip and your words, time, and average speed will be recorded here."
+          }
+        }
+      }
+    },
+    "Or pick a cover from images already inside the book.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Or pick a cover from images already inside the book."
+          }
+        }
+      }
+    },
+    "This book has no readable text yet. Re-import it, or use “Make readable” for scanned PDFs.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This book has no readable text yet. Re-import it, or use “Make readable” for scanned PDFs."
+          }
+        }
+      }
+    },
+    "Runs on-device OCR to make this PDF readable as text": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Runs on-device OCR to make this PDF readable as text"
+          }
+        }
+      }
+    },
+    "OCR runs on-device only when you tap — never automatically.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OCR runs on-device only when you tap — never automatically."
+          }
+        }
+      }
+    },
+    "Couldn't save": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't save"
+          }
+        }
+      }
+    },
+    "“%@” was only partly readable. %@ Import what parsed (%lld chapter%@), or cancel?": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” was only partly readable. %@ Import what parsed (%lld chapter%@), or cancel?"
+          }
+        }
+      }
+    },
+    "“%@” looks like a book you already have (%@). Replace it, keep both copies, or cancel.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” looks like a book you already have (%@). Replace it, keep both copies, or cancel."
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}
