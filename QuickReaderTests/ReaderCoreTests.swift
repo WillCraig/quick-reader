@@ -115,6 +115,109 @@ struct RealFontShapingTests {
     private func orpIndex(_ word: String) -> Int { ORP.orpIndex(for: word) }
 }
 
+@Suite("RsvpStrip ORP shape cache and change detection (#104)")
+@MainActor
+struct RsvpStripORPCacheTests {
+    private final class PrepareCounter { var count = 0 }
+
+    private func color(_ word: ShapedWord, at charIndex: Int) -> UIColor? {
+        word.attributed.attribute(.foregroundColor, at: charIndex, effectiveRange: nil) as? UIColor
+    }
+
+    @Test("Same text shaped with a different ORP index does not reuse the stale cache entry")
+    func orpIndexIsPartOfCacheKey() {
+        let view = RsvpStripUIView(frame: CGRect(x: 0, y: 0, width: 390, height: 80))
+        view.currentORPIndex = 0
+        let first = view.shaped(text: "reading", isORP: true)
+        view.currentORPIndex = 2
+        let second = view.shaped(text: "reading", isORP: true)
+        // The ORP colour moved from index 0 to index 2.
+        #expect(color(first, at: 0) != color(second, at: 0), "index 0 stays ORP-coloured after the anchor moved")
+        #expect(color(first, at: 0) == color(second, at: 2), "ORP colour should land on index 2")
+        #expect(color(first, at: 2) == color(second, at: 0), "index 2 was plain text colour before the move")
+        #expect(first.preWidth == 0)
+        #expect(second.preWidth > first.preWidth, "pre-ORP width must follow the new anchor")
+        // Derived index (-1) for "reading" is 2, so it must hit the second entry.
+        view.currentORPIndex = -1
+        let derived = view.shaped(text: "reading", isORP: true)
+        #expect(derived.preWidth == second.preWidth)
+        #expect(color(derived, at: 2) == color(second, at: 2))
+        // Non-ORP (trail) shaping uses the -1 sentinel: no ORP colour anywhere,
+        // and it must not collide with an ORP shaping of the same text.
+        let trail = view.shaped(text: "reading", isORP: false)
+        #expect(trail.preWidth == 0)
+        #expect(color(trail, at: 2) == color(trail, at: 0), "trail words must have no ORP colour")
+        #expect(color(trail, at: 2) != color(second, at: 2), "trail entry must not reuse the ORP shaping")
+    }
+
+    private func strip(orpIndex: Int) -> RsvpStripView {
+        RsvpStripView(
+            style: RsvpStripStyle(), currentText: "hello world", currentORPIndex: orpIndex,
+            previousTexts: [], nextTexts: [], chapterTitle: nil, isPlaying: true,
+            frameDurationSeconds: 60.0 / 450, showsTitleCard: false,
+            onAdvance: {}, onTapPlayPause: {}, onDoubleTap: {}, onLongPressPeek: {},
+            onSpeedSwipe: { _ in }, onEdgeTap: { _ in }, onPinchFont: { _ in },
+            onShowControls: {}, onPrepareAhead: { [] })
+    }
+
+    @Test("apply treats an ORP-only change as a change, so applyFrame redraws")
+    func orpOnlyChangeAppliesFrame() {
+        let view = RsvpStripUIView(frame: CGRect(x: 0, y: 0, width: 390, height: 80))
+        let counter = PrepareCounter()
+        // applyFrame buffers via onPrepareAhead; make/updateUIView install
+        // callbacks, so set it here to count applyFrame runs.
+        view.onPrepareAhead = { counter.count += 1; return [] }
+        strip(orpIndex: 0).apply(to: view)
+        #expect(counter.count == 1)
+        strip(orpIndex: 4).apply(to: view)
+        #expect(view.currentORPIndex == 4)
+        #expect(counter.count == 2, "ORP-only change must trigger applyFrame")
+        strip(orpIndex: 4).apply(to: view)
+        #expect(counter.count == 2, "an unchanged frame must not re-apply")
+    }
+}
+
+@Suite("RsvpStrip table-card accessibility (#105)")
+@MainActor
+struct RsvpStripTableCardAccessibilityTests {
+    private func makeView() -> RsvpStripUIView {
+        let view = RsvpStripUIView(frame: CGRect(x: 0, y: 0, width: 390, height: 80))
+        view.currentText = "hello"
+        return view
+    }
+
+    @Test("Layout without a table card leaves the strip label and button trait alone")
+    func noCardLeavesStripAccessibilityAlone() {
+        let view = makeView()
+        view.applyFrame()
+        #expect(view.accessibilityLabel == "hello")
+        #expect(view.accessibilityTraits.contains(.button))
+        view.layoutSubviews() // every subsequent layout pass
+        #expect(view.accessibilityLabel == "hello", "layout wiped the strip label")
+        #expect(view.accessibilityTraits.contains(.button), "layout removed the button trait")
+    }
+
+    @Test("Table card overrides the label while shown and restores the strip state when it goes away")
+    func cardShownThenGoneRestoresStripAccessibility() {
+        let view = makeView()
+        view.tableCardCaption = "Chapter table"
+        view.tableCardID = "0:5:Chapter table"
+        view.applyFrame()
+        #expect(view.accessibilityLabel == "Table — view. Tap to open the table in Full Page.")
+        #expect(view.accessibilityTraits.contains(.button))
+        view.layoutSubviews()
+        #expect(view.accessibilityLabel == "Table — view. Tap to open the table in Full Page.")
+        view.tableCardCaption = nil
+        view.tableCardID = ""
+        view.applyFrame()
+        #expect(view.accessibilityLabel == "hello", "strip label was not restored after the card")
+        #expect(view.accessibilityTraits.contains(.button), "button trait was not restored after the card")
+        view.layoutSubviews()
+        #expect(view.accessibilityLabel == "hello")
+        #expect(view.accessibilityTraits.contains(.button))
+    }
+}
+
 @Suite("Sentence splitting for Peek (§4.5)")
 struct SentencePeekTests {
     private var chapter: [Token] {
