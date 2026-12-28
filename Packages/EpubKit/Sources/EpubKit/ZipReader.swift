@@ -268,7 +268,8 @@ struct ZipArchive: Sendable {
         // claims up front keeps a lying header from forcing work, with the
         // multiplication checked so it cannot itself overflow/trap.
         let (ratioProduct, overflowed) = compressed.count.multipliedReportingOverflow(by: 1032)
-        let maxPlausible = overflowed ? Int.max : ratioProduct + 1024 * 1024
+        let (plausibleSum, sumOverflowed) = ratioProduct.addingReportingOverflow(1024 * 1024)
+        let maxPlausible = (overflowed || sumOverflowed) ? Int.max : plausibleSum
         guard expectedSize <= maxPlausible else {
             throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) claims an implausible expanded size")
         }
