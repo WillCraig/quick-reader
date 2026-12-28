@@ -760,7 +760,10 @@ final class ChapterWalker {
         var pieces: [String] = []
         var backlinks: [String] = []
         collectFootnoteText(of: element, pieces: &pieces, backlinks: &backlinks)
-        let text = pieces.joined(separator: " ")
+        // Pieces already carry explicit spaces at block boundaries and
+        // verbatim text elsewhere, so join with no separator: a word
+        // split across inline markup must stay joined (issue #127).
+        let text = pieces.joined()
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
         footnotes.append(FootnoteDefinitionCollected(
