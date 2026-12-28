@@ -736,20 +736,22 @@ struct FullPageReaderView: View {
                 layoutSignature = signature
                 // Land on the page holding the RSVP anchor word (§5 sync).
                 let anchor = anchorToken ?? highlightToken ?? targetToken ?? 0
-                suppressPageReport = true
-                currentPage = BlockPaginator.pageIndex(containing: anchor, in: measured.0, pages: measured.1)
+                landOnPage(BlockPaginator.pageIndex(containing: anchor, in: measured.0, pages: measured.1))
             }
             .onChange(of: highlightToken) { _, new in
                 targetToken = new
                 guard let new else { return }
                 anchorToken = new
                 if isPaginated, !pages.isEmpty {
-                    suppressPageReport = true
-                    currentPage = BlockPaginator.pageIndex(containing: new, in: pageBlocks, pages: pages)
+                    landOnPage(BlockPaginator.pageIndex(containing: new, in: pageBlocks, pages: pages))
                 }
             }
             .onChange(of: currentPage) { _, page in
-                guard pages.indices.contains(page) else { return }
+                guard pages.indices.contains(page) else {
+                    // Consume any armed suppression so it cannot stick (#109).
+                    suppressPageReport = false
+                    return
+                }
                 let firstBlock = pageBlocks.indices.contains(pages[page].lowerBound) ? pageBlocks[pages[page].lowerBound] : nil
                 let token = firstBlock?.firstTokenIndex ?? 0
                 firstVisibleToken = token
@@ -846,6 +848,17 @@ struct FullPageReaderView: View {
                 blockHeights: heights, pageHeight: pageHeight, spacing: BlockMeasurer.blockSpacing)
             return (fragments, pages)
         }.value
+    }
+
+    /// Lands on `page` without echoing a position change (re-pagination /
+    /// highlight sync). Suppression is armed only when the page actually
+    /// changes: SwiftUI never fires `onChange(of: currentPage)` for an
+    /// unchanged value, so arming it unconditionally would leave the flag
+    /// set and swallow the next real page turn (#109).
+    private func landOnPage(_ page: Int) {
+        guard page != currentPage else { return }
+        suppressPageReport = true
+        currentPage = page
     }
 
     // MARK: Paginated (§18): TabView pages, swipe + buttons, instant turns
