@@ -334,6 +334,11 @@ struct TeleprompterView: View {
     /// Optional preferred exact-position callback; when set it supersedes
     /// `onPositionApprox`. Additive/defaulted for call-site compatibility.
     var onPositionChange: ((BookPosition) -> Void)? = nil
+    /// Stable book/cache identity for the cheap rebuild signature (#107):
+    /// ReaderView passes "<bookID>|<tokenCacheFileName>", which changes
+    /// exactly when a rebuild/OCR replaces the chapter's token stream.
+    /// Additive/defaulted so existing call sites compile unchanged.
+    var signatureHint: String = ""
 
     @AppStorage("smartPacing") private var smartPacing = true
     @AppStorage("rampIn") private var rampIn = true
@@ -362,6 +367,7 @@ struct TeleprompterView: View {
             startTokenIndex: startTokenIndex,
             wpm: wpm,
             fontSize: fontSize,
+            signatureHint: signatureHint,
             pacingConfig: effectiveConfig,
             isPlaying: isPlaying,
             onTokenChange: { token in
@@ -453,12 +459,35 @@ private final class TeleprompterTextView: UIView {
     }
 }
 
+/// Cheap rebuild signature for the teleprompter's attributed text (#107).
+///
+/// The previous signature hashed `ChapterTextBuilder.build(tokens:)`
+/// output, so every `updateUIView` (i.e. every shared-position update,
+/// per played word) rebuilt and hashed the whole chapter — O(chapter)
+/// per word, O(n²) per chapter, on the main thread during playback.
+/// These inputs are O(1): the chapter index, token count, font size, a
+/// stable book/cache id (changes exactly when a rebuild/OCR replaces
+/// the stream, since cache names are per-rebuild UUIDs), plus the first
+/// and last token texts as a cheap same-count sanity check. The
+/// attributed text is only rebuilt when this signature actually changes.
+public enum TeleprompterSignature {
+    public static func make(
+        tokens: [Token],
+        chapterIndex: Int,
+        fontSize: CGFloat,
+        stableID: String
+    ) -> String {
+        "\(stableID)|\(chapterIndex)|\(tokens.count)|\(fontSize)|\(tokens.first?.text ?? "")|\(tokens.last?.text ?? "")"
+    }
+}
+
 private struct TeleprompterScrollView: UIViewRepresentable {
     var tokens: [Token]
     var chapterIndex: Int
     var startTokenIndex: Int
     var wpm: Int
     var fontSize: CGFloat
+    var signatureHint: String = ""
     var pacingConfig: PacingConfig
     var isPlaying: Bool
     var onTokenChange: (Int) -> Void
@@ -500,10 +529,19 @@ private struct TeleprompterScrollView: UIViewRepresentable {
     }
 
     private func apply(to scroll: TeleprompterScrollViewUIKit, coordinator: Coordinator) {
-        let built = ChapterTextBuilder.build(tokens: tokens)
-        let signature = "\(built.text.hashValue)|\(fontSize)|\(tokens.count)|\(chapterIndex)"
+        // #107: cheap O(1) signature from chapter index / token count /
+        // stable book-cache id / font size — the chapter text is only
+        // built (and its attributed form only rebuilt) when the
+        // signature actually changes, not on every word update.
+        let signature = TeleprompterSignature.make(
+            tokens: tokens,
+            chapterIndex: chapterIndex,
+            fontSize: fontSize,
+            stableID: signatureHint
+        )
         if coordinator.signature != signature {
             coordinator.signature = signature
+            let built = ChapterTextBuilder.build(tokens: tokens)
             coordinator.built = built
             coordinator.tokenNSRanges = Self.utf16TokenRanges(for: built)
             coordinator.playback = TeleprompterPlayback(

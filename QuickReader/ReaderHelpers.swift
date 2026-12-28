@@ -144,8 +144,10 @@ public enum BookLanguagePolicy {
     }
 
     /// Plain-language sentence shown at import / on the Book Sheet (§12).
-    public static let rtlNotice =
-        "This book is in a right-to-left language. It opens in Full Page; RSVP for right-to-left books is planned for a later version (SPEC §12)."
+    /// #144: resolved through String Catalog (Localizable.xcstrings).
+    public static var rtlNotice: String {
+        String(localized: "This book is in a right-to-left language. It opens in Full Page; RSVP for right-to-left books is planned for a later version.")
+    }
 }
 
 // MARK: - Chapter text / character-offset sync (§5)

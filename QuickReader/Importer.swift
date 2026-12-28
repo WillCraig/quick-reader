@@ -534,14 +534,69 @@ public actor BookImporter {
     /// index (#24). Called when the user cancels a duplicate or
     /// partial-import prompt, so declined imports don't litter the
     /// container (§7.4/§12).
-    public func discard(_ prepared: PreparedBook, directory: URL = BookImporter.containerDirectory()) {
-        Self.removeFiles(
-            sourceFileName: prepared.sourceFileName,
+    ///
+    /// #94: with no explicit `directory`, removal goes through the same
+    /// default `BookFileStore` that `prepare` wrote through — the source
+    /// is removed from every location it searches (iCloud Drive when sync
+    /// wrote it there, local otherwise, plus any iCloud placeholder) and
+    /// the cache/index from the local cache directory. The previous
+    /// signature defaulted to the local container only, orphaning the
+    /// iCloud source of every cancelled import. An explicit `directory`
+    /// keeps the legacy both-files-there behavior (tests) and additionally
+    /// sweeps the default locations; prepared file names are per-import
+    /// UUIDs, so the extra sweep can never remove a live book's file.
+    public func discard(_ prepared: PreparedBook, directory: URL? = nil) {
+        if let directory {
+            Self.removeFiles(
+                sourceFileName: prepared.sourceFileName,
+                tokenCacheFileName: prepared.tokenCacheFileName,
+                directory: directory
+            )
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent(prepared.searchIndexFileName)
+            )
+        }
+        Self.removeFromDefaultLocations(prepared: prepared)
+    }
+
+    /// #94: removes a prepared book's files from the default store's
+    /// locations — source (and its iCloud placeholder) from every
+    /// source-search directory, cache + search index from the cache
+    /// directory.
+    private static func removeFromDefaultLocations(prepared: PreparedBook) {
+        let store = BookFileStore.makeDefault()
+        Self.removeSourceFile(named: prepared.sourceFileName, store: store)
+        Self.removeTokenCacheFiles(
             tokenCacheFileName: prepared.tokenCacheFileName,
-            directory: directory
+            directory: store.cacheDirectory
         )
+    }
+
+    /// Removes one source file (and its ubiquity placeholder, when
+    /// present) from every location `store` searches.
+    public static func removeSourceFile(named fileName: String?, store: BookFileStore) {
+        guard let fileName, !fileName.isEmpty else { return }
+        for directory in store.sourceSearchDirectories {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(fileName))
+        }
+        if let iCloudDirectory = store.iCloudDirectory {
+            try? FileManager.default.removeItem(
+                at: store.placeholderURL(forFileName: fileName, in: iCloudDirectory)
+            )
+        }
+    }
+
+    /// Removes a token cache and its derived search index (#96: called
+    /// with the *previous* cache name after a successful rebuild, so
+    /// rebuilds no longer orphan the old pair on disk).
+    public static func removeTokenCacheFiles(
+        tokenCacheFileName: String?,
+        directory: URL = BookImporter.cacheDirectory()
+    ) {
+        guard let tokenCacheFileName, !tokenCacheFileName.isEmpty else { return }
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent(tokenCacheFileName))
         try? FileManager.default.removeItem(
-            at: directory.appendingPathComponent(prepared.searchIndexFileName)
+            at: directory.appendingPathComponent(searchIndexFileName(forTokenCacheFileName: tokenCacheFileName))
         )
     }
 
@@ -559,17 +614,32 @@ public actor BookImporter {
     /// unrelated files in the container are left alone. Returns the
     /// removed file names, sorted.
     public static func purgeOrphanedFiles(referencedFileNames: Set<String>, directory: URL = BookImporter.containerDirectory()) -> [String] {
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return [] }
-        var removed: [String] = []
-        for name in entries where !referencedFileNames.contains(name) {
-            let lower = name.lowercased()
-            guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf")
-                || lower.hasSuffix(".txt") || lower.hasSuffix(".md")
-                || lower.hasSuffix(".markdown") || lower.hasSuffix(".html")
-                || lower.hasSuffix(".htm") || lower.hasSuffix(".tokens.json")
-                || lower.hasSuffix(".searchindex.json") else { continue }
-            if (try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))) != nil {
-                removed.append(name)
+        purgeOrphanedFiles(referencedFileNames: referencedFileNames, directories: [directory])
+    }
+
+    /// #94: multi-location form — sweeps every directory given (the
+    /// caller passes the default store's local *and* iCloud locations,
+    /// so orphaned iCloud sources are collected too). ICloud
+    /// placeholders (`.<name>.icloud`) count as their real file name:
+    /// removed when that name is unreferenced, and reported under the
+    /// real name. Returns the removed file names, sorted and deduped.
+    public static func purgeOrphanedFiles(referencedFileNames: Set<String>, directories: [URL]) -> [String] {
+        var seenDirectories = Set<String>()
+        var removed = Set<String>()
+        for directory in directories where seenDirectories.insert(directory.path).inserted {
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { continue }
+            for name in entries {
+                let effectiveName = UbiquityPlaceholder.realFileName(fromPlaceholderFileName: name) ?? name
+                guard !referencedFileNames.contains(effectiveName) else { continue }
+                let lower = effectiveName.lowercased()
+                guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf")
+                    || lower.hasSuffix(".txt") || lower.hasSuffix(".md")
+                    || lower.hasSuffix(".markdown") || lower.hasSuffix(".html")
+                    || lower.hasSuffix(".htm") || lower.hasSuffix(".tokens.json")
+                    || lower.hasSuffix(".searchindex.json") else { continue }
+                if (try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))) != nil {
+                    removed.insert(effectiveName)
+                }
             }
         }
         return removed.sorted()
@@ -809,8 +879,140 @@ public enum BookInserter {
             book.shelf = preservedPosition != nil ? .currentlyReading : .wantToRead
         }
         context.insert(book)
-        try? context.save()
+        context.saveOrLog("insert imported book")
         return book
+    }
+}
+
+extension Book {
+    /// #96: re-syncs the persisted chapter records (and word/chapter
+    /// counts) from a freshly prepared/rebuilt book, replacing the old
+    /// `ChapterInfoRecord` set wholesale. Used by every rebuild path
+    /// (ReaderView load, OCR "Make readable", Settings "Rebuild token
+    /// caches") so the Book Sheet chapter list/titles never go stale
+    /// against the new token cache. Caller assigns
+    /// `tokenCacheFileName` and saves the context.
+    public func syncChapterRecords(from prepared: PreparedBook) {
+        chapters = prepared.chapters.enumerated().map {
+            ChapterInfoRecord(chapterIndex: $0.offset, title: $0.element.title, tokenCount: $0.element.tokens.count)
+        }
+        wordCount = prepared.wordCount
+        chapterCount = prepared.chapters.count
+    }
+}
+
+// MARK: - Delete-book routine (#95)
+
+/// The one delete-book routine shared by single-book removal and
+/// "Delete all data": removes the SwiftData record **and** every
+/// on-disk/defaults artifact the book owns — source file (local *and*
+/// iCloud locations, plus any placeholder), token cache + search
+/// index, crash-safe position file, the App Group resume-widget
+/// snapshot (when it points at this book), and per-book defaults
+/// (local-only registry entry, verse-step choice, `lastBookID` when it
+/// names this book).
+///
+/// Order matters: file names/ids are captured *before* the record is
+/// deleted, the record deletion is saved first, and files are only
+/// removed once the save has succeeded — a failed save rolls the
+/// context back and leaves every file in place, so the book never
+/// reappears pointing at missing files. Returns whether the record
+/// deletion persisted; callers surface `false` to the user.
+@MainActor
+public enum BookDeleter {
+    /// A book's file/defaults identity, captured while the record
+    /// still exists (SwiftData cascades make post-delete reads unsafe).
+    public struct CapturedBook: Sendable {
+        public var bookID: UUID
+        public var sourceFileName: String?
+        public var tokenCacheFileName: String?
+
+        public var searchIndexFileName: String? {
+            tokenCacheFileName.map(BookImporter.searchIndexFileName(forTokenCacheFileName:))
+        }
+    }
+
+    public static func capture(_ book: Book) -> CapturedBook {
+        CapturedBook(
+            bookID: book.id,
+            sourceFileName: book.sourceFileName,
+            tokenCacheFileName: book.tokenCacheFileName
+        )
+    }
+
+    /// Deletes one book: record (saved) first, then its files/defaults.
+    @discardableResult
+    public static func delete(_ book: Book, in context: ModelContext) -> Bool {
+        let captured = capture(book)
+        context.delete(book)
+        guard context.saveOrLog("delete book") else {
+            context.rollback()
+            return false
+        }
+        deleteFiles(captured)
+        return true
+    }
+
+    /// "Delete all data": deletes every record (one save), then each
+    /// book's files/defaults, then sweeps both storage directories
+    /// outright (any orphaned files of already-gone books included),
+    /// clears the whole local-only registry / `lastBookID` / widget
+    /// snapshot, and removes every position file.
+    @discardableResult
+    public static func deleteAll(_ books: [Book], in context: ModelContext) -> Bool {
+        let captured = books.map(capture)
+        for book in books { context.delete(book) }
+        guard context.saveOrLog("delete all data") else {
+            context.rollback()
+            return false
+        }
+        for entry in captured { deleteFiles(entry) }
+        let store = BookFileStore.makeDefault()
+        // Whole-directory sweep of both storage locations (the previous
+        // behavior for the local directory, extended to iCloud).
+        var seen = Set<String>()
+        for directory in [store.localDirectory, store.iCloudDirectory].compactMap({ $0 }) where seen.insert(directory.path).inserted {
+            if let contents = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                for url in contents { try? FileManager.default.removeItem(at: url) }
+            }
+        }
+        // Every position file belongs to a now-deleted book.
+        if let contents = try? FileManager.default.contentsOfDirectory(
+            at: PositionFileStore.defaultDirectory(), includingPropertiesForKeys: nil
+        ) {
+            for url in contents { try? FileManager.default.removeItem(at: url) }
+        }
+        ResumeSnapshotStore.clear(in: ResumeSnapshotStore.sharedDefaults())
+        UserDefaults.standard.removeObject(forKey: BookLocalOnlyStore.defaultsKey)
+        UserDefaults.standard.removeObject(forKey: "lastBookID")
+        return true
+    }
+
+    /// Removes one captured book's files + per-book defaults from both
+    /// storage locations. Best-effort per file (a missing file is not an
+    /// error); the caller has already persisted the record deletion.
+    public static func deleteFiles(
+        _ captured: CapturedBook,
+        store: BookFileStore = BookFileStore.makeDefault(),
+        defaults: UserDefaults = .standard,
+        positionStore: PositionFileStore = PositionFileStore()
+    ) {
+        BookImporter.removeSourceFile(named: captured.sourceFileName, store: store)
+        BookImporter.removeTokenCacheFiles(
+            tokenCacheFileName: captured.tokenCacheFileName,
+            directory: store.cacheDirectory
+        )
+        positionStore.remove(bookID: captured.bookID)
+        // Widget snapshot: clear only when it points at this book, so
+        // removing some other book never blanks the resume widget.
+        if ResumeSnapshotStore.load(from: ResumeSnapshotStore.sharedDefaults())?.bookID == captured.bookID {
+            ResumeSnapshotStore.clear(in: ResumeSnapshotStore.sharedDefaults())
+        }
+        BookLocalOnlyStore.remove(bookID: captured.bookID, defaults: defaults)
+        defaults.removeObject(forKey: "verseStepChoice-\(captured.bookID.uuidString)")
+        if defaults.string(forKey: "lastBookID") == captured.bookID.uuidString {
+            defaults.removeObject(forKey: "lastBookID")
+        }
     }
 }
 

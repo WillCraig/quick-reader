@@ -105,7 +105,7 @@ struct SettingsView: View {
         let record = existing ?? GlobalSettings()
         if existing == nil { modelContext.insert(record) }
         record.iCloudEnabled = iCloudEnabled
-        try? modelContext.save()
+        modelContext.saveOrLog("mirror iCloud gate to GlobalSettings")
     }
 
     // MARK: Data helpers (§11 Data, #35)
@@ -188,39 +188,54 @@ struct SettingsView: View {
             defer { isRebuildingCaches = false }
             var rebuilt = 0
             var failed = 0
+            // #96: superseded cache names, deleted only after the batch
+            // save succeeds (a failed save keeps the old files usable).
+            var supersededCacheNames: [(old: String, new: String)] = []
             for book in books where book.sourceFileName != nil {
                 do {
                     // §9: token caches are regenerable from the stored source.
                     let prepared = try await BookImporter().rebuild(sourceFileName: book.sourceFileName ?? "")
+                    let previousTokenCacheFileName = book.tokenCacheFileName
                     book.tokenCacheFileName = prepared.tokenCacheFileName
                     book.fileHash = prepared.fileHash
-                    book.wordCount = prepared.wordCount
-                    book.chapterCount = prepared.chapters.count
+                    // #96: refresh the persisted chapter records too, so
+                    // the Book Sheet chapter list/titles match the new cache.
+                    book.syncChapterRecords(from: prepared)
+                    if let previousTokenCacheFileName {
+                        supersededCacheNames.append((old: previousTokenCacheFileName, new: prepared.tokenCacheFileName))
+                    }
                     BookImporter.scheduleSearchIndexPersist(for: prepared)
                     rebuilt += 1
                 } catch {
                     failed += 1
                 }
             }
-            try? modelContext.save()
+            let saved = modelContext.saveOrLog("save rebuilt token caches")
+            if saved {
+                for entry in supersededCacheNames where entry.old != entry.new {
+                    BookImporter.removeTokenCacheFiles(tokenCacheFileName: entry.old)
+                }
+            }
             refreshStorageUsed()
             dataAlertMessage = "Rebuilt \(rebuilt) token cache\(rebuilt == 1 ? "" : "s")"
                 + (failed > 0 ? "; \(failed) couldn't be rebuilt from their source files." : ".")
+                + (saved ? "" : " The rebuilt caches couldn't be saved to your library.")
             showsDataAlert = true
         }
     }
 
     private func deleteAllData() {
         let count = books.count
-        for book in books { modelContext.delete(book) }
-        try? modelContext.save()
-        // Stored originals + caches live in this one container directory.
-        let directory = BookImporter.containerDirectory()
-        if let contents = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-            for url in contents { try? FileManager.default.removeItem(at: url) }
+        // #95: the shared routine removes records + source/cache/index
+        // in BOTH storage locations, position files, the widget
+        // snapshot, and per-book/global defaults (lastBookID,
+        // local-only registry). Nothing is removed if the save fails.
+        if BookDeleter.deleteAll(books, in: modelContext) {
+            refreshStorageUsed()
+            dataAlertMessage = "Deleted \(count) book\(count == 1 ? "" : "s") and their stored files."
+        } else {
+            dataAlertMessage = "Your library changes couldn't be saved, so nothing was deleted. Please try again."
         }
-        refreshStorageUsed()
-        dataAlertMessage = "Deleted \(count) book\(count == 1 ? "" : "s") and their stored files."
         showsDataAlert = true
     }
 
@@ -262,12 +277,12 @@ struct SettingsView: View {
                 Text("None").tag("")
             }
 
-            Toggle("ORP bold (color-blind aid, §4.1)", isOn: $orpBold)
-            Toggle("ORP underline (color-blind aid, §4.1)", isOn: $orpUnderline)
+            Toggle("ORP bold (color-blind aid)", isOn: $orpBold)
+            Toggle("ORP underline (color-blind aid)", isOn: $orpUnderline)
 
             Toggle("Smart Pacing", isOn: $smartPacing)
             Button("Advanced pacing…") { showsAdvancedPacing = true }
-                .accessibilityHint("Adjust every pacing multiplier (SPEC §4.3)") // [a11y #36]
+                .accessibilityHint("Adjust every pacing multiplier") // [a11y #36]
                 .disabled(!smartPacing)
             Toggle("Ramp-in", isOn: $rampIn)
             Toggle("Pause at chapter end", isOn: $pauseAtChapterEnd)
@@ -407,7 +422,7 @@ struct SettingsView: View {
                 // [a11y #36] §12 settings note: the RSVP word size is
                 // user-set by design and exempt from Dynamic Type; all
                 // chrome text follows Dynamic Type.
-                Text("The RSVP word size is set here and does not follow Dynamic Type, by design (SPEC §12). All other text in the app does.")
+                Text("The RSVP word size is set here and does not follow Dynamic Type, by design. All other text in the app does.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -432,7 +447,7 @@ struct SettingsView: View {
     private var librarySection: some View {
         Section {
             Toggle("iCloud sync", isOn: $iCloudEnabled)
-            Text("On = CloudKit mirroring when available, with safe local fallback (ModelContainerFactory). The container is chosen at launch (§9/SYNC.md), so this applies on next launch; needs a signed build with the CloudKit container provisioned.")
+            Text("On = your library syncs via iCloud when available, with a safe local fallback. The choice is made when the app launches, so this applies on next launch; it needs a signed build with iCloud provisioned.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -512,48 +527,50 @@ struct SettingsView: View {
 struct AdvancedPacingView: View {
     @Environment(\.modelContext) private var modelContext
 
-    @AppStorage(PacingSettings.smartPacingKey) private var smartPacing = true
-    @AppStorage(PacingSettings.rampInKey) private var rampIn = true
-    @AppStorage(PacingSettings.length9To12Key) private var length9To12 = 1.2
-    @AppStorage(PacingSettings.length13PlusKey) private var length13Plus = 1.4
-    @AppStorage(PacingSettings.commaKey) private var comma = 1.5
-    @AppStorage(PacingSettings.semicolonColonKey) private var semicolonColon = 1.5
-    @AppStorage(PacingSettings.sentenceEndKey) private var sentenceEnd = 2.0
-    @AppStorage(PacingSettings.paragraphEndKey) private var paragraphEnd = 2.5
-    @AppStorage(PacingSettings.numberKey) private var number = 1.5
-    @AppStorage(PacingSettings.allCapsKey) private var allCaps = 1.3
-    @AppStorage(PacingSettings.paragraphFirstKey) private var paragraphFirst = 1.2
-    @AppStorage(PacingSettings.urlEmailKey) private var urlEmail = 1.5
-    @AppStorage(PacingSettings.paragraphBlankBeatKey) private var blankBeatMs = 250.0
+    /// #117: edits land in this local draft first; persisting (all
+    /// UserDefaults keys + the SwiftData/CloudKit mirror) is debounced
+    /// and flushed on disappear, instead of fetching/saving the synced
+    /// record on every slider tick. The sheet is recreated on each
+    /// presentation, so the draft seeds fresh from the stored config.
+    @State private var draft: PacingConfig = PacingSettings.globalConfig()
+    @State private var lastPersisted: PacingConfig = PacingSettings.globalConfig()
+    @State private var persistBox = PacingPersistBox()
 
-    private var configBinding: Binding<PacingConfig> {
-        Binding(
-            get: {
-                PacingConfig(
-                    smartPacing: smartPacing,
-                    rampInEnabled: rampIn,
-                    length9To12Multiplier: length9To12,
-                    length13PlusMultiplier: length13Plus,
-                    commaMultiplier: comma,
-                    semicolonColonMultiplier: semicolonColon,
-                    sentenceEndMultiplier: sentenceEnd,
-                    paragraphEndMultiplier: paragraphEnd,
-                    numberMultiplier: number,
-                    allCapsMultiplier: allCaps,
-                    paragraphFirstMultiplier: paragraphFirst,
-                    urlEmailMultiplier: urlEmail,
-                    paragraphBlankBeatMs: blankBeatMs
-                )
-            },
-            set: { newValue in
-                PacingSettings.saveGlobal(newValue)
-                PacingSettings.mirrorToGlobalSettings(newValue, context: modelContext)
-            }
-        )
+    private final class PacingPersistBox {
+        var task: Task<Void, Never>?
+        func cancel() { task?.cancel(); task = nil }
     }
 
     var body: some View {
-        PacingEditorView(config: configBinding)
+        PacingEditorView(config: $draft)
+            .onChange(of: draft) { _, newValue in
+                schedulePersist(newValue)
+            }
+            .onDisappear {
+                persistBox.cancel()
+                flushPersist()
+            }
+    }
+
+    /// Debounced persist: each tick cancels the previous timer, so only
+    /// the settled value writes defaults + mirrors to GlobalSettings.
+    private func schedulePersist(_ config: PacingConfig) {
+        persistBox.cancel()
+        persistBox.task = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            persist(config)
+        }
+    }
+
+    private func flushPersist() {
+        if draft != lastPersisted { persist(draft) }
+    }
+
+    private func persist(_ config: PacingConfig) {
+        PacingSettings.saveGlobal(config)
+        PacingSettings.mirrorToGlobalSettings(config, context: modelContext)
+        lastPersisted = config
     }
 }
 
@@ -568,10 +585,10 @@ struct PacingEditorView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Smart Pacing (§4.3)") {
+                Section("Smart Pacing") {
                     Toggle("Smart Pacing", isOn: $config.smartPacing)
-                    Toggle("Ramp-in (first 10 words, §4.3)", isOn: $config.rampInEnabled)
-                    Text("Smart Pacing off = metronome-constant speed; ramp-in still applies on its own toggle (§11).")
+                    Toggle("Ramp-in (first 10 words)", isOn: $config.rampInEnabled)
+                    Text("Smart Pacing off = metronome-constant speed; ramp-in still applies on its own toggle.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -592,10 +609,10 @@ struct PacingEditorView: View {
                 .disabled(!config.smartPacing)
 
                 Section {
-                    Button("Reset pacing to spec defaults") {
+                    Button("Reset pacing to defaults") {
                         if let onReset { onReset() } else { config = PacingConfig() }
                     }
-                    Text("Spec defaults are the §4.3 table (blank beat 250 ms). Reset applies immediately, no restart (§11).")
+                    Text("Defaults are the standard pacing table (blank beat 250 ms). Reset applies immediately, no restart.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -622,8 +639,8 @@ struct PacingEditorView: View {
             .accessibilityElement(children: .combine) // [a11y #36]
             Slider(value: value, in: 0...PacingSettings.maxMultiplier, step: 0.05)
                 .accessibilityLabel(title) // [a11y #36]
-                .accessibilityValue(String(format: "%.2f times, spec default %.1f times", value.wrappedValue, specDefault))
-            Text("Spec default \(specDefault, specifier: "%.1f")×")
+                .accessibilityValue(String(format: "%.2f times, default %.1f times", value.wrappedValue, specDefault))
+            Text("Default \(specDefault, specifier: "%.1f")×")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -642,7 +659,7 @@ struct PacingEditorView: View {
             Slider(value: $config.paragraphBlankBeatMs, in: 0...1000, step: 25)
                 .accessibilityLabel("Paragraph blank beat") // [a11y #36]
                 .accessibilityValue("\(Int(config.paragraphBlankBeatMs)) milliseconds")
-            Text("Spec default 250 ms — brief blank pause after a paragraph-end word (§4.3).")
+            Text("Default 250 ms — brief blank pause after a paragraph-end word.")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }

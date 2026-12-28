@@ -1,5 +1,6 @@
 import EpubKit
 import Foundation
+import OSLog
 import RsvpEngine
 import SwiftUI
 
@@ -152,7 +153,7 @@ public struct SearchInBookView: View {
     /// Honest unavailable states (SPEC §7.2 / §12): nil means searchable.
     static func unavailableMessage(isPdfPageMode: Bool, hasSearchableText: Bool) -> String? {
         if isPdfPageMode {
-            return "Search isn't available for scanned page-mode books. Run “Make readable” (OCR) to create searchable text (SPEC §7.2)."
+            return "Search isn't available for scanned page-mode books. Run “Make readable” (OCR) to create searchable text."
         }
         if !hasSearchableText {
             return "This book has no searchable text yet."
@@ -258,7 +259,13 @@ public struct SearchInBookView: View {
             let built = FullTextIndex(tokenChapters: loadedChapters)
             if let fileName {
                 // Opportunistic re-save of the rebuilt (§9 regenerable) index.
-                try? FullTextIndexStore.save(built, tokenCacheFileName: fileName, in: dir)
+                // Logged, not swallowed (#93): search still works from the
+                // in-memory index, but a failing write is diagnosable.
+                do {
+                    try FullTextIndexStore.save(built, tokenCacheFileName: fileName, in: dir)
+                } catch {
+                    Logger.searchIndex.error("Search index re-save failed: \(error.localizedDescription, privacy: .public)")
+                }
             }
             return (loadedChapters, built)
         }.value
@@ -266,4 +273,8 @@ public struct SearchInBookView: View {
         index = result.index
         isLoading = false
     }
+}
+
+private extension Logger {
+    static let searchIndex = Logger(subsystem: "com.willcraig.QuickReader", category: "search-index")
 }

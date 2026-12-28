@@ -85,7 +85,7 @@ private struct RootView: View {
                 record.chapterIndex = chapterIndex
                 record.tokenIndex = tokenIndex
                 record.updatedAt = Date()
-                try? modelContext.save()
+                modelContext.saveOrLog("save resume-widget position")
             }
         }
         returnedToLibrary = false
@@ -107,14 +107,17 @@ private struct RootView: View {
         book.isPdfPageMode = false
         book.isOCR = true
         book.ingestionDescription = prepared.ingestionDescription
+        // #96: delete the superseded cache (+ index) once the new
+        // record has saved, like ReaderView.makeReadable().
+        let previousTokenCacheFileName = book.tokenCacheFileName
         book.tokenCacheFileName = prepared.tokenCacheFileName
-        book.wordCount = prepared.wordCount
-        book.chapterCount = prepared.chapters.count
-        book.chapters = prepared.chapters.enumerated().map {
-            ChapterInfoRecord(chapterIndex: $0.offset, title: $0.element.title, tokenCount: $0.element.tokens.count)
-        }
+        book.syncChapterRecords(from: prepared)
         book.position = PositionRecord(chapterIndex: 0, tokenIndex: 0)
-        try? modelContext.save()
+        if modelContext.saveOrLog("save OCR text from strip"),
+           previousTokenCacheFileName != prepared.tokenCacheFileName {
+            BookImporter.removeTokenCacheFiles(
+                tokenCacheFileName: previousTokenCacheFileName)
+        }
         BookImporter.scheduleSearchIndexPersist(for: prepared)
     }
     // --- End steering RUN 2 (#6) delimited block ---
