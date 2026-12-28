@@ -43,6 +43,22 @@ private final class Counter: @unchecked Sendable {
     }
 }
 
+/// Waits until `queue` has drained past `interval` (issue #156).
+///
+/// Enqueues a continuation probe on the writer's own serial queue with a
+/// deadline after the debounce deadline. The writer enqueues its timer
+/// synchronously inside `schedule(_:)` with the earlier deadline, so on
+/// a serial queue the probe can only run after the pending write (or, for
+/// a cancelled timer, after its deadline has passed with nothing to run).
+/// Replaces fixed `Task.sleep` polling in the batched-writer tests.
+private func awaitWriterQueueDrain(_ queue: DispatchQueue, after interval: TimeInterval) async {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        queue.asyncAfter(deadline: .now() + interval) {
+            continuation.resume()
+        }
+    }
+}
+
 private struct StubBuilderError: Error {}
 
 // MARK: - SPEC §9 conflict rule
@@ -389,22 +405,21 @@ struct PositionFileStoreTests {
         let dir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PositionFileStore(directory: dir)
+        let queue = DispatchQueue(label: "SyncTests.batched")
         let writer = BatchedPositionWriter(
             store: store,
             debounceInterval: 0.05,
-            queue: DispatchQueue(label: "SyncTests.batched")
+            queue: queue
         )
         let bookID = UUID()
         writer.schedule(payload(bookID: bookID, chapter: 0, token: 1))
         let latest = payload(bookID: bookID, chapter: 5, token: 500)
         writer.schedule(latest)
-        var loaded: PersistedPosition?
-        for _ in 0..<200 {
-            loaded = store.load(bookID: bookID)
-            if loaded == latest { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(loaded == latest)
+        // Signaled from the writer queue (issue #156), not slept/pollled:
+        // the probe runs after the coalesced write on this serial queue.
+        await awaitWriterQueueDrain(queue, after: 0.1)
+        #expect(!writer.hasPendingWrite)
+        #expect(store.load(bookID: bookID) == latest)
     }
 
     @Test("flush() cancels the timer: no stale rewrite afterwards")
@@ -412,21 +427,25 @@ struct PositionFileStoreTests {
         let dir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PositionFileStore(directory: dir)
+        let queue = DispatchQueue(label: "SyncTests.batchedFlush")
         let writer = BatchedPositionWriter(
             store: store,
             debounceInterval: 0.05,
-            queue: DispatchQueue(label: "SyncTests.batchedFlush")
+            queue: queue
         )
         let bookID = UUID()
         writer.schedule(payload(bookID: bookID, chapter: 1, token: 10))
         #expect(writer.flush() == true)
+        #expect(!writer.hasPendingWrite)
         #expect(store.load(bookID: bookID)?.tokenIndex == 10)
         // A later direct write must survive past the old debounce deadline:
         // if flush had not cancelled the timer, the stale pending position
-        // would be rewritten here.
+        // would be rewritten here. Signaled from the writer queue (issue
+        // #156): an uncancelled timer block (earlier deadline, enqueued
+        // first) would run before this probe on the serial queue.
         let replacement = payload(bookID: bookID, chapter: 9, token: 777)
         try store.save(replacement)
-        try await Task.sleep(nanoseconds: 150_000_000)
+        await awaitWriterQueueDrain(queue, after: 0.12)
         #expect(store.load(bookID: bookID) == replacement)
     }
 }
@@ -758,19 +777,24 @@ struct PositionRestoreWiringTests {
         let dir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PositionFileStore(directory: dir)
+        let queue = DispatchQueue(label: "SyncTests.batchedSecondWindow")
         let writer = BatchedPositionWriter(
             store: store,
             debounceInterval: 0.05,
-            queue: DispatchQueue(label: "SyncTests.batchedSecondWindow")
+            queue: queue
         )
         let bookID = UUID()
+        // Queue-signaled waits (issue #156) replace sleep polling: each
+        // probe runs after that window's write on the serial queue.
         writer.schedule(payloadForWindow(bookID: bookID, token: 1))
-        var loaded = await pollLoad(store: store, bookID: bookID, untilToken: 1)
-        #expect(loaded?.tokenIndex == 1)
+        await awaitWriterQueueDrain(queue, after: 0.1)
+        #expect(!writer.hasPendingWrite)
+        #expect(store.load(bookID: bookID)?.tokenIndex == 1)
 
         writer.schedule(payloadForWindow(bookID: bookID, token: 2))
-        loaded = await pollLoad(store: store, bookID: bookID, untilToken: 2)
-        #expect(loaded?.tokenIndex == 2)
+        await awaitWriterQueueDrain(queue, after: 0.1)
+        #expect(!writer.hasPendingWrite)
+        #expect(store.load(bookID: bookID)?.tokenIndex == 2)
     }
 
     private func payloadForWindow(bookID: UUID, token: Int) -> PersistedPosition {
@@ -778,19 +802,5 @@ struct PositionRestoreWiringTests {
             bookID: bookID, chapterIndex: 0, tokenIndex: token,
             updatedAt: baseDate, sessionSeconds: 1
         )
-    }
-
-    private func pollLoad(
-        store: PositionFileStore,
-        bookID: UUID,
-        untilToken: Int
-    ) async -> PersistedPosition? {
-        var loaded: PersistedPosition?
-        for _ in 0..<200 {
-            loaded = store.load(bookID: bookID)
-            if loaded?.tokenIndex == untilToken { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        return loaded
     }
 }
