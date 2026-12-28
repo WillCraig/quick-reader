@@ -14,13 +14,23 @@ struct ReaderPlaceholderView: View {
     /// run OCR ("Make readable", SPEC §7.2) without resizing first. Nil keeps
     /// the empty-strip state, previews, and tests exactly as before.
     var onMakeReadable: (() -> Void)?
+    /// #115: RootView hosts this view inline in the strip window, so
+    /// `dismiss()` is a no-op. RootView passes an explicit Library
+    /// action; nil keeps `dismiss()` for a presented placeholder.
+    var onBackToLibrary: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
 
-    init(bookTitle: String = "No book open", position: BookPosition = BookPosition(chapterIndex: 0, tokenIndex: 0), onMakeReadable: (() -> Void)? = nil) {
+    init(
+        bookTitle: String = "No book open",
+        position: BookPosition = BookPosition(chapterIndex: 0, tokenIndex: 0),
+        onMakeReadable: (() -> Void)? = nil,
+        onBackToLibrary: (() -> Void)? = nil
+    ) {
         self.bookTitle = bookTitle
         self.position = position
         self.onMakeReadable = onMakeReadable
+        self.onBackToLibrary = onBackToLibrary
     }
 
     var body: some View {
@@ -59,7 +69,12 @@ struct ReaderPlaceholderView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                Button("Back to Library") { dismiss() }
+                Button("Back to Library") {
+                    ReaderPlaceholderBack.perform(
+                        onBackToLibrary: onBackToLibrary,
+                        dismiss: { dismiss() }
+                    )
+                }
                     .buttonStyle(.bordered)
             }
             .padding(.bottom)
@@ -67,6 +82,18 @@ struct ReaderPlaceholderView: View {
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))
+    }
+}
+
+/// Back to Library (#115): prefer the host callback when the placeholder
+/// is shown inline; otherwise dismiss a presented placeholder.
+enum ReaderPlaceholderBack {
+    static func perform(onBackToLibrary: (() -> Void)?, dismiss: () -> Void) {
+        if let onBackToLibrary {
+            onBackToLibrary()
+        } else {
+            dismiss()
+        }
     }
 }
 

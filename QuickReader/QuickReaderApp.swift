@@ -73,11 +73,52 @@ struct QuickReaderApp: App {
     }
 }
 
+/// Root window destination (#115). Strip shape used to ignore Library
+/// entirely, so the placeholder's Back to Library button had nowhere
+/// to go. `stripShowsLibrary` is the in-session result of that tap.
+enum RootWindowDestination: Equatable {
+    case library
+    case resumedReader
+    case stripReader
+    case stripPlaceholder
+}
+
+enum RootWindowRouting {
+    static func destination(
+        windowHeight: CGFloat,
+        returnedToLibrary: Bool,
+        stripShowsLibrary: Bool,
+        hasLastBook: Bool,
+        lastBookIsPdfPageMode: Bool
+    ) -> RootWindowDestination {
+        if windowHeight < StripLayout.maxHeight {
+            // Strip launch still opens the last book / placeholder even
+            // when the persisted resume flag says Library. Only an
+            // explicit Back to Library tap (`stripShowsLibrary`) leaves
+            // the strip surface.
+            if stripShowsLibrary {
+                return .library
+            }
+            if hasLastBook && !lastBookIsPdfPageMode {
+                return .stripReader
+            }
+            return .stripPlaceholder
+        }
+        if !returnedToLibrary && hasLastBook {
+            return .resumedReader
+        }
+        return .library
+    }
+}
+
 private struct RootView: View {
     @Query(sort: \PositionRecord.updatedAt, order: .reverse) private var positions: [PositionRecord]
     @Query(sort: \Book.lastReadAt, order: .reverse) private var books: [Book]
     @AppStorage(SettingsKeys.lastBookID) private var lastBookID = SettingsDefaults.lastBookID
     @AppStorage(SettingsKeys.returnedToLibrary) private var returnedToLibrary = SettingsDefaults.returnedToLibrary
+    /// In-session strip Back to Library (#115). Distinct from the
+    /// persisted resume flag so a strip launch still opens the last book.
+    @State private var stripShowsLibrary = false
     /// EPUB/PDF files handed to us by "Open in Quick Reader" (Mail /
     /// Files / AirDrop, SPEC §7.4 #26), forwarded to LibraryView which
     /// owns the import queue. Held here so a file that arrives while
@@ -120,6 +161,7 @@ private struct RootView: View {
             }
         }
         returnedToLibrary = false
+        stripShowsLibrary = false
         pendingResumeRequest = request
         pendingResumeEpoch &+= 1
     }
@@ -165,36 +207,69 @@ private struct RootView: View {
         return books.first
     }
 
+    private func returnToLibraryFromStrip() {
+        returnedToLibrary = true
+        stripShowsLibrary = true
+    }
+
+    private var libraryStack: some View {
+        NavigationStack {
+            LibraryView(incomingURLs: $pendingIncomingURLs)
+        }
+    }
+
     var body: some View {
         GeometryReader { proxy in
-            if proxy.size.height < StripLayout.maxHeight {
-                // Strip shape (§2): RSVP only, minimal chrome.
-                if let book = lastBook, !book.isPdfPageMode {
-                    // --- Resume Widget (#17) delimited: exact-position override ---
-                    ReaderView(book: book, resumePosition: resumePosition(for: book), resumeModeRaw: pendingResumeRequest?.modeRaw)
-                } else if let book = lastBook, book.isPdfPageMode {
-                    // Steering RUN 2 (#6): only the page-mode branch gets OCR.
-                    ReaderPlaceholderView(
-                        bookTitle: book.title,
-                        position: book.bookPosition,
-                        onMakeReadable: { Task { await makeReadableFromStrip(book) } }
-                    )
-                } else {
-                    ReaderPlaceholderView(
-                        bookTitle: lastBook?.title ?? "No book open",
-                        position: lastBook?.bookPosition ?? BookPosition(chapterIndex: 0, tokenIndex: 0)
-                    )
+            let destination = RootWindowRouting.destination(
+                windowHeight: proxy.size.height,
+                returnedToLibrary: returnedToLibrary,
+                stripShowsLibrary: stripShowsLibrary,
+                hasLastBook: lastBook != nil,
+                lastBookIsPdfPageMode: lastBook?.isPdfPageMode ?? false
+            )
+            Group {
+                switch destination {
+                case .stripReader:
+                    if let book = lastBook {
+                        // --- Resume Widget (#17) delimited: exact-position override ---
+                        ReaderView(book: book, resumePosition: resumePosition(for: book), resumeModeRaw: pendingResumeRequest?.modeRaw)
+                    } else {
+                        libraryStack
+                    }
+                case .stripPlaceholder:
+                    if let book = lastBook, book.isPdfPageMode {
+                        // Steering RUN 2 (#6): only the page-mode branch gets OCR.
+                        ReaderPlaceholderView(
+                            bookTitle: book.title,
+                            position: book.bookPosition,
+                            onMakeReadable: { Task { await makeReadableFromStrip(book) } },
+                            onBackToLibrary: returnToLibraryFromStrip
+                        )
+                    } else {
+                        ReaderPlaceholderView(
+                            bookTitle: lastBook?.title ?? "No book open",
+                            position: lastBook?.bookPosition ?? BookPosition(chapterIndex: 0, tokenIndex: 0),
+                            onBackToLibrary: returnToLibraryFromStrip
+                        )
+                    }
+                case .resumedReader:
+                    if let book = lastBook {
+                        // Resume rule (§3): relaunch returns to last book/mode unless
+                        // the user explicitly went to Library last session.
+                        NavigationStack {
+                            // --- Resume Widget (#17) delimited: exact-position override ---
+                            ReaderView(book: book, resumePosition: resumePosition(for: book), resumeModeRaw: pendingResumeRequest?.modeRaw)
+                        }
+                    } else {
+                        libraryStack
+                    }
+                case .library:
+                    libraryStack
                 }
-            } else if !returnedToLibrary, let book = lastBook {
-                // Resume rule (§3): relaunch returns to last book/mode unless
-                // the user explicitly went to Library last session.
-                NavigationStack {
-                    // --- Resume Widget (#17) delimited: exact-position override ---
-                    ReaderView(book: book, resumePosition: resumePosition(for: book), resumeModeRaw: pendingResumeRequest?.modeRaw)
-                }
-            } else {
-                NavigationStack {
-                    LibraryView(incomingURLs: $pendingIncomingURLs)
+            }
+            .onChange(of: proxy.size.height < StripLayout.maxHeight) { _, isStrip in
+                if !isStrip {
+                    stripShowsLibrary = false
                 }
             }
         }
