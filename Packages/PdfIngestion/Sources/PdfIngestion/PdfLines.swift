@@ -255,10 +255,14 @@ enum PdfLineExtractor {
             }
         }
 
-        return pages.map { page in
+        // Enumerate by array position: page membership is positional
+        // (see doc comment), so the position is also the page index the
+        // page-number plausibility check needs (#141).
+        return pages.enumerated().map { pageIndex, page in
             page.enumerated().compactMap { index, line -> ExtractedLine? in
                 guard isEdge(line, indexInPage: index, pageLineCount: page.count) else { return line }
-                if isStandalonePageNumber(line.text) { return nil }
+                if isStandalonePageNumber(
+                    line.text, pageIndex: pageIndex, pageCount: pageCount) { return nil }
                 if repeatedKeys.contains(line.normalizedForRepetition) { return nil }
                 return line
             }
@@ -266,9 +270,25 @@ enum PdfLineExtractor {
     }
 
     /// "7", "Page 7", "Page 7 of 12", "— 7 —" and similar, as a whole line.
-    static func isStandalonePageNumber(_ rawText: String) -> Bool {
+    ///
+    /// #141: a numeric line is only a page number when its value is a
+    /// plausible folio for *this* document — `1...pageCount` for a page
+    /// at `pageIndex`. Without the range check, any ≤5-digit edge line
+    /// was stripped, deleting numeric headings/years ("1984", "1914")
+    /// from short books. An out-of-range/invalid context never strips.
+    /// (Equality with `pageIndex + 1` is deliberately not required:
+    /// printed folios restart/offset after front matter.)
+    static func isStandalonePageNumber(
+        _ rawText: String,
+        pageIndex: Int,
+        pageCount: Int
+    ) -> Bool {
+        guard pageCount > 0, pageIndex >= 0, pageIndex < pageCount else { return false }
+        func isPlausibleFolio(_ value: Int) -> Bool {
+            value >= 1 && value <= pageCount
+        }
         var text = rawText.trimmingCharacters(in: .whitespaces)
-        // Strip one layer of surrounding decoration punctuation.
+        // Strip surrounding decoration punctuation.
         while let first = text.first, "-–—·•()[]".contains(first) {
             text.removeFirst()
             text = text.trimmingCharacters(in: .whitespaces)
@@ -278,9 +298,12 @@ enum PdfLineExtractor {
             text = text.trimmingCharacters(in: .whitespaces)
         }
         if text.isEmpty { return false }
-        // Pure digits (1–5 of them).
-        if text.count <= 5, text.allSatisfy({ $0.isNumber }) { return true }
-        // "Page N" / "Page N of M" / "Page N/M".
+        // Pure digits whose value could be this document's folio.
+        // `Int(_:)` returns nil (no trap) on overflow for huge inputs.
+        if text.allSatisfy({ $0.isNumber }), let value = Int(text) {
+            return isPlausibleFolio(value)
+        }
+        // "Page N" / "Page N of M" / "Page N/M": N must be plausible.
         let lowered = text.lowercased()
         for prefix in ["page ", "page. ", "page\t"] where lowered.hasPrefix(prefix) {
             let rest = lowered.dropFirst(prefix.count)
@@ -288,7 +311,10 @@ enum PdfLineExtractor {
                 .filter { !$0.isEmpty }
             let alpha = parts.filter { $0.contains(where: { $0.isLetter }) }
             let digits = parts.filter { $0.allSatisfy({ $0.isNumber }) }
-            if alpha.isEmpty || alpha == ["of"], !digits.isEmpty, digits.count <= 2 { return true }
+            if (alpha.isEmpty || alpha == ["of"]), !digits.isEmpty, digits.count <= 2,
+               let first = digits.first, let value = Int(first), isPlausibleFolio(value) {
+                return true
+            }
         }
         return false
     }
