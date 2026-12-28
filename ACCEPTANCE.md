@@ -37,12 +37,12 @@ scripts/run_all_tests.sh            # all suites, teed logs, PASS/FAIL summary
 
 | Suite | Tests | Covers |
 |---|---:|---|
-| `Packages/RsvpEngine` | 121 | Tokenizer/Pacing/ORP.orpIndex/Chunker/RsvpCursor/SessionPacer units |
-| `Packages/EpubKit` | 56 | EPUB3/2 parsing, footnotes, tables, full-text index, partial import |
-| `Packages/PdfIngestion` | 19 | PDF reflow/Path B/OCR, headers, columns, emphasis, outline→chapters (hand-written outline PDF + env-guarded real-Turing check, skips without `LOCAL_TURING_PDF`), fixture-5 OCR quality (env-guarded; skips without `QR_SCANNED_FIXTURE_PDF`) |
+| `Packages/RsvpEngine` | 128 | Tokenizer/Pacing/ORP.orpIndex/Chunker/RsvpCursor/SessionPacer units |
+| `Packages/EpubKit` | 71 | EPUB3/2 parsing, footnotes, tables, full-text index, partial import |
+| `Packages/PdfIngestion` | 31 | PDF reflow/Path B/OCR, headers, columns, emphasis, outline→chapters (hand-written outline PDF + env-guarded real-Turing check, skips without `LOCAL_TURING_PDF`), fixture-5 OCR quality (env-guarded; skips without `QR_SCANNED_FIXTURE_PDF`) |
 | `Packages/Acceptance` | 24 | This harness (below) |
 | App (`QuickReaderTests`) | 257 | Swift Testing app suites on simulator: reader core/ORP/pagination, sync + position file, reading stats, teleprompter sync, settings audit, import routes, book sheets/files, resume widget, search index, token-cache format |
-| **Total** | **477** | |
+| **Total** | **511** | |
 
 Counting method (regenerated 2026-12-27, issue #163): static declaration
 counts — every XCTest `func test…()` under `Packages/*/Tests` plus every
