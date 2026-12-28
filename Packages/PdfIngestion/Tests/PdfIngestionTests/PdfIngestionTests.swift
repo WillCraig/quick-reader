@@ -177,6 +177,56 @@ final class PdfIngestionTests: XCTestCase {
         XCTAssertEqual(result.bookSheetDescription, "Reflowed · 3 pages → 1 chapter")
     }
 
+    // MARK: - Character offsets after hyphen rejoins (#137)
+
+    /// #137: `characterOffset` must index the *original* chapter text
+    /// (lines joined "\n", paragraphs "\n\n" — the shared contract in
+    /// RsvpEngine's Types/Tokenizer), not the hyphen-rejoined text.
+    /// Each dropped hyphen + line break shifts every later token by 2
+    /// in the original; the old code derived offsets (and paragraph 2's
+    /// base) from the joined text, so they drifted after any rejoin.
+    func testOffsetsAfterRejoinedHyphenPointIntoOriginalText() throws {
+        let data = try makePDF(pages: [[
+            .init(text: "This sentence was hyphen-", x: 72, y: 688),
+            .init(text: "ated across a line break here.", x: 72, y: 668),
+            .init(text: "A brand new paragraph starts right here today.", x: 72, y: 608),
+            .init(text: "It keeps going with one more short sentence.", x: 72, y: 588),
+        ]])
+        let result = try PdfIngestor.reflow(pdf: data)
+
+        let originalParagraph1 = "This sentence was hyphen-\nated across a line break here."
+        let originalParagraph2 = "A brand new paragraph starts right here today.\nIt keeps going with one more short sentence."
+        let originalChapter = originalParagraph1 + "\n\n" + originalParagraph2
+
+        // Sanity: the rejoined word really is one token.
+        let hyphenated = try XCTUnwrap(result.tokens.first { $0.text == "hyphenated" })
+
+        // Every token except the rejoined word itself must slice the
+        // original text at its offset.
+        for token in result.tokens where token.text != "hyphenated" {
+            let start = originalChapter.index(originalChapter.startIndex, offsetBy: token.characterOffset)
+            XCTAssertEqual(
+                String(originalChapter[start...].prefix(token.text.count)), token.text,
+                "token \(token.text) at offset \(token.characterOffset) doesn't slice original text")
+        }
+
+        // The rejoined token points at its first fragment in the original.
+        let fragmentStart = try XCTUnwrap(originalChapter.range(of: "hyphen-")?.lowerBound)
+        XCTAssertEqual(
+            hyphenated.characterOffset,
+            originalChapter.distance(from: originalChapter.startIndex, to: fragmentStart))
+
+        // Exact pins: the first token after the rejoin, and paragraph 2's
+        // first token (its base accumulates paragraph 1's original length).
+        let acrossStart = try XCTUnwrap(originalParagraph1.range(of: "across")?.lowerBound)
+        let across = try XCTUnwrap(result.tokens.first { $0.text == "across" })
+        XCTAssertEqual(
+            across.characterOffset,
+            originalParagraph1.distance(from: originalParagraph1.startIndex, to: acrossStart))
+        let paragraph2First = try XCTUnwrap(result.tokens.first { $0.text == "A" })
+        XCTAssertEqual(paragraph2First.characterOffset, originalParagraph1.count + 2)
+    }
+
     func assertSubsequence(_ expected: [String], in actual: [String], file: StaticString = #filePath, line: UInt = #line) {
         var searchFrom = 0
         for token in expected {
