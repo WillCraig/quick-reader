@@ -141,6 +141,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.QuickReader.QuickReaderWidget
+        # Reject extension-unsafe API use at compile time (#162).
+        APPLICATION_EXTENSION_API_ONLY: "YES"
         GENERATE_INFOPLIST_FILE: "YES"
         CODE_SIGN_ENTITLEMENTS: QuickReaderWidget/QuickReaderWidget.entitlements
         ENABLE_PREVIEWS: "YES"
