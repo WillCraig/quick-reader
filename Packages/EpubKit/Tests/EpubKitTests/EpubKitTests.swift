@@ -802,6 +802,115 @@ final class EpubKitTests: XCTestCase {
         }
     }
 
+    // MARK: - Inline text joining, entities, encodings (issues #127, #92)
+
+    /// Issue #127: a word split across inline markup stays joined in
+    /// `textContent` (headings, titles, table cells), while block
+    /// boundaries still separate words.
+    func testTextContentJoinsWordSplitAcrossInlineMarkup() throws {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            + "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>"
+            + "<h1>Hel<em>lo</em> <strong>Wor</strong>ld</h1>"
+            + "<p>one</p><p>two</p>"
+            + "<table><tr><td>Hel<em>lo</em></td><td>again</td></tr></table>"
+            + "</body></html>"
+        let root = try XMLDOMParser.parse(Data(xml.utf8))
+
+        let heading = try XCTUnwrap(root.firstDescendant(where: { $0.name == "h1" }))
+        XCTAssertEqual(heading.textContent, "Hello World")
+        let cell = try XCTUnwrap(root.firstDescendant(where: { $0.name == "td" }))
+        XCTAssertEqual(cell.textContent, "Hello")
+        let row = try XCTUnwrap(root.firstDescendant(where: { $0.name == "tr" }))
+        XCTAssertEqual(row.textContent, "Hello again")
+        XCTAssertEqual(root.textContent, "Hello World one two Hello again")
+    }
+
+    /// Issue #92: named entities missing from the table (and wholly
+    /// made-up ones) must not fail the chapter — previously one such
+    /// entity made XMLParser abort and the chapter was skipped.
+    func testUnknownHTMLEntitiesDoNotLoseChapter() throws {
+        let container = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Entity Book</dc:title><dc:language>en</dc:language></metadata>
+        <manifest><item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/></manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let chapter = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Entities</title></head><body>
+        <h1>Chap<em>ter</em> One</h1>
+        <p>Alpha &shy; beta &thinsp; gamma &hearts; delta &nosuchentity; epsilon.</p>
+        </body></html>
+        """
+        let epub = makeZip(files: [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("content.opf", Data(opf.utf8), false),
+            ("chapter1.xhtml", Data(chapter.utf8), false),
+        ])
+        let book = try EpubParser.parse(data: epub, fileName: "entities.epub")
+
+        XCTAssertEqual(book.chapters.count, 1)
+        // Heading fallback title goes through textContent (#127 join).
+        XCTAssertEqual(book.chapters[0].title, "Chapter One")
+        XCTAssertFalse(book.warnings.contains { $0.contains("could not be read") },
+                       "warnings: \(book.warnings.joined(separator: "; "))")
+        let tokenText = book.chapters[0].tokens.map(\.text).joined(separator: " ")
+        XCTAssertTrue(tokenText.contains("Alpha"), tokenText)
+        XCTAssertTrue(tokenText.contains("epsilon"), tokenText)
+        XCTAssertTrue(tokenText.contains("♥"), tokenText) // &hearts; resolved, not dropped
+        XCTAssertFalse(tokenText.contains("&shy;"), tokenText)
+        XCTAssertFalse(tokenText.contains("&nosuchentity;"), tokenText)
+    }
+
+    /// Issue #92: a UTF-16 XHTML chapter (BOM + declared encoding,
+    /// with named entities that need rewriting) parses end to end;
+    /// BOM-less UTF-16BE also parses through the DOM parser.
+    func testUTF16XHTMLChapterParses() throws {
+        let container = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Utf16 Book</dc:title><dc:language>en</dc:language></metadata>
+        <manifest><item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/></manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let chapterText = """
+        <?xml version="1.0" encoding="UTF-16"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Utf16</title></head><body>
+        <h1>Utf<em>16</em> Heading</h1>
+        <p>Encoded &mdash; text &hearts; here.</p>
+        </body></html>
+        """
+        var chapterData = Data([0xFF, 0xFE]) // UTF-16LE BOM
+        chapterData.append(try XCTUnwrap(chapterText.data(using: .utf16LittleEndian)))
+        let epub = makeZip(files: [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("content.opf", Data(opf.utf8), false),
+            ("chapter1.xhtml", chapterData, false),
+        ])
+        let book = try EpubParser.parse(data: epub, fileName: "utf16.epub")
+
+        XCTAssertEqual(book.chapters.count, 1)
+        XCTAssertEqual(book.chapters[0].title, "Utf16 Heading")
+        let tokenText = book.chapters[0].tokens.map(\.text).joined(separator: " ")
+        XCTAssertTrue(tokenText.contains("Encoded"), tokenText)
+        XCTAssertTrue(tokenText.contains("here"), tokenText)
+        XCTAssertTrue(tokenText.contains("♥"), tokenText) // &hearts; rewritten despite UTF-16
+
+        // BOM-less UTF-16BE through the DOM parser directly.
+        let beText = "<?xml version=\"1.0\" encoding=\"UTF-16BE\"?><html><body><p>Big endian &copy; ok</p></body></html>"
+        let beData = try XCTUnwrap(beText.data(using: .utf16BigEndian))
+        let root = try XMLDOMParser.parse(beData)
+        XCTAssertTrue(root.textContent.contains("Big endian"), root.textContent)
+        XCTAssertTrue(root.textContent.contains("©"), root.textContent) // &copy; -> U+00A9
+    }
+
     func testBookPositionOrdering() {
         XCTAssertTrue(BookPosition(chapterIndex: 0, tokenIndex: 5) < BookPosition(chapterIndex: 1, tokenIndex: 0))
         XCTAssertTrue(BookPosition(chapterIndex: 1, tokenIndex: 2) < BookPosition(chapterIndex: 1, tokenIndex: 3))
