@@ -527,6 +527,16 @@ public enum PdfIngestor {
                         let sourceLine = paragraph[sourceLineIndex]
                         let isLastTokenOfParagraph = endCharIndex >= joined.count
                             || joined[joined.index(joined.startIndex, offsetBy: endCharIndex)...].firstIndex(where: { !$0.isWhitespace }) == nil
+                        // #136: pass the next token so contextual
+                        // abbreviations (sentence-final `etc.`) class
+                        // like RsvpEngine in the production PDF stream.
+                        let nextTokenText: String? = {
+                            guard endCharIndex < joined.count else { return nil }
+                            let suffix = joined[joined.index(joined.startIndex, offsetBy: endCharIndex)...]
+                            let trimmed = suffix.drop(while: { $0.isWhitespace })
+                            guard !trimmed.isEmpty else { return nil }
+                            return String(trimmed.prefix(while: { !$0.isWhitespace }))
+                        }()
                         let token = Token(
                             text: tokenText,
                             chapterIndex: chapterIndex,
@@ -540,7 +550,8 @@ public enum PdfIngestor {
                             isItalic: sourceLine.isItalic,
                             isBold: sourceLine.isBold,
                             punctuationClass: PdfTokenizer.punctuationClass(
-                                of: tokenText, isParagraphEnd: isLastTokenOfParagraph)
+                                of: tokenText, isParagraphEnd: isLastTokenOfParagraph,
+                                nextTokenText: nextTokenText)
                         )
                         if pageStartPosition == nil {
                             pageStartPosition = BookPosition(
