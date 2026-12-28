@@ -28,9 +28,11 @@ public enum EpubError: Error, Equatable, Sendable {
     case missingFile(file: String, path: String)
     /// Every spine chapter failed to parse, so no partial book exists.
     case noChaptersParsed(file: String)
-    /// The archive carries `META-INF/encryption.xml`: the book is
-    /// DRM-protected (copy-protected), which Quick Reader does not open
-    /// (SPEC §1 non-goal: DRM books cannot be imported, stated plainly).
+    /// `META-INF/encryption.xml` encrypts content documents/OPF with a
+    /// content cipher: the book is DRM-protected (copy-protected),
+    /// which Quick Reader does not open (SPEC §1 non-goal: DRM books
+    /// cannot be imported, stated plainly). Font obfuscation alone
+    /// (IDPF/Adobe entries in that file) does not raise this (issue #89).
     case drmProtected(file: String)
 
     /// User-facing sentence naming file and problem.

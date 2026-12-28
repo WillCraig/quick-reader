@@ -513,9 +513,12 @@ final class EpubKitTests: XCTestCase {
     // MARK: - DRM + non-linear spine (issue #37 ingestion halves)
 
     func testDRMProtectedEPUBThrowsDedicatedError() {
-        // Otherwise-valid EPUB + META-INF/encryption.xml: must fail as
-        // DRM-protected (SPEC §1 non-goal), not "no chapters parsed".
-        let data = makeEPUB3Fixture(includeEncryptionXML: true)
+        // Otherwise-valid EPUB whose encryption.xml encrypts the OPF
+        // and a chapter with a content cipher (AES-128-CBC): must fail
+        // as DRM-protected (SPEC §1 non-goal), not "no chapters parsed"
+        // (issue #89: presence of the file alone is no longer enough —
+        // see the font-obfuscation test below).
+        let data = makeEPUB3Fixture(encryptionXML: encryptionDocument(contentEncryptedDataXML))
         XCTAssertThrowsError(try EpubParser.parse(data: data, fileName: "drm.epub")) { error in
             guard let epubError = error as? EpubError,
                   case .drmProtected(let file) = epubError else {
@@ -524,6 +527,66 @@ final class EpubKitTests: XCTestCase {
             XCTAssertEqual(file, "drm.epub")
             XCTAssertTrue(epubError.message.contains("DRM-protected"), epubError.message)
             XCTAssertTrue(epubError.message.contains("DRM-free"), epubError.message)
+        }
+    }
+
+    /// Issue #89: an EPUB whose encryption.xml only declares IDPF/Adobe
+    /// font obfuscation is readable and must open like the plain
+    /// fixture — through both the full parse and the lightweight
+    /// manifest-image API (which shares the DRM check).
+    func testFontObfuscatedEPUBOpensSuccessfully() throws {
+        let data = makeEPUB3Fixture(encryptionXML: encryptionDocument(fontObfuscatedEncryptedDataXML))
+
+        let book = try EpubParser.parse(data: data, fileName: "font-obfuscated.epub")
+        XCTAssertEqual(book.metadata.title, "The Quiet Comet")
+        XCTAssertEqual(book.chapters.count, 2)
+        XCTAssertEqual(book.chapters[0].tokens.count, 31)
+        XCTAssertEqual(book.chapters[1].tokens.count, 20)
+        XCTAssertTrue(book.warnings.isEmpty, "font obfuscation should not warn: \(book.warnings)")
+
+        XCTAssertEqual(
+            try EpubParser.manifestImages(data: data, fileName: "font-obfuscated.epub").map(\.href),
+            ["OEBPS/images/cover.png", "OEBPS/images/diagram.png"])
+    }
+
+    /// Issue #89: font obfuscation alongside genuine content
+    /// encryption is still DRM — the content entry must not be masked
+    /// by the ignorable font entries around it.
+    func testMixedFontAndContentEncryptionStillRejected() {
+        let fragments = fontObfuscatedEncryptedDataXML + contentEncryptedDataXML
+        let data = makeEPUB3Fixture(encryptionXML: encryptionDocument(fragments))
+        XCTAssertThrowsError(try EpubParser.parse(data: data, fileName: "mixed.epub")) { error in
+            guard let epubError = error as? EpubError, case .drmProtected = epubError else {
+                return XCTFail("expected EpubError.drmProtected, got \(error)")
+            }
+        }
+    }
+
+    /// Issue #89 judgment call: an encryption.xml that cannot be
+    /// understood (unparseable XML, or a content-cipher entry with no
+    /// CipherData at all — the shape of the pre-fix fixture) fails
+    /// closed as DRM, preserving the old presence-based stance rather
+    /// than falling through to a misleading "no chapters parsed".
+    func testUnusableEncryptionXMLFailsClosedAsDRM() {
+        let malformed = makeEPUB3Fixture(encryptionXML: "this is not xml <<<")
+        XCTAssertThrowsError(try EpubParser.parse(data: malformed, fileName: "malformed-encryption.epub")) { error in
+            guard let epubError = error as? EpubError, case .drmProtected = epubError else {
+                return XCTFail("expected EpubError.drmProtected for malformed encryption.xml, got \(error)")
+            }
+        }
+
+        let cipherless = """
+        <encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\
+        <EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#">\
+        <EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>\
+        </EncryptedData></encryption>
+        """
+        let noCipherData = makeEPUB3Fixture(
+            encryptionXML: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + cipherless)
+        XCTAssertThrowsError(try EpubParser.parse(data: noCipherData, fileName: "cipherless.epub")) { error in
+            guard let epubError = error as? EpubError, case .drmProtected = epubError else {
+                return XCTFail("expected EpubError.drmProtected for CipherData-less entry, got \(error)")
+            }
         }
     }
 
@@ -1061,7 +1124,45 @@ final class EpubKitTests: XCTestCase {
         Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4])
     }
 
-    private func makeEPUB3Fixture(deflate: Bool = false, spineIncludesMissingChapter: Bool = false, includeEncryptionXML: Bool = false) -> Data {
+    /// Wraps `EncryptedData` fragments in a container-namespace
+    /// `encryption` document (issue #89 fixtures).
+    private func encryptionDocument(_ fragments: String) -> String {
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            + "<encryption xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+            + fragments
+            + "</encryption>"
+    }
+
+    /// Genuine DRM shape: AES-128-CBC (a content cipher) over the OPF
+    /// and a chapter. The declared targets mirror this fixture's paths.
+    private var contentEncryptedDataXML: String {
+        "<EncryptedData xmlns=\"http://www.w3.org/2001/04/xmlenc#\">"
+            + "<EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes128-cbc\"/>"
+            + "<CipherData><CipherReference URI=\"OEBPS/content.opf\"/></CipherData>"
+            + "</EncryptedData>"
+            + "<EncryptedData xmlns=\"http://www.w3.org/2001/04/xmlenc#\">"
+            + "<EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes128-cbc\"/>"
+            + "<CipherData><CipherReference URI=\"OEBPS/chapter1.xhtml\"/></CipherData>"
+            + "</EncryptedData>"
+    }
+
+    /// Readable-book shape (issue #89): IDPF + Adobe font obfuscation
+    /// over embedded fonts only. The chapters in this fixture stay
+    /// plaintext and reference no fonts, so — as in a real
+    /// font-obfuscated EPUB — only the encryption declarations differ
+    /// from the plain fixture.
+    private var fontObfuscatedEncryptedDataXML: String {
+        "<EncryptedData xmlns=\"http://www.w3.org/2001/04/xmlenc#\">"
+            + "<EncryptionMethod Algorithm=\"http://www.idpf.org/2008/embedding\"/>"
+            + "<CipherData><CipherReference URI=\"OEBPS/fonts/body.otf\"/></CipherData>"
+            + "</EncryptedData>"
+            + "<EncryptedData xmlns=\"http://www.w3.org/2001/04/xmlenc#\">"
+            + "<EncryptionMethod Algorithm=\"http://ns.adobe.com/pdf/enc#RC\"/>"
+            + "<CipherData><CipherReference URI=\"OEBPS/fonts/display.ttf\"/></CipherData>"
+            + "</EncryptedData>"
+    }
+
+    private func makeEPUB3Fixture(deflate: Bool = false, spineIncludesMissingChapter: Bool = false, encryptionXML: String? = nil) -> Data {
         let missingItem = spineIncludesMissingChapter
             ? "<item id=\"chX\" href=\"missing.xhtml\" media-type=\"application/xhtml+xml\"/>"
             : ""
@@ -1135,16 +1236,13 @@ final class EpubKitTests: XCTestCase {
             ("OEBPS/images/cover.png", coverBytes, deflate),
             ("OEBPS/images/diagram.png", diagramBytes, deflate),
         ]
-        if includeEncryptionXML {
-            // Fake Adobe-style encryption declaration: presence alone is
-            // the DRM signal — the chapters here are readable, so only
-            // the dedicated check can catch this fixture.
-            let encryption = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                + "<encryption xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
-                + "<EncryptedData xmlns=\"http://www.w3.org/2001/04/xmlenc#\">"
-                + "<EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#aes128-cbc\"/>"
-                + "</EncryptedData></encryption>"
-            files.append(("META-INF/encryption.xml", Data(encryption.utf8), false))
+        if let encryptionXML {
+            // Caller-supplied META-INF/encryption.xml (issue #89
+            // fixtures: content cipher, font obfuscation, mixed, or
+            // deliberately malformed). The chapters here stay readable,
+            // so only the dedicated encryption.xml check can catch the
+            // DRM shapes.
+            files.append(("META-INF/encryption.xml", Data(encryptionXML.utf8), false))
         }
         return makeZip(files: files)
     }
