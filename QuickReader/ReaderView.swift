@@ -1436,6 +1436,9 @@ struct PdfPagePane: View {
 
     @State private var pageIndex = 0
     @State private var pageImage: UIImage?
+    @State private var loadError: String?
+    @State private var loadRequestID = 0
+    @State private var retryCount = 0
 
     var body: some View {
         VStack(spacing: 12) {
@@ -1447,6 +1450,15 @@ struct PdfPagePane: View {
                     // [a11y #36] Scanned page as one named image element.
                     .accessibilityLabel("PDF page \(pageIndex + 1) of \(max(1, book.pdfPageCount))")
                     .accessibilityAddTraits(.isImage)
+            } else if let loadError {
+                ContentUnavailableView {
+                    Label("Couldn't render this page", systemImage: "doc.richtext")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button("Retry") { retryCount += 1 }
+                }
+                .frame(maxHeight: .infinity)
             } else {
                 ProgressView("Rendering page…").frame(maxHeight: .infinity)
             }
@@ -1479,20 +1491,53 @@ struct PdfPagePane: View {
             Text("OCR runs on-device only when you tap — never automatically.")
                 .font(.caption2).foregroundStyle(.tertiary)
         }
-        .task(id: pageIndex) { await loadPage() }
+        .task(id: PdfPageLoadTaskID(pageIndex: pageIndex, retryCount: retryCount)) {
+            await loadPage()
+        }
     }
 
     private func loadPage() async {
-        guard let url = TokenCacheStore.sourceURL(for: book) else { return }
-        // PdfIngestion renders synchronously; hop off by doing it in a detached task.
+        loadRequestID += 1
+        let requestID = loadRequestID
         let idx = pageIndex
-        pageImage = await Task.detached(priority: .userInitiated) {
-            guard let data = try? PdfIngestion_PdfData(url) else { return nil }
-            guard let cg = try? PdfIngestor.renderPage(pdf: data, pageIndex: idx, scale: 2) else { return nil }
-            return UIImage(cgImage: cg)
-        }.value
+        pageImage = nil
+        loadError = nil
+
+        guard let url = TokenCacheStore.sourceURL(for: book) else {
+            guard shouldApply(requestID) else { return }
+            loadError = PdfPagePaneLoadPolicy.message(for: .missingSource)
+            return
+        }
+        // PdfIngestion renders synchronously; hop off the main actor in a
+        // structured async call so `.task(id:)` cancellation is visible
+        // when the result comes back (#110).
+        let image = await renderPdfPageOffMain(url: url, pageIndex: idx)
+        guard shouldApply(requestID) else { return }
+        if let image {
+            pageImage = image
+        } else {
+            loadError = PdfPagePaneLoadPolicy.message(for: .renderFailed)
+        }
+    }
+
+    private func shouldApply(_ requestID: Int) -> Bool {
+        PdfPagePaneLoadPolicy.shouldApplyResult(
+            requestID: requestID,
+            currentRequestID: loadRequestID,
+            isCancelled: Task.isCancelled
+        )
     }
 }
 
-// Tiny indirection so the detached task captures Data, not a URL (Sendable).
-private func PdfIngestion_PdfData(_ url: URL) throws -> Data { try Data(contentsOf: url) }
+private struct PdfPageLoadTaskID: Equatable {
+    var pageIndex: Int
+    var retryCount: Int
+}
+
+/// Renders one PDF page off the main actor without `Task.detached`, so
+/// the caller's cancellation still applies when the raster returns.
+nonisolated private func renderPdfPageOffMain(url: URL, pageIndex: Int) async -> UIImage? {
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    guard let cg = try? PdfIngestor.renderPage(pdf: data, pageIndex: pageIndex, scale: 2) else { return nil }
+    return UIImage(cgImage: cg)
+}
