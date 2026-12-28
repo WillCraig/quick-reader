@@ -402,8 +402,27 @@ struct LinearSearchTests {
         let results = LinearSearch.search(query: "quick brown", chapters: chapters)
         #expect(results == [BookPosition(chapterIndex: 0, tokenIndex: 1)])
         let single = LinearSearch.search(query: "QUICK", chapters: chapters)
-        #expect(single.count == 2)
+        #expect(single == [
+            BookPosition(chapterIndex: 0, tokenIndex: 1),
+            BookPosition(chapterIndex: 1, tokenIndex: 1),
+        ])
+        #expect(LinearSearch.search(query: "quick", chapters: chapters, limit: 1) == [BookPosition(chapterIndex: 0, tokenIndex: 1)])
         #expect(LinearSearch.search(query: "", chapters: chapters).isEmpty)
+    }
+
+    @Test("Match beside U+0130 maps to its starting token (#120)")
+    func dottedCapitalI() {
+        // U+0130 lowercases to two scalars (i + combining dot above);
+        // matches inside or after such a token belong to that token.
+        let chapters: [[Token]] = [[
+            token("İİx", 0), token("y", 1), token("target", 2),
+        ]]
+        #expect(LinearSearch.search(query: "x", chapters: chapters) == [BookPosition(chapterIndex: 0, tokenIndex: 0)])
+        #expect(LinearSearch.search(query: "target", chapters: chapters) == [BookPosition(chapterIndex: 0, tokenIndex: 2)])
+        #expect(LinearSearch.search(query: "İ", chapters: chapters) == [
+            BookPosition(chapterIndex: 0, tokenIndex: 0),
+            BookPosition(chapterIndex: 0, tokenIndex: 0),
+        ])
     }
 }
 

@@ -527,14 +527,24 @@ public enum LinearSearch {
         var results: [BookPosition] = []
         for (chapterIndex, chapter) in chapters.enumerated() {
             // Sliding window in characters over token texts joined by spaces.
-            var joined = ""
-            var starts: [Int] = [] // character offset of each token in joined
+            // Offsets are tracked numerically in the lowercased haystack
+            // being searched: `joined.count` per token was O(chapter²),
+            // and original-space offsets mis-map when lowercasing changes
+            // length (e.g. U+0130 -> i + combining dot above).
+            var haystack = ""
+            var starts: [Int] = [] // character offset of each token in haystack
+            starts.reserveCapacity(chapter.count)
+            var offset = 0
             for token in chapter {
-                if !joined.isEmpty { joined += " " }
-                starts.append(joined.count)
-                joined += token.text
+                if !haystack.isEmpty {
+                    haystack += " "
+                    offset += 1
+                }
+                starts.append(offset)
+                let lowered = token.text.lowercased()
+                haystack += lowered
+                offset += lowered.count
             }
-            let haystack = joined.lowercased()
             var searchRange = haystack.startIndex..<haystack.endIndex
             while results.count < limit,
                   let found = haystack.range(of: needle, range: searchRange) {
