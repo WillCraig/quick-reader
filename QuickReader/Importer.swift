@@ -837,20 +837,59 @@ public enum TokenCacheStore {
     }
 }
 
-/// Inserts a prepared import into SwiftData (main-actor; §7.4 replace keeps
-/// the reading place when the new stream has the same shape).
+/// Inserts a prepared import into SwiftData (main-actor; §7.4 replace).
+///
+/// Replacing a duplicate (#98): the old `Book` record is deleted, and
+/// its cascade relationships would take highlights, bookmarks,
+/// reading sessions and per-book settings with it. So before the
+/// delete, those records are re-pointed at the new `Book` (their
+/// chapter/token indices remapped into the new stream — see
+/// `mappedPosition`), collection membership carries over, and the
+/// shelf / progress / timestamps are preserved from the old record.
+/// The reading position is mapped robustly (exact match, then chapter
+/// title, then progress ratio) instead of surviving only when the
+/// new stream has exactly the same shape as the old.
+///
+/// Code-side migration only — no schema change. Models.swift keeps
+/// its cascade delete rules (correct for a real delete via
+/// `BookDeleter`); re-pointing first empties the old book's
+/// relationships, so the cascade has nothing left to delete.
+///
+/// Known gap (#98, documented): device-local state keyed by the old
+/// book's UUID — the crash-safe position file, the verse-step choice,
+/// the local-only registry entry, `lastBookID`, and the resume-widget
+/// snapshot — is NOT migrated, because the replacement is a new
+/// `Book` with a fresh UUID. The mapped SwiftData position above is
+/// the resume truth and survives; the file/defaults entries are
+/// orphaned conveniences the reader recreates for the new id on next
+/// use. Migrating them needs file/defaults seams on this inserter.
 @MainActor
 public enum BookInserter {
     @discardableResult
     public static func insert(_ prepared: PreparedBook, into context: ModelContext, replacing existing: Book? = nil) -> Book {
-        var preservedPosition: BookPosition?
+        let newChapters: [(title: String, tokenCount: Int)] =
+            prepared.chapters.map { ($0.title, $0.tokens.count) }
+
+        // Capture the old stream shape + position before anything is
+        // deleted (post-delete relationship reads are unsafe, #95).
+        var oldChapters: [(title: String, tokenCount: Int)] = []
+        var mappedPosition: BookPosition?
         if let existing {
-            let oldWords = existing.wordCount
-            if oldWords == prepared.wordCount && existing.chapterCount == prepared.chapters.count {
-                preservedPosition = existing.bookPosition
+            oldChapters = (existing.chapters ?? [])
+                .sorted { $0.chapterIndex < $1.chapterIndex }
+                .map { ($0.title, $0.tokenCount) }
+            if !prepared.isPdfPageMode {
+                mappedPosition = Self.mappedPosition(
+                    from: existing.bookPosition,
+                    oldChapters: oldChapters,
+                    oldWordCount: existing.wordCount,
+                    oldChapterCount: existing.chapterCount,
+                    newChapters: newChapters,
+                    newWordCount: prepared.wordCount
+                )
             }
-            context.delete(existing)
         }
+
         let book = Book(
             title: prepared.title, author: prepared.author, format: prepared.format,
             shelf: .wantToRead
@@ -868,19 +907,236 @@ public enum BookInserter {
         book.tokenCacheFileName = prepared.tokenCacheFileName
         book.coverData = prepared.coverData
         book.fileHash = prepared.fileHash
+        if let existing {
+            // The replacement is the same book to the user: keep its
+            // shelf placement and library timestamps.
+            book.shelf = existing.shelf
+            book.lastReadAt = existing.lastReadAt
+            book.createdAt = existing.createdAt
+        }
         book.chapters = prepared.chapters.enumerated().map {
             ChapterInfoRecord(chapterIndex: $0.offset, title: $0.element.title, tokenCount: $0.element.tokens.count)
         }
         if !prepared.isPdfPageMode {
-            book.position = PositionRecord(
-                chapterIndex: preservedPosition?.chapterIndex ?? 0,
-                tokenIndex: preservedPosition?.tokenIndex ?? 0
+            let position = PositionRecord(
+                chapterIndex: mappedPosition?.chapterIndex ?? 0,
+                tokenIndex: mappedPosition?.tokenIndex ?? 0
             )
-            book.shelf = preservedPosition != nil ? .currentlyReading : .wantToRead
+            if let existingPosition = existing?.position {
+                // Keep the §9 conflict metadata with the mapped place.
+                position.updatedAt = existingPosition.updatedAt
+                position.lastSessionSeconds = existingPosition.lastSessionSeconds
+            }
+            book.position = position
+            if let existing, prepared.wordCount > 0, let mappedPosition {
+                // Recompute progress against the NEW stream (the old
+                // fraction described the old stream's shape).
+                var read = mappedPosition.tokenIndex
+                for index in 0..<mappedPosition.chapterIndex where newChapters.indices.contains(index) {
+                    read += newChapters[index].tokenCount
+                }
+                book.progressFraction = min(1, Double(read) / Double(prepared.wordCount))
+            } else if let existing {
+                book.progressFraction = existing.progressFraction
+            }
         }
         context.insert(book)
+
+        if let existing {
+            Self.migrateAnnotations(
+                from: existing, to: book,
+                oldChapters: oldChapters, oldWordCount: existing.wordCount,
+                newChapters: newChapters, newWordCount: prepared.wordCount
+            )
+            context.delete(existing)
+        }
         context.saveOrLog("insert imported book")
         return book
+    }
+
+    /// Re-points the old book's highlights, bookmarks, reading
+    /// sessions, per-book settings and collection membership at the
+    /// new book, remapping stream indices into the new stream.
+    /// Called while both books are in the context, before the old
+    /// record is deleted, so the cascade rules find empty
+    /// relationships on the old book and delete nothing.
+    private static func migrateAnnotations(
+        from existing: Book,
+        to book: Book,
+        oldChapters: [(title: String, tokenCount: Int)],
+        oldWordCount: Int,
+        newChapters: [(title: String, tokenCount: Int)],
+        newWordCount: Int
+    ) {
+        func map(_ chapterIndex: Int, _ tokenIndex: Int) -> BookPosition {
+            mappedPosition(
+                from: BookPosition(chapterIndex: chapterIndex, tokenIndex: tokenIndex),
+                oldChapters: oldChapters, oldWordCount: oldWordCount,
+                oldChapterCount: oldChapters.count,
+                newChapters: newChapters, newWordCount: newWordCount
+            )
+        }
+
+        let highlights = existing.highlights ?? []
+        for highlight in highlights {
+            let oldChapter = highlight.chapterIndex
+            let start = map(oldChapter, highlight.tokenIndex)
+            highlight.chapterIndex = start.chapterIndex
+            highlight.tokenIndex = start.tokenIndex
+            if let endTokenIndex = highlight.endTokenIndex {
+                let end = map(oldChapter, endTokenIndex)
+                // Keep the range inside the mapped chapter; a highlight
+                // whose end landed in another chapter collapses to a
+                // point at its (mapped) start rather than spanning.
+                highlight.endTokenIndex = end.chapterIndex == start.chapterIndex
+                    ? max(start.tokenIndex, end.tokenIndex)
+                    : start.tokenIndex
+            }
+            highlight.book = book
+        }
+        if !highlights.isEmpty { book.highlights = highlights }
+
+        let bookmarks = existing.bookmarks ?? []
+        for bookmark in bookmarks {
+            let mapped = map(bookmark.chapterIndex, bookmark.tokenIndex)
+            bookmark.chapterIndex = mapped.chapterIndex
+            bookmark.tokenIndex = mapped.tokenIndex
+            bookmark.book = book
+        }
+        if !bookmarks.isEmpty { book.bookmarks = bookmarks }
+
+        let sessions = existing.sessions ?? []
+        for session in sessions {
+            let start = map(session.startChapterIndex, session.startTokenIndex)
+            session.startChapterIndex = start.chapterIndex
+            session.startTokenIndex = start.tokenIndex
+            let end = map(session.endChapterIndex, session.endTokenIndex)
+            session.endChapterIndex = end.chapterIndex
+            session.endTokenIndex = end.tokenIndex
+            session.book = book
+        }
+        if !sessions.isEmpty { book.sessions = sessions }
+
+        if let settings = existing.settings {
+            settings.book = book
+            book.settings = settings
+        }
+
+        let collections = existing.collections ?? []
+        if !collections.isEmpty {
+            book.collections = collections
+            for collection in collections {
+                var books = collection.books ?? []
+                if !books.contains(where: { $0 === book }) {
+                    books.append(book)
+                    collection.books = books
+                }
+            }
+        }
+    }
+
+    /// Maps a position in the old token stream into the new stream
+    /// (#98). Preference order:
+    /// 1. Exact shape match (same word + chapter counts, the
+    ///    pre-#98 rule): keep the position verbatim, clamped.
+    /// 2. Chapter-title match: the old chapter's normalized title
+    ///    found in the new stream (closest relative position when a
+    ///    title repeats), token scaled by the chapter-size ratio.
+    /// 3. Global progress ratio: the position's fraction through the
+    ///    old stream applied to the new stream, clamped into bounds.
+    /// Returns the start of the book when the new stream is empty.
+    /// Pure (no model access), hence `nonisolated` despite the enum's
+    /// `@MainActor` isolation — unit-testable without a context.
+    nonisolated static func mappedPosition(
+        from position: BookPosition,
+        oldChapters: [(title: String, tokenCount: Int)],
+        oldWordCount: Int,
+        oldChapterCount: Int,
+        newChapters: [(title: String, tokenCount: Int)],
+        newWordCount: Int
+    ) -> BookPosition {
+        guard !newChapters.isEmpty, newWordCount > 0 else {
+            return BookPosition(chapterIndex: 0, tokenIndex: 0)
+        }
+
+        // 1. Exact match — unchanged stream shape, keep verbatim.
+        if oldWordCount == newWordCount && oldChapterCount == newChapters.count {
+            return clamped(position, in: newChapters)
+        }
+
+        // 2. Chapter-title match, token scaled within the chapter.
+        if oldChapters.indices.contains(position.chapterIndex) {
+            let oldChapter = oldChapters[position.chapterIndex]
+            let needle = DuplicateDetector.normalize(oldChapter.title)
+            if !needle.isEmpty {
+                let matches = newChapters.enumerated()
+                    .filter { DuplicateDetector.normalize($0.element.title) == needle }
+                    .map(\.offset)
+                if !matches.isEmpty {
+                    let target = matches.min(by: {
+                        abs(relativePosition($0, in: newChapters.count)
+                            - relativePosition(position.chapterIndex, in: oldChapters.count))
+                            < abs(relativePosition($1, in: newChapters.count)
+                                  - relativePosition(position.chapterIndex, in: oldChapters.count))
+                    }) ?? matches[0]
+                    let newCount = newChapters[target].tokenCount
+                    guard newCount > 0 else {
+                        return BookPosition(chapterIndex: target, tokenIndex: 0)
+                    }
+                    let scaled: Int
+                    if oldChapter.tokenCount > 0 {
+                        scaled = Int((Double(position.tokenIndex) * Double(newCount)
+                                      / Double(oldChapter.tokenCount)).rounded())
+                    } else {
+                        scaled = position.tokenIndex
+                    }
+                    return BookPosition(
+                        chapterIndex: target,
+                        tokenIndex: min(max(scaled, 0), newCount - 1)
+                    )
+                }
+            }
+        }
+
+        // 3. Global progress ratio through the whole stream.
+        let oldTotal = oldWordCount > 0
+            ? oldWordCount
+            : oldChapters.reduce(0) { $0 + $1.tokenCount }
+        guard oldTotal > 0 else { return BookPosition(chapterIndex: 0, tokenIndex: 0) }
+        var offset = position.tokenIndex
+        for index in 0..<position.chapterIndex where oldChapters.indices.contains(index) {
+            offset += oldChapters[index].tokenCount
+        }
+        offset = min(max(offset, 0), oldTotal - 1)
+        let ratio = Double(offset) / Double(oldTotal)
+        var newOffset = Int((ratio * Double(newWordCount)).rounded())
+        newOffset = min(max(newOffset, 0), newWordCount - 1)
+        for (index, chapter) in newChapters.enumerated() {
+            if newOffset < chapter.tokenCount {
+                return BookPosition(chapterIndex: index, tokenIndex: newOffset)
+            }
+            newOffset -= chapter.tokenCount
+        }
+        let last = newChapters.count - 1
+        return BookPosition(
+            chapterIndex: last,
+            tokenIndex: newChapters[last].tokenCount > 0 ? newChapters[last].tokenCount - 1 : 0
+        )
+    }
+
+    private nonisolated static func relativePosition(_ index: Int, in count: Int) -> Double {
+        count > 0 ? Double(index) / Double(count) : 0
+    }
+
+    private nonisolated static func clamped(
+        _ position: BookPosition,
+        in chapters: [(title: String, tokenCount: Int)]
+    ) -> BookPosition {
+        guard !chapters.isEmpty else { return BookPosition(chapterIndex: 0, tokenIndex: 0) }
+        let chapter = min(max(position.chapterIndex, 0), chapters.count - 1)
+        let count = chapters[chapter].tokenCount
+        let token = count > 0 ? min(max(position.tokenIndex, 0), count - 1) : 0
+        return BookPosition(chapterIndex: chapter, tokenIndex: token)
     }
 }
 
