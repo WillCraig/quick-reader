@@ -237,8 +237,11 @@ Custom central-directory reader (`ZipReader.swift`):
 `unsupportedZipFeature`, `missingContainerXML`, `invalidContainerXML`,
 `missingOPF`, `invalidOPF`, `missingFile`, `noChaptersParsed`,
 `drmProtected` — each with `message` naming file + problem.
-`drmProtected` is thrown before any parsing when the archive carries
-`META-INF/encryption.xml` (SPEC §1: DRM books cannot be imported).
+`drmProtected` is thrown before any parsing when
+`META-INF/encryption.xml` encrypts a content document/OPF with a
+content cipher (SPEC §1: DRM books cannot be imported). IDPF/Adobe
+font-obfuscation entries in that file do not trigger it (issue #89);
+an unreadable/malformed `encryption.xml` fails closed as DRM.
 
 **Partial import:** a missing or malformed spine chapter is skipped
 with a plain-language entry in `book.warnings`, and the chapters that
@@ -313,8 +316,10 @@ title). Assertions cover metadata, chapter count/titles, token
 counts/flags/punctuation/offsets, footnote exclusion + anchor, cover
 bytes, index term & phrase search at known positions, DEFLATE parity,
 corrupt/truncated zip errors, missing container/OPF errors,
-partial import around a missing spine file, DRM rejection (fake
-`META-INF/encryption.xml` on an otherwise-valid EPUB), and exclusion
+partial import around a missing spine file, DRM rejection (content-
+cipher `META-INF/encryption.xml` on an otherwise-valid EPUB; font
+obfuscation alone opens, mixed/malformed declarations fail closed),
+and exclusion
 of a `linear="no"` spine item that carries text. No real or copyrighted
 `.epub` is committed anywhere (parser behaviour was additionally
 spot-checked against public-domain Project Gutenberg EPUBs during

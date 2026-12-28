@@ -21,9 +21,13 @@ public enum EpubParser {
         let archive = try ZipArchive(data: data, fileName: fileName)
 
         // --- DRM (SPEC §1 non-goal) ---------------------------------------
-        // A DRM EPUB carries META-INF/encryption.xml (Adobe/Mobisystems
-        // lock its chapters, so without this check it would only fail
-        // later as "no chapters parsed"). Name the real problem up front.
+        // A DRM EPUB encrypts its content documents/OPF in
+        // META-INF/encryption.xml (Adobe/Mobisystems lock its chapters,
+        // so without this check it would only fail later as "no chapters
+        // parsed"). Font obfuscation alone (IDPF/Adobe) also writes that
+        // file but leaves the text readable, so `isDRMProtected` parses
+        // it rather than reacting to its mere presence (issue #89).
+        // Name the real problem up front.
         if Self.isDRMProtected(archive: archive) {
             throw EpubError.drmProtected(file: fileName)
         }
@@ -602,15 +606,110 @@ public enum EpubParser {
             }
     }
 
-    /// True when the archive declares encrypted (DRM) content: an
-    /// `encryption.xml` entry under `META-INF/` (case-insensitive; zip
-    /// entry names vary by producer).
+    /// Font-obfuscation `EncryptionMethod/@Algorithm` URIs (lower-cased
+    /// for comparison): IDPF embedding and Adobe RC. Entries using these
+    /// merely scramble embedded fonts — the text stays readable — so
+    /// they never count as DRM (issue #89).
+    private static let fontObfuscationAlgorithms: Set<String> = [
+        "http://www.idpf.org/2008/embedding",
+        "http://ns.adobe.com/pdf/enc#rc",
+    ]
+
+    /// Font file extensions (lower-cased, without the dot). A
+    /// `CipherReference` to one of these targets a font, not a content
+    /// document/OPF, so it cannot lock the text away either.
+    private static let fontFileExtensions: Set<String> = [
+        "otf", "ttf", "woff", "woff2", "pfb",
+    ]
+
+    /// True when the archive declares DRM-encrypted content.
+    ///
+    /// `META-INF/encryption.xml` alone is not the signal (issue #89):
+    /// readable EPUBs carry it to declare IDPF/Adobe font obfuscation.
+    /// DRM is reported only when an `EncryptedData` entry uses a
+    /// content cipher (anything other than a font-obfuscation algorithm
+    /// above) on a target other than a font file — in practice the OPF
+    /// or a spine/content document. Entries naming a font file, and
+    /// font-obfuscation entries whatever they name, are ignored.
+    ///
+    /// Fail-closed judgment call: an unreadable or malformed
+    /// `encryption.xml`, one with no `EncryptedData` at all, or a
+    /// content-cipher entry missing its `CipherData`/`CipherReference`
+    /// URI still counts as DRM. That preserves the previous
+    /// presence-based stance (and its fixture, an AES entry with no
+    /// `CipherData`) for declarations that cannot be understood,
+    /// instead of letting an undecodable book fail later with the
+    /// misleading "no chapters parsed".
     private static func isDRMProtected(archive: ZipArchive) -> Bool {
-        archive.entryNames.contains { name in
+        guard let entryName = encryptionEntryName(in: archive) else { return false }
+        let document: XMLElement
+        do {
+            document = try XMLDOMParser.parse(try archive.data(forEntryNamed: entryName))
+        } catch {
+            return true
+        }
+        let encryptedData = document.descendants(where: { $0.name == "encrypteddata" })
+        guard !encryptedData.isEmpty else { return true }
+        for entry in encryptedData {
+            if fontObfuscationAlgorithms.contains(encryptionAlgorithm(of: entry)) {
+                continue
+            }
+            // Content cipher with no readable target: fail closed as
+            // DRM (see doc comment).
+            guard let uri = cipherReferenceURI(of: entry) else { return true }
+            // A font file locked this way leaves the text readable.
+            if isFontURI(uri) { continue }
+            return true
+        }
+        return false
+    }
+
+    /// The `encryption.xml` entry under `META-INF/` (case-insensitive;
+    /// zip entry names vary by producer), preserving its stored
+    /// spelling for the exact-name read.
+    private static func encryptionEntryName(in archive: ZipArchive) -> String? {
+        archive.entryNames.first { name in
             let lowered = name.lowercased()
             return lowered == "meta-inf/encryption.xml"
                 || (lowered.hasPrefix("meta-inf/") && lowered.hasSuffix("/encryption.xml"))
         }
+    }
+
+    /// Normalised (trimmed, lower-cased) `EncryptionMethod/@Algorithm`
+    /// of one `EncryptedData` entry; "" when absent — treated as a
+    /// content cipher (fail closed), never as font obfuscation.
+    private static func encryptionAlgorithm(of encryptedData: XMLElement) -> String {
+        guard let method = encryptedData.firstDescendant(where: { $0.name == "encryptionmethod" }),
+              let algorithm = method.attribute("Algorithm") ?? method.attribute(localName: "Algorithm")
+        else { return "" }
+        return algorithm.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    /// `CipherData/CipherReference/@URI` of one `EncryptedData` entry,
+    /// or nil when the entry carries no usable reference.
+    private static func cipherReferenceURI(of encryptedData: XMLElement) -> String? {
+        guard let reference = encryptedData.firstDescendant(where: { $0.name == "cipherreference" }) else {
+            return nil
+        }
+        let uri = reference.attribute("URI") ?? reference.attribute(localName: "URI")
+        let trimmed = uri?.trimmingCharacters(in: .whitespaces)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    /// True when a `CipherReference` URI names a font file. Fragment,
+    /// query and percent-escapes are stripped first; anything without a
+    /// recognised font extension is treated as a content target (fail
+    /// closed).
+    private static func isFontURI(_ uri: String) -> Bool {
+        var ref = uri
+        if let hash = ref.firstIndex(of: "#") { ref = String(ref[..<hash]) }
+        if let query = ref.firstIndex(of: "?") { ref = String(ref[..<query]) }
+        if let decoded = ref.removingPercentEncoding { ref = decoded }
+        guard let dot = ref.lastIndex(of: ".") else { return false }
+        let extensionPart = ref[ref.index(after: dot)...]
+        // A dot in a directory segment (`a.b/chapter`) is not an extension.
+        guard !extensionPart.contains("/") else { return false }
+        return fontFileExtensions.contains(extensionPart.lowercased())
     }
 
     /// Spine items that are chapter documents (XHTML/HTML/XML). Image and
