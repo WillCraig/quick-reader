@@ -162,6 +162,63 @@ final class TokenizerTests: XCTestCase {
         XCTAssertEqual(texts(tokens), ["her", "mother-in-law", "smiled", "warmly."])
     }
 
+    // MARK: - Issue #135 verified cases
+
+    func testDigitHyphenLineBreakKeepsHyphen() {
+        // Left fragment is digits: `24-\nhour` is the compound `24-hour`,
+        // not `24hour` (the hyphen was dropped when the left scan took
+        // letters only).
+        XCTAssertEqual(texts(tokenize("A 24-\nhour shift.")), ["A", "24-hour", "shift."])
+        XCTAssertEqual(texts(tokenize("A 24-\r\nhour shift.")), ["A", "24-hour", "shift."])
+        XCTAssertEqual(texts(tokenize("A 3-\nday wait here.")), ["A", "3-day", "wait", "here."])
+    }
+
+    func testSoftHyphenLineBreakJoinsWithoutHyphen() {
+        let tokens = tokenize("This exam\u{00AD}\nple works well.")
+        XCTAssertEqual(texts(tokens), ["This", "example", "works", "well."])
+        XCTAssertEqual(tokens[1].characterOffset, 5)
+    }
+
+    func testInlineSoftHyphenIsDropped() {
+        XCTAssertEqual(texts(tokenize("This exam\u{00AD}ple works.")), ["This", "example", "works."])
+    }
+
+    func testUnicodeHyphenLineBreakJoinsSoftSplit() {
+        // U+2010 at a line break before a lowercase continuation follows
+        // the same soft/compound decision as ASCII `-`.
+        XCTAssertEqual(texts(tokenize("This exam\u{2010}\nple works well.")),
+                       ["This", "example", "works", "well."])
+    }
+
+    func testUnicodeHyphenCompoundKeepsHyphen() {
+        XCTAssertEqual(texts(tokenize("New\u{2010}\nYork city lights.")),
+                       ["New\u{2010}York", "city", "lights."])
+        XCTAssertEqual(texts(tokenize("a well\u{2010}\nknown author spoke.")),
+                       ["a", "well\u{2010}known", "author", "spoke."])
+    }
+
+    func testFullWidthCommaGetsCommaPause() {
+        let tokens = tokenize("one， two three four.")
+        XCTAssertEqual(texts(tokens), ["one，", "two", "three", "four."])
+        XCTAssertEqual(tokens[0].punctuationClass, .comma)
+        // Standalone full-width comma orphans onto the previous token.
+        let orphan = tokenize("Hello ， world again now.")
+        XCTAssertEqual(texts(orphan), ["Hello，", "world", "again", "now."])
+        XCTAssertEqual(orphan[0].punctuationClass, .comma)
+    }
+
+    func testLoneCRIsNormalizedToParagraphBreak() {
+        let tokens = Tokenizer.tokenize(text: "One two.\r\rThree four.")
+        XCTAssertEqual(texts(tokens), ["One", "two.", "Three", "four."])
+        XCTAssertEqual(tokens[1].punctuationClass, .paragraphEnd)
+        XCTAssertTrue(tokens[2].isParagraphStart)
+        // A single lone CR is an in-paragraph line break, not a break.
+        let single = Tokenizer.tokenize(text: "One two.\rThree four.")
+        XCTAssertEqual(texts(single), ["One", "two.", "Three", "four."])
+        XCTAssertFalse(single[2].isParagraphStart)
+        XCTAssertEqual(single[1].punctuationClass, .sentenceEnd)
+    }
+
     func testStandaloneEmDashAttachesToPreviousToken() {
         let tokens = tokenize("Hello — world again.")
         XCTAssertEqual(texts(tokens), ["Hello—", "world", "again."])

@@ -263,9 +263,10 @@ enum TokenTextClassifier {
 ///
 /// Rules (all deterministic, Foundation-only):
 /// - Whitespace-delimited words, except CJK characters (see below).
-/// - Hyphenated line-breaks are rejoined before splitting: a hyphen at a
-///   line break followed by an uppercase letter or digit is kept
-///   (`New-\nYork` → `New-York`). Before a lowercase letter the break is
+/// - Hyphenated line-breaks are rejoined before splitting (ASCII `-`,
+///   soft hyphen U+00AD — always dropped — and Unicode hyphen U+2010):
+///   a hyphen at a line break followed by an uppercase letter or digit
+///   is kept (`New-\nYork` → `New-York`). Before a lowercase letter the break is
 ///   either soft hyphenation (hyphen dropped: `examina-\ntion` →
 ///   `examination`) or a compound split at its hyphen (hyphen kept:
 ///   `twenty-\none` → `twenty-one`); `shouldKeepHyphenAtSoftBreak` decides
@@ -301,12 +302,14 @@ enum TokenTextClassifier {
 public enum Tokenizer {
     /// Abbreviations that do not end a sentence (SPEC §4.2 lists Dr. Mr.
     /// Mrs. Ms. e.g. i.e. etc. U.S. U.K. vs. St. approx.; the remainder are
-    /// common extensions). Stored lowercased, with trailing period.
+    /// common extensions, including PdfIngestion's former private list
+    /// (`cf.`, `govt.`) — this set is the single shared list (#136).
+    /// Stored lowercased, with trailing period.
     public static let sentenceAbbreviations: Set<String> = [
         "dr.", "mr.", "mrs.", "ms.", "e.g.", "i.e.", "etc.", "u.s.", "u.k.",
         "vs.", "st.", "approx.",
         "prof.", "sr.", "jr.", "inc.", "ltd.", "corp.", "dept.", "est.",
-        "fig.", "no.", "al.",
+        "fig.", "no.", "al.", "cf.", "govt.",
         "jan.", "feb.", "mar.", "apr.", "jun.", "jul.", "aug.", "sept.",
         "sep.", "oct.", "nov.", "dec.",
     ]
@@ -398,6 +401,10 @@ public enum Tokenizer {
         if knownMergedWords.contains(left + right) { return false }
         if knownHyphenatedCompounds.contains("\(left)-\(right)") { return true }
         if left.count == 1 { return true }
+        // A digit-bearing left fragment (`24-` in `24-hour`) is a numeric
+        // modifier compound, not soft hyphenation of a letter word: a
+        // broken letter word does not end in a digit run like this (#135).
+        if left.contains(where: { $0.isNumber }) { return true }
         return commonCompleteWords.contains(left) && commonCompleteWords.contains(right)
     }
 
@@ -430,7 +437,11 @@ public enum Tokenizer {
     }
 
     static func splitParagraphs(_ text: String) -> [String] {
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        // CRLF first, then lone CR (classic Mac line endings), so a
+        // `\r\r` blank line is a paragraph break like `\n\n` (#135).
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
         var paragraphs: [String] = []
         var current: [String] = []
         for line in normalized.components(separatedBy: "\n") {
@@ -496,12 +507,21 @@ public enum Tokenizer {
         var map: [Int] = []
         var i = 0
         while i < original.count {
-            if original[i] == "-", let previous = processed.last,
+            // Line-break hyphens (#135): ASCII `-`, soft hyphen (U+00AD,
+            // invisible discretionary hyphenation), and Unicode hyphens
+            // (U+2010 / U+2011, as PdfTokenizer already treats them).
+            let hyphenCharacter = original[i]
+            let isSoftHyphen = hyphenCharacter == "\u{00AD}"
+            let isLineBreakHyphen = hyphenCharacter == "-" || isSoftHyphen
+                || hyphenCharacter == "\u{2010}" || hyphenCharacter == "\u{2011}"
+            if isLineBreakHyphen, let previous = processed.last,
                previous.isLetter || previous.isNumber
             {
                 var j = i + 1
                 var sawNewline = false
-                if j < original.count && (original[j] == "\n" || original[j] == "\r") {
+                // `Array(text)` grapheme-clusters CRLF into ONE Character
+                // (`"\r\n"`), so all three spellings must be recognised.
+                if j < original.count && (original[j] == "\n" || original[j] == "\r" || original[j] == "\r\n") {
                     sawNewline = true
                     if original[j] == "\r", j + 1 < original.count, original[j + 1] == "\n" {
                         j += 1
@@ -511,33 +531,53 @@ public enum Tokenizer {
                         j += 1
                     }
                 }
+                if isSoftHyphen && !sawNewline,
+                   j < original.count && (original[j].isLetter || original[j].isNumber)
+                {
+                    // Inline soft hyphen between alphanumerics: invisible
+                    // discretionary break, drop it and join the fragments.
+                    i = j
+                    continue
+                }
                 if sawNewline && j < original.count && (original[j].isLetter || original[j].isNumber) {
+                    if isSoftHyphen {
+                        // Soft hyphenation: always join without a hyphen
+                        // (`exam\u{00AD}\nple` → `example`).
+                        i = j
+                        continue
+                    }
                     let next = original[j]
                     if next.isLetter && !next.isUppercase {
                         // Lowercase continuation: soft hyphenation (drop
                         // "-\n", `examina-\ntion` → `examination`) or a
                         // compound split at its hyphen (keep the hyphen,
                         // `twenty-\none` → `twenty-one`). Decide from the
-                        // letter runs touching the break.
+                        // alphanumeric runs touching the break — digits
+                        // included, so `24-\nhour` reads as the compound
+                        // `24-hour`, not `24hour` (#135).
                         var leftStart = processed.count
-                        while leftStart > 0 && processed[leftStart - 1].isLetter {
+                        while leftStart > 0
+                            && (processed[leftStart - 1].isLetter || processed[leftStart - 1].isNumber)
+                        {
                             leftStart -= 1
                         }
                         let leftFragment = String(Array(processed[leftStart...]))
                         var rightEnd = j
-                        while rightEnd < original.count && original[rightEnd].isLetter {
+                        while rightEnd < original.count
+                            && (original[rightEnd].isLetter || original[rightEnd].isNumber)
+                        {
                             rightEnd += 1
                         }
                         let rightFragment = String(original[j..<rightEnd])
                         if shouldKeepHyphenAtSoftBreak(leftFragment: leftFragment, rightFragment: rightFragment) {
-                            processed.append("-")
+                            processed.append(hyphenCharacter)
                             map.append(i)
                         }
                         i = j
                         continue
                     }
                     // Compound break: keep the hyphen, drop the line break.
-                    processed.append("-")
+                    processed.append(hyphenCharacter)
                     map.append(i)
                     i = j
                     continue
@@ -621,7 +661,12 @@ public enum Tokenizer {
         }
     }
 
-    static func punctuationClass(for text: String, isLastInParagraph: Bool, nextTokenText: String? = nil) -> PunctuationClass {
+    /// Shared punctuation classifier (public so PdfIngestion can delegate
+    /// to this single implementation instead of keeping a drifting copy
+    /// — #136). Sentence-final abbreviations are contextual: pass
+    /// `nextTokenText` so `etc.` before a capitalized token is
+    /// `.sentenceEnd` in every ingestion stream.
+    public static func punctuationClass(for text: String, isLastInParagraph: Bool, nextTokenText: String? = nil) -> PunctuationClass {
         // Paragraph-final supersedes everything, including the abbreviation
         // rule below: a sentence-final abbreviation at a paragraph break
         // (e.g. trailing "etc.") already gets the stronger 2.5× + blank-beat
@@ -646,8 +691,10 @@ public enum Tokenizer {
             }
             return .sentenceEnd
         }
-        if core.hasSuffix(",") { return .comma }
-        if core.hasSuffix(";") || core.hasSuffix(":") { return .semicolonColon }
+        // `，` (full-width comma, U+FF0C) earns the same comma pause (#135);
+        // `؛` (Arabic semicolon) matches the class PdfIngestion used (#136).
+        if core.hasSuffix(",") || core.hasSuffix("，") { return .comma }
+        if core.hasSuffix(";") || core.hasSuffix(":") || core.hasSuffix("؛") { return .semicolonColon }
         if TokenTextClassifier.isURLOrEmail(text) { return .other }
         if core.hasSuffix("—") || core.hasSuffix("–") || core.hasSuffix("--") {
             return .other

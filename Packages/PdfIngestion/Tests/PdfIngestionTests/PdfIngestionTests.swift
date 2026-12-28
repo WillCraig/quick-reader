@@ -1010,6 +1010,53 @@ final class PdfIngestionTests: XCTestCase {
         XCTAssertEqual(T.punctuationClass(of: "quoted.\"", isParagraphEnd: false), .sentenceEnd)
     }
 
+    /// #136: PDF punctuation classification is RsvpEngine's shared
+    /// classifier, not a private copy. The pinned divergence was
+    /// sentence-final `etc.`: PDF used to class it `.none` always,
+    /// RsvpEngine classes it `.sentenceEnd` before a capitalized next
+    /// token. Both must now agree in every context.
+    func testPdfAndRsvpEngineClassifiersAgreeOnEtc() {
+        typealias T = PdfTokenizer
+        // Sentence-final etc. before a capitalized token.
+        XCTAssertEqual(T.punctuationClass(of: "etc.", isParagraphEnd: false, nextTokenText: "She"),
+                       .sentenceEnd)
+        XCTAssertEqual(T.punctuationClass(of: "etc.", isParagraphEnd: false, nextTokenText: "She"),
+                       Tokenizer.punctuationClass(for: "etc.", isLastInParagraph: false, nextTokenText: "She"))
+        // Lowercase continuation and no-context keep `.none` in both.
+        XCTAssertEqual(T.punctuationClass(of: "etc.", isParagraphEnd: false, nextTokenText: "right"),
+                       .none)
+        XCTAssertEqual(T.punctuationClass(of: "etc.", isParagraphEnd: false), .none)
+        XCTAssertEqual(T.punctuationClass(of: "etc.", isParagraphEnd: false),
+                       Tokenizer.punctuationClass(for: "etc.", isLastInParagraph: false, nextTokenText: nil))
+        // Paragraph end still wins over the contextual rule.
+        XCTAssertEqual(T.punctuationClass(of: "etc.", isParagraphEnd: true, nextTokenText: "She"),
+                       .paragraphEnd)
+        // Never-ending abbreviations stay `.none` before a capital name.
+        XCTAssertEqual(T.punctuationClass(of: "Dr.", isParagraphEnd: false, nextTokenText: "Smith"),
+                       .none)
+        XCTAssertEqual(T.punctuationClass(of: "e.g.", isParagraphEnd: false, nextTokenText: "This"),
+                       .none)
+    }
+
+    /// #136: the shared classifier covers the tokens the old PDF copy
+    /// handled (full-width comma included — #135) and vice versa.
+    func testPdfClassifierMatchesRsvpEngineOnSharedCases() {
+        typealias T = PdfTokenizer
+        let cases: [(token: String, next: String?)] = [
+            ("word,", nil), ("word，", nil), ("word;", nil), ("word:", nil),
+            ("word؛", nil), ("end.", nil), ("end!", nil), ("wait…", nil),
+            ("word—", nil), ("plain", nil), ("1,000.50", nil),
+            ("U.S.", "Army"), ("cf.", nil), ("govt.", nil),
+        ]
+        for (token, next) in cases {
+            XCTAssertEqual(
+                T.punctuationClass(of: token, isParagraphEnd: false, nextTokenText: next),
+                Tokenizer.punctuationClass(for: token, isLastInParagraph: false, nextTokenText: next),
+                "\(token) (next: \(next ?? "nil"))")
+        }
+        XCTAssertEqual(T.punctuationClass(of: "word，", isParagraphEnd: false), .comma)
+    }
+
     func testStandalonePageNumberDetection() {
         typealias L = PdfLineExtractor
         // #141: detection now requires document context; a value is a
