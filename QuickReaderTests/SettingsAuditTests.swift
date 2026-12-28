@@ -10,22 +10,22 @@ import RsvpEngine
 
 @Suite("PacingSettings persistence (§4.3/#23)")
 struct PacingSettingsTests {
-    private func freshDefaults() -> UserDefaults {
+    private func freshDefaults() throws -> UserDefaults {
         let suite = "qr-pacing-tests-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = try #require(UserDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
         return defaults
     }
 
     @Test("Unset keys fall back to the exact spec defaults")
-    func unsetKeysUseSpecDefaults() {
-        let defaults = freshDefaults()
+    func unsetKeysUseSpecDefaults() throws {
+        let defaults = try freshDefaults()
         #expect(PacingSettings.globalConfig(defaults: defaults) == PacingConfig())
     }
 
     @Test("Save then load round-trips a custom config")
-    func saveLoadRoundTrip() {
-        let defaults = freshDefaults()
+    func saveLoadRoundTrip() throws {
+        let defaults = try freshDefaults()
         var custom = PacingConfig(smartPacing: false, rampInEnabled: false)
         custom.sentenceEndMultiplier = 3.25
         custom.paragraphBlankBeatMs = 400
@@ -36,8 +36,8 @@ struct PacingSettingsTests {
     }
 
     @Test("Reset restores spec defaults")
-    func resetRestoresDefaults() {
-        let defaults = freshDefaults()
+    func resetRestoresDefaults() throws {
+        let defaults = try freshDefaults()
         var custom = PacingConfig(smartPacing: false)
         custom.commaMultiplier = 0.5
         PacingSettings.saveGlobal(custom, defaults: defaults)
@@ -46,8 +46,8 @@ struct PacingSettingsTests {
     }
 
     @Test("A stored 0 multiplier is respected, not treated as unset")
-    func zeroIsStoredValue() {
-        let defaults = freshDefaults()
+    func zeroIsStoredValue() throws {
+        let defaults = try freshDefaults()
         var custom = PacingConfig()
         custom.commaMultiplier = 0
         PacingSettings.saveGlobal(custom, defaults: defaults)

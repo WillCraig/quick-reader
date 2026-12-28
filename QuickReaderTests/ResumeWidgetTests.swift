@@ -43,11 +43,10 @@ struct ResumeSnapshotTests {
     }
 
     @Test("Store save/load round-trips through an isolated suite; clear removes it")
-    func storeRoundTrip() {
+    func storeRoundTrip() throws {
         let suiteName = "QRResumeTests-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)
-        #expect(defaults != nil)
-        defer { defaults?.removePersistentDomain(forName: suiteName) }
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
         // Nothing stored yet -> nil (widget empty state).
         #expect(ResumeSnapshotStore.load(from: defaults) == nil)
@@ -68,10 +67,12 @@ struct ResumeSnapshotTests {
     }
 
     @Test("Invalid snapshots are refused by save and rejected by load")
-    func invalidRefused() {
+    func invalidRefused() throws {
         let suiteName = "QRResumeTests-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)
-        defer { defaults?.removePersistentDomain(forName: suiteName) }
+        // Require the suite (issue #152): a nil suite would make the
+        // corrupt-bytes check below vacuous.
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let negativeChapter = ResumeSnapshot(
             bookID: bookID, bookTitle: "T", chapterIndex: -1, tokenIndex: 0, progressFraction: 0.5)
@@ -85,7 +86,7 @@ struct ResumeSnapshotTests {
         #expect(!ResumeSnapshotStore.save(blankTitle, to: defaults))
 
         // Corrupt bytes under the storage key load as nil, not a crash.
-        defaults?.set(Data("not json".utf8), forKey: ResumeSnapshotStore.storageKey)
+        defaults.set(Data("not json".utf8), forKey: ResumeSnapshotStore.storageKey)
         #expect(ResumeSnapshotStore.load(from: defaults) == nil)
     }
 
@@ -137,14 +138,14 @@ struct ResumeDeepLinkTests {
 
     @Test("Bare quickreader://resume parses to an empty resume request")
     func bareLink() throws {
-        let parsed = try #require(ResumeDeepLink.parse(URL(string: "quickreader://resume")!))
+        let parsed = try #require(ResumeDeepLink.parse(try #require(URL(string: "quickreader://resume"))))
         #expect(parsed == ResumeDeepLinkRequest())
         #expect(parsed.resumePosition == nil)
     }
 
     @Test("Partial links keep only the halves they carry; unknown items and modes are dropped")
     func partialLink() throws {
-        let url = URL(string: "quickreader://resume?chapter=7&mode=bogus&unknown=1")!
+        let url = try #require(URL(string: "quickreader://resume?chapter=7&mode=bogus&unknown=1"))
         let parsed = try #require(ResumeDeepLink.parse(url))
         #expect(parsed.chapterIndex == 7)
         #expect(parsed.tokenIndex == nil)
@@ -154,18 +155,18 @@ struct ResumeDeepLinkTests {
     }
 
     @Test("Malformed resume links are rejected, never partially applied")
-    func malformedRejected() {
-        #expect(ResumeDeepLink.parse(URL(string: "quickreader://resume?chapter=-1")!) == nil)
-        #expect(ResumeDeepLink.parse(URL(string: "quickreader://resume?token=abc")!) == nil)
-        #expect(ResumeDeepLink.parse(URL(string: "quickreader://resume?book=not-a-uuid")!) == nil)
-        #expect(ResumeDeepLink.parse(URL(string: "quickreader://other?chapter=1")!) == nil)
-        #expect(ResumeDeepLink.parse(URL(string: "https://resume?chapter=1")!) == nil)
+    func malformedRejected() throws {
+        #expect(ResumeDeepLink.parse(try #require(URL(string: "quickreader://resume?chapter=-1"))) == nil)
+        #expect(ResumeDeepLink.parse(try #require(URL(string: "quickreader://resume?token=abc"))) == nil)
+        #expect(ResumeDeepLink.parse(try #require(URL(string: "quickreader://resume?book=not-a-uuid"))) == nil)
+        #expect(ResumeDeepLink.parse(try #require(URL(string: "quickreader://other?chapter=1"))) == nil)
+        #expect(ResumeDeepLink.parse(try #require(URL(string: "https://resume?chapter=1"))) == nil)
     }
 
     @Test("File URLs and other schemes are never resume links (the §7.4 import path stays separate)")
-    func filesAreNotResumeLinks() {
+    func filesAreNotResumeLinks() throws {
         #expect(ResumeDeepLink.parse(URL(fileURLWithPath: "/tmp/novel.epub")) == nil)
-        #expect(ResumeDeepLink.parse(URL(string: "quickreader://resume.epub")!) == nil)
+        #expect(ResumeDeepLink.parse(try #require(URL(string: "quickreader://resume.epub"))) == nil)
     }
 
     @Test("Builder refuses negative indices instead of emitting a link the parser would reject")

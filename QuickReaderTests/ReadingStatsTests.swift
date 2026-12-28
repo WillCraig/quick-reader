@@ -106,7 +106,7 @@ struct ReadingStatsAggregationTests {
     }
 
     @Test("Day buckets land on the session's end day, zero-filled elsewhere, oldest first")
-    func dayBucketing() {
+    func dayBucketing() throws {
         let sessions = [
             summary(daysAgo: 0, words: 100, seconds: 60),
             summary(daysAgo: 0, words: 50, seconds: 30),
@@ -119,7 +119,8 @@ struct ReadingStatsAggregationTests {
         #expect(stats.days.first?.sessionCount == 1)
         #expect(stats.days.last?.words == 150)
         #expect(stats.days.last?.sessionCount == 2)
-        #expect(abs(stats.days.last!.averageWPM - 100) < 0.001)
+        let lastDay = try #require(stats.days.last)
+        #expect(abs(lastDay.averageWPM - 100) < 0.001)
         #expect(stats.days[15].words == 0)
         #expect(stats.totalWords == 1219)
     }
