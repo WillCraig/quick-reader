@@ -54,6 +54,33 @@ guard CommandLine.arguments.count == 2 else {
 }
 let outputURL = URL(fileURLWithPath: CommandLine.arguments[1])
 
+// Enforce "output MUST stay outside the repo" BEFORE creating any file
+// (no PDF, no sidecar on rejection). The sidecar sits next to the
+// output, so the same check covers it. Repo root is two levels up
+// from this script (.../scripts/generate_scanned_fixture.swift).
+func absolutizedFileURL(forPath path: String) -> URL {
+    if path.hasPrefix("/") {
+        return URL(fileURLWithPath: path)
+    }
+    return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent(path)
+}
+
+func canonicalized(_ url: URL) -> URL {
+    url.resolvingSymlinksInPath().standardizedFileURL
+}
+
+let scriptURL = absolutizedFileURL(forPath: #filePath)
+let repoRootURL = canonicalized(
+    scriptURL.deletingLastPathComponent().deletingLastPathComponent()
+)
+let canonicalOutputURL = canonicalized(absolutizedFileURL(forPath: CommandLine.arguments[1]))
+let repoRootPath = repoRootURL.path
+let insidePrefix = repoRootPath.hasSuffix("/") ? repoRootPath : repoRootPath + "/"
+if canonicalOutputURL.path == repoRootPath || canonicalOutputURL.path.hasPrefix(insidePrefix) {
+    fail("output path must be outside the repository: \(canonicalOutputURL.path) is inside the repository at \(repoRootPath) (the PDF and its .ground-truth.txt sidecar must never be written inside the repo)")
+}
+
 let pageWidth: CGFloat = 612
 let pageHeight: CGFloat = 792
 let scale: CGFloat = 3 // ~216 dpi at US Letter
@@ -158,7 +185,16 @@ do {
     fail("could not write ground truth: \(error)")
 }
 
-let pdfBytes = (try? Data(contentsOf: outputURL))?.count ?? -1
+let pdfBytes: Int
+do {
+    let attrs = try FileManager.default.attributesOfItem(atPath: outputURL.path)
+    guard let size = attrs[.size] as? NSNumber else {
+        fail("could not read back written PDF at \(outputURL.path): missing size attribute")
+    }
+    pdfBytes = size.intValue
+} catch {
+    fail("could not read back written PDF at \(outputURL.path): \(error)")
+}
 let wordCount = groundTruth.split(whereSeparator: { $0.isWhitespace }).count
 print("wrote \(outputURL.path) (\(pdfBytes) bytes, \(pagesText.count) pages, \(wordCount) ground-truth words)")
 print("wrote \(sidecarURL.path)")
