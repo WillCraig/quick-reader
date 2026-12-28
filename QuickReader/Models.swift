@@ -271,12 +271,15 @@ public final class GlobalSettings {
     public var pauseAtChapterEnd: Bool = false
     public var titleCardDuration: Double = 1.2
     // Reading (§11)
+    // Mirror of @AppStorage defaultReadingMode — live source is @AppStorage; see #99.
     public var defaultModeRaw: String = "rsvp"
+    // Mirror of @AppStorage paginationMode — live source is @AppStorage; see #99.
     public var paginationRaw: String = "paginated"
     public var keepScreenAwake: Bool = true
     public var sessionRecap: Bool = true
     // Library (§11)
     public var finishedThreshold: Double = 0.98
+    // Mirror of @AppStorage duplicateBehavior — live source is @AppStorage; see #99.
     public var duplicateBehaviorRaw: String = "ask"
     public var iCloudEnabled: Bool = false
     // ADDITIVE RUN 2 (§23, settings-pacing branch): JSON mirror of the

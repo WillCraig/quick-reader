@@ -340,8 +340,8 @@ struct TeleprompterView: View {
     /// Additive/defaulted so existing call sites compile unchanged.
     var signatureHint: String = ""
 
-    @AppStorage("smartPacing") private var smartPacing = true
-    @AppStorage("rampIn") private var rampIn = true
+    @AppStorage(SettingsKeys.smartPacing) private var smartPacing = SettingsDefaults.smartPacing
+    @AppStorage(SettingsKeys.rampIn) private var rampIn = SettingsDefaults.rampIn
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var isPlaying = false

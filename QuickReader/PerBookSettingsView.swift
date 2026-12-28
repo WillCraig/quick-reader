@@ -17,14 +17,14 @@ struct PerBookSettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     // Global values (captions + starting points for a fresh override).
-    @AppStorage("defaultWPM") private var globalDefaultWPM = 450
-    @AppStorage("chunkSize") private var globalChunkSize = 1
-    @AppStorage("previewTrailLength") private var globalTrailLength = 4
-    @AppStorage("pageFontSize") private var globalPageFontSize = 17.0
-    @AppStorage("stripFontSize") private var globalStripFontSize = 34.0
-    @AppStorage("pageTheme") private var globalPageTheme = "paper"
-    @AppStorage("stripTheme") private var globalStripTheme = "oledBlack"
-    @AppStorage("perBookSpeedMemory") private var perBookSpeedMemory = true
+    @AppStorage(SettingsKeys.defaultWPM) private var globalDefaultWPM = SettingsDefaults.defaultWPM
+    @AppStorage(SettingsKeys.chunkSize) private var globalChunkSize = SettingsDefaults.chunkSize
+    @AppStorage(SettingsKeys.previewTrailLength) private var globalTrailLength = SettingsDefaults.previewTrailLength
+    @AppStorage(SettingsKeys.pageFontSize) private var globalPageFontSize = SettingsDefaults.pageFontSize
+    @AppStorage(SettingsKeys.stripFontSize) private var globalStripFontSize = SettingsDefaults.stripFontSize
+    @AppStorage(SettingsKeys.pageTheme) private var globalPageTheme = SettingsDefaults.pageTheme
+    @AppStorage(SettingsKeys.stripTheme) private var globalStripTheme = SettingsDefaults.stripTheme
+    @AppStorage(SettingsKeys.perBookSpeedMemory) private var perBookSpeedMemory = SettingsDefaults.perBookSpeedMemory
 
     // Override state (nil = global). Seeded from the stored BookSettings.
     @State private var overrideWPM: Int?

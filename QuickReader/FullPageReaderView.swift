@@ -668,7 +668,7 @@ struct FullPageReaderView: View {
     var textColorHex: String = ""
     /// §10 in-app brightness (#31): device-specific, not synced (§11),
     /// so plain @AppStorage local defaults — never the system brightness.
-    @AppStorage("fullPageBrightness") private var fullPageBrightness = InAppBrightness.default
+    @AppStorage(SettingsKeys.fullPageBrightness) private var fullPageBrightness = SettingsDefaults.fullPageBrightness
     @State private var showsBrightness = false
     var isPaginated: Bool
     var highlightToken: Int?

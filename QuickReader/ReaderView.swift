@@ -40,32 +40,32 @@ struct ReaderView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion // [a11y #36] §12
 
     // Settings (§11) via @AppStorage, same keys as SettingsView.
-    @AppStorage("defaultWPM") private var defaultWPM = 450
-    @AppStorage("chunkSize") private var chunkSizeSetting = 1
-    @AppStorage("previewTrailLength") private var previewTrailLength = 4
-    @AppStorage("orpColorHex") private var orpColorHex = "#FF3B30"
-    @AppStorage("orpBold") private var orpBold = false
-    @AppStorage("orpUnderline") private var orpUnderline = false
-    @AppStorage("smartPacing") private var smartPacing = true
-    @AppStorage("rampIn") private var rampIn = true
-    @AppStorage("pauseAtChapterEnd") private var pauseAtChapterEnd = false
-    @AppStorage("titleCardDuration") private var titleCardDuration = 1.2
-    @AppStorage("stripFontSize") private var stripFontSize = 34.0
-    @AppStorage("pageFontSize") private var pageFontSize = 17.0
-    @AppStorage("perBookSpeedMemory") private var perBookSpeedMemory = true
+    @AppStorage(SettingsKeys.defaultWPM) private var defaultWPM = SettingsDefaults.defaultWPM
+    @AppStorage(SettingsKeys.chunkSize) private var chunkSizeSetting = SettingsDefaults.chunkSize
+    @AppStorage(SettingsKeys.previewTrailLength) private var previewTrailLength = SettingsDefaults.previewTrailLength
+    @AppStorage(SettingsKeys.orpColorHex) private var orpColorHex = SettingsDefaults.orpColorHex
+    @AppStorage(SettingsKeys.orpBold) private var orpBold = SettingsDefaults.orpBold
+    @AppStorage(SettingsKeys.orpUnderline) private var orpUnderline = SettingsDefaults.orpUnderline
+    @AppStorage(SettingsKeys.smartPacing) private var smartPacing = SettingsDefaults.smartPacing
+    @AppStorage(SettingsKeys.rampIn) private var rampIn = SettingsDefaults.rampIn
+    @AppStorage(SettingsKeys.pauseAtChapterEnd) private var pauseAtChapterEnd = SettingsDefaults.pauseAtChapterEnd
+    @AppStorage(SettingsKeys.titleCardDuration) private var titleCardDuration = SettingsDefaults.titleCardDuration
+    @AppStorage(SettingsKeys.stripFontSize) private var stripFontSize = SettingsDefaults.stripFontSize
+    @AppStorage(SettingsKeys.pageFontSize) private var pageFontSize = SettingsDefaults.pageFontSize
+    @AppStorage(SettingsKeys.perBookSpeedMemory) private var perBookSpeedMemory = SettingsDefaults.perBookSpeedMemory
     @AppStorage(PushToReadSetting.key) private var pushToRead = PushToReadSetting.defaultEnabled
-    @AppStorage("pageFont") private var pageFont = "New York"
-    @AppStorage("stripFont") private var stripFont = "SF Pro"
-    @AppStorage("pageTheme") private var pageTheme = "paper"
-    @AppStorage("stripTheme") private var stripTheme = "oledBlack"
-    @AppStorage("autoSwitchDark") private var autoSwitchDark = false
-    @AppStorage("keepScreenAwake") private var keepScreenAwake = true
-    @AppStorage("sessionRecap") private var sessionRecap = true
-    @AppStorage("finishedThreshold") private var finishedThreshold = 0.98
-    @AppStorage("paginationMode") private var paginationMode = "paginated"
-    @AppStorage("lastReaderMode") private var lastReaderMode = "rsvp"
-    @AppStorage("lastBookID") private var lastBookID = ""
-    @AppStorage("returnedToLibrary") private var returnedToLibrary = true
+    @AppStorage(SettingsKeys.pageFont) private var pageFont = SettingsDefaults.pageFont
+    @AppStorage(SettingsKeys.stripFont) private var stripFont = SettingsDefaults.stripFont
+    @AppStorage(SettingsKeys.pageTheme) private var pageTheme = SettingsDefaults.pageTheme
+    @AppStorage(SettingsKeys.stripTheme) private var stripTheme = SettingsDefaults.stripTheme
+    @AppStorage(SettingsKeys.autoSwitchDark) private var autoSwitchDark = SettingsDefaults.autoSwitchDark
+    @AppStorage(SettingsKeys.keepScreenAwake) private var keepScreenAwake = SettingsDefaults.keepScreenAwake
+    @AppStorage(SettingsKeys.sessionRecap) private var sessionRecap = SettingsDefaults.sessionRecap
+    @AppStorage(SettingsKeys.finishedThreshold) private var finishedThreshold = SettingsDefaults.finishedThreshold
+    @AppStorage(SettingsKeys.paginationMode) private var paginationMode = SettingsDefaults.paginationMode
+    @AppStorage(SettingsKeys.lastReaderMode) private var lastReaderMode = SettingsDefaults.lastReaderMode
+    @AppStorage(SettingsKeys.lastBookID) private var lastBookID = SettingsDefaults.lastBookID
+    @AppStorage(SettingsKeys.returnedToLibrary) private var returnedToLibrary = SettingsDefaults.returnedToLibrary
 
     @State private var chapters: [[Token]] = []
     @State private var chapterTitles: [String] = []
@@ -293,7 +293,7 @@ struct ReaderView: View {
         // away entirely (conditional toolbar = no bar, no reserved
         // height), which also gives Full Page a NavigationStack to
         // render its toolbar in on every presentation path.
-        let isStripShape = resizeProxy.size.height < 260
+        let isStripShape = resizeProxy.size.height < StripLayout.maxHeight
         let chromeVisible = !isStripShape && (mode == .fullPage || showsControls || !isPlaying)
         let chromeTextColor: Color = mode == .fullPage
             ? Color(uiColor: uiColor(hex: ThemePalette.palette(for: effectivePageTheme).textHex, fallback: .label))
