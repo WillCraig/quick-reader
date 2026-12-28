@@ -142,6 +142,77 @@ public enum TeleprompterSync {
     }
 }
 
+// MARK: - Glyph layout mapping (#108)
+
+/// Maps UTF-16 token ranges onto `NSLayoutManager` glyph geometry.
+/// Character offsets are not glyph indexes: shaping, ligatures, and
+/// combining marks can make glyph count differ from UTF-16 length.
+enum TeleprompterGlyphLayout {
+    /// First glyph index for a UTF-16 character range, or nil when the
+    /// range is empty, out of bounds, or maps to no glyphs.
+    static func glyphIndex(
+        forCharacterRange characterRange: NSRange,
+        layoutManager: NSLayoutManager
+    ) -> Int? {
+        let glyphCount = layoutManager.numberOfGlyphs
+        guard glyphCount > 0,
+              characterRange.length > 0,
+              characterRange.location != NSNotFound,
+              characterRange.location >= 0
+        else { return nil }
+
+        let textLength = layoutManager.textStorage?.length ?? 0
+        guard textLength > 0, characterRange.location < textLength else { return nil }
+
+        let clampedLength = min(characterRange.length, textLength - characterRange.location)
+        guard clampedLength > 0 else { return nil }
+        let clamped = NSRange(location: characterRange.location, length: clampedLength)
+
+        let glyphRange = layoutManager.glyphRange(
+            forCharacterRange: clamped,
+            actualCharacterRange: nil
+        )
+        guard glyphRange.location != NSNotFound,
+              glyphRange.length > 0,
+              glyphRange.location < glyphCount
+        else { return nil }
+        return glyphRange.location
+    }
+
+    /// Per-token flow Y from laid-out line fragments. Empty or unmapped
+    /// ranges reuse the previous token's flow Y (or `topPadding`).
+    static func tokenFlowY(
+        tokenNSRanges: [NSRange],
+        layoutManager: NSLayoutManager,
+        containerWidth: CGFloat,
+        topPadding: CGFloat
+    ) -> [CGFloat] {
+        let glyphCount = layoutManager.numberOfGlyphs
+        guard glyphCount > 0, !tokenNSRanges.isEmpty else { return [] }
+        var flowY: [CGFloat] = []
+        flowY.reserveCapacity(tokenNSRanges.count)
+        for nsRange in tokenNSRanges {
+            guard let glyphIndex = glyphIndex(
+                forCharacterRange: nsRange,
+                layoutManager: layoutManager
+            ) else {
+                flowY.append(flowY.last ?? topPadding)
+                continue
+            }
+            let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+            let glyphPoint = layoutManager.location(forGlyphAt: glyphIndex)
+            flowY.append(TeleprompterSync.flowY(
+                lineY: lineRect.minY,
+                glyphX: glyphPoint.x,
+                lineHeight: lineRect.height,
+                containerWidth: containerWidth,
+                topPadding: topPadding
+            ))
+        }
+        return flowY
+    }
+}
+
 // MARK: - Pacing (§4.3 SessionPacer, minus blank beat per §6)
 
 /// Teleprompter timing on top of the shared SessionPacer: identical wpm
@@ -624,7 +695,7 @@ private struct TeleprompterScrollView: UIViewRepresentable {
     }
 
     /// Character-range -> UTF-16 range conversion per token (built ranges
-    /// are Character offsets; NSLayoutManager glyphs are UTF-16 based).
+    /// are Character offsets; NSLayoutManager character indexes are UTF-16).
     static func utf16TokenRanges(for built: ChapterTextBuilder.Built) -> [NSRange] {
         var charToUTF16: [Int] = []
         charToUTF16.reserveCapacity(built.text.count + 1)
@@ -712,31 +783,12 @@ private struct TeleprompterScrollView: UIViewRepresentable {
 
         private func computeTokenFlowY(topPadding: CGFloat, containerWidth: CGFloat) {
             guard let textView, built != nil else { tokenFlowY = []; return }
-            let layoutManager = textView.layoutManager
-            let glyphCount = layoutManager.numberOfGlyphs
-            guard glyphCount > 0, !tokenNSRanges.isEmpty else { tokenFlowY = []; return }
-            var flowY: [CGFloat] = []
-            flowY.reserveCapacity(tokenNSRanges.count)
-            for index in tokenNSRanges.indices {
-                let nsRange = tokenNSRanges[index]
-                // Empty/zero-length tokens (degenerate, should not occur in
-                // real streams) reuse the previous token's flow Y.
-                guard nsRange.length > 0, nsRange.location < glyphCount else {
-                    flowY.append(flowY.last ?? topPadding)
-                    continue
-                }
-                let glyphIndex = min(nsRange.location, glyphCount - 1)
-                let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
-                let glyphPoint = layoutManager.location(forGlyphAt: glyphIndex)
-                flowY.append(TeleprompterSync.flowY(
-                    lineY: lineRect.minY,
-                    glyphX: glyphPoint.x,
-                    lineHeight: lineRect.height,
-                    containerWidth: containerWidth,
-                    topPadding: topPadding
-                ))
-            }
-            tokenFlowY = flowY
+            tokenFlowY = TeleprompterGlyphLayout.tokenFlowY(
+                tokenNSRanges: tokenNSRanges,
+                layoutManager: textView.layoutManager,
+                containerWidth: containerWidth,
+                topPadding: topPadding
+            )
         }
 
         /// Places the current playhead token exactly at the anchor. Used on
