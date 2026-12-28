@@ -168,7 +168,7 @@ struct BookFileStoreLocationTests {
     }
 
     @Test("Existing source lookup: iCloud copy preferred when both exist")
-    func prefersICouldCopyWhenBothExist() throws {
+    func prefersiCloudCopyWhenBothExist() throws {
         let local = try makeBookTempDirectory()
         let iCloud = try makeBookTempDirectory()
         defer { try? FileManager.default.removeItem(at: local); try? FileManager.default.removeItem(at: iCloud) }

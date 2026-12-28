@@ -830,8 +830,9 @@ final class EpubKitTests: XCTestCase {
 
         let walker = ChapterWalker(spineIndex: 0, baseDirectory: "", knownFootnoteIDs: [])
         let result = walker.walk(document: root)
-        XCTAssertTrue(result.text.contains("deepwords"))
-        XCTAssertTrue(result.text.contains("Deep Heading"))
+        let walkedText = result.tokens.map(\.text).joined(separator: " ")
+        XCTAssertTrue(walkedText.contains("deepwords"))
+        XCTAssertTrue(walkedText.contains("Deep Heading"))
     }
 
     /// End to end: an EPUB whose only chapter is crafted deep nesting

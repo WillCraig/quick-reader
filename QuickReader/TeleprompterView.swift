@@ -660,7 +660,6 @@ private struct TeleprompterScrollView: UIViewRepresentable {
         var contentHeight: CGFloat = 0
         private var link: CADisplayLink?
         private var lastTime: CFTimeInterval = 0
-        private var isProgrammaticScroll = false
 
         private let horizontalPadding: CGFloat = 20
 
@@ -751,9 +750,7 @@ private struct TeleprompterScrollView: UIViewRepresentable {
                 viewportHeight: viewportSize.height,
                 contentHeight: contentHeight
             )
-            isProgrammaticScroll = true
             scrollView.setContentOffset(CGPoint(x: 0, y: offsetY), animated: animated)
-            isProgrammaticScroll = false
         }
 
         // MARK: Driver
@@ -787,9 +784,7 @@ private struct TeleprompterScrollView: UIViewRepresentable {
                 viewportHeight: viewportSize.height,
                 contentHeight: contentHeight
             )
-            isProgrammaticScroll = true
             scrollView.contentOffset = CGPoint(x: 0, y: offsetY)
-            isProgrammaticScroll = false
             if let landed { report(token: landed) }
             if playback.isAtEnd {
                 stopDriver()
@@ -844,7 +839,6 @@ private struct TeleprompterScrollView: UIViewRepresentable {
             // Playback/programmatic offsets are derived from the playhead;
             // only end-of-drag/end-of-deceleration derive a token (above),
             // so user scrolling never fights the reported position.
-            _ = isProgrammaticScroll
         }
     }
 }

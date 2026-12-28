@@ -332,8 +332,8 @@ struct PositionSyncTests {
     func footnoteShift() throws {
         let notes = [FootnoteRef(id: "n1", chapterIndex: 0, tokenIndex: 1, text: "A note.")]
         let content = FullPageContent.build(chapterTokens: tokens, footnotes: notes, tableMarkers: [], chapterIndex: 0)
-        #expect(content.footnoteMarkers.count == 1)
-        #expect(content.footnoteMarkers.first?.text == "A note.")
+        #expect(content.footnotes.count == 1)
+        #expect(content.footnotes.first?.text == "A note.")
         // Token 2 ("brown.") still resolves by its (shifted) start offset.
         let range = try #require(content.characterRange(ofToken: 2))
         #expect(content.tokenIndex(forCharacterOffset: range.lowerBound) == 2)

@@ -140,7 +140,6 @@ struct ReaderView: View {
     @State private var wasPlayingBeforeResize = false
     @State private var resizeSettleCounter = 0
     @State private var lastPinchScale: CGFloat = 1
-    @State private var isFinished = false
     @State private var showsRecap = false
 
     // --- Resume Widget (#17) delimited init parameters: a widget tap
@@ -1118,7 +1117,6 @@ struct ReaderView: View {
     private func finishBook() {
         book.progressFraction = 1
         book.shelf = .finished
-        isFinished = true
         savePosition()
         // §11 session recap toggle gates the end-of-book recap (§4.6).
         if sessionRecap { showsRecap = true }
