@@ -113,6 +113,32 @@ struct RealFontShapingTests {
         }
     }
     private func orpIndex(_ word: String) -> Int { ORP.orpIndex(for: word) }
+
+    // #90: rasterizing a shaped word must never trap when the bitmap
+    // allocation/makeImage fails — degenerate sizes (empty word,
+    // zero bounds, zero scale) still yield a valid >=1px image so
+    // layout stays sane. A nil makeImage() under memory pressure
+    // cannot be forced from a unit test; this pins the degenerate
+    // end of the same fallback chain, and normal words still get a
+    // real raster (not the transparent fallback).
+    @Test("Degenerate shaping never crashes and yields a valid image (#90)")
+    func degenerateShapingYieldsImage() {
+        let font = UIFont.systemFont(ofSize: 34, weight: .semibold)
+        for (word, scale) in [("", 1), ("a", 0)] as [(String, CGFloat)] {
+            let shaped = WordShaper.shape(
+                text: word, font: font, orpCharIndex: 0,
+                orpColor: .systemRed, textColor: .white, orpBold: false, orpUnderline: false,
+                contentsScale: scale)
+            #expect(shaped.image.width >= 1)
+            #expect(shaped.image.height >= 1)
+        }
+        // Normal word: real raster at the shaped pixel size.
+        let shaped = WordShaper.shape(
+            text: "reading", font: font, orpCharIndex: orpIndex("reading"),
+            orpColor: .systemRed, textColor: .white, orpBold: false, orpUnderline: false)
+        #expect(shaped.image.width >= Int(shaped.totalWidth.rounded(.up)))
+        #expect(shaped.image.height >= 1)
+    }
 }
 
 @Suite("RsvpStrip ORP shape cache and change detection (#104)")
