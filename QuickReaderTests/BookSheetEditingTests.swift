@@ -81,6 +81,51 @@ struct BookMetadataDraftTests {
         #expect(BookMetadataDraft.seriesIndexText(2.5) == "2.5")
     }
 
+    @Test("Non-finite/out-of-range series numbers are invalid, never trap, never persist (#91)")
+    func seriesIndexNonFiniteRejected() {
+        var draft = BookMetadataDraft(
+            title: "T", author: "", seriesName: "S", seriesIndexText: "2", language: ""
+        )
+        // "inf"/"nan" spellings and overflow-to-inf all parse as
+        // Doubles; they must be invalid rather than reaching Int().
+        for text in ["inf", "-inf", "infinity", "nan", "1e400"] {
+            draft.seriesIndexText = text
+            #expect(!draft.isSeriesIndexValid, "expected \(text) to be invalid")
+            #expect(draft.parsedSeriesIndex == nil)
+            #expect(!draft.canSave)
+        }
+        // Negative and beyond-the-sane-range values are invalid too.
+        for text in ["-1", "-0.5", "10001", "1e19"] {
+            draft.seriesIndexText = text
+            #expect(!draft.isSeriesIndexValid, "expected \(text) to be invalid")
+            #expect(draft.parsedSeriesIndex == nil)
+        }
+        // Boundaries inside the range stay valid, fractions included.
+        draft.seriesIndexText = "0"
+        #expect(draft.isSeriesIndexValid)
+        #expect(draft.parsedSeriesIndex == 0)
+        draft.seriesIndexText = "0.5"
+        #expect(draft.isSeriesIndexValid)
+        #expect(draft.parsedSeriesIndex == 0.5)
+        draft.seriesIndexText = String(BookMetadataDraft.seriesIndexRange.upperBound)
+        #expect(draft.isSeriesIndexValid)
+
+        // The Double -> text direction must not trap on stored junk.
+        #expect(BookMetadataDraft.seriesIndexText(.infinity) == "")
+        #expect(BookMetadataDraft.seriesIndexText(-.infinity) == "")
+        #expect(BookMetadataDraft.seriesIndexText(.nan) == "")
+        #expect(BookMetadataDraft.seriesIndexText(1e19) == "")
+        #expect(BookMetadataDraft.seriesIndexText(-3) == "")
+
+        // A book already carrying a corrupt index opens with an empty,
+        // valid (optional) field instead of crashing the editor.
+        let corrupt = Book(title: "T", author: "A")
+        corrupt.seriesIndex = .infinity
+        let corruptDraft = BookMetadataDraft(book: corrupt)
+        #expect(corruptDraft.seriesIndexText == "")
+        #expect(corruptDraft.isSeriesIndexValid)
+    }
+
     @Test("Draft initializes from models fields")
     func initFromBook() {
         let book = Book(title: "T", author: "A")
