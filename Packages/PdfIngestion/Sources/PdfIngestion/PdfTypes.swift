@@ -225,17 +225,35 @@ extension PdfIngestionError: LocalizedError {
 // MARK: - Options
 
 public struct PdfReflowOptions: Sendable {
+    /// Documented default: a header/footer must repeat on ≥60% of pages.
+    public static let defaultHeaderFooterRepetitionThreshold = 0.6
+    /// Documented default: top/bottom 12% of the page is the edge zone.
+    public static let defaultEdgeFraction = 0.12
+    /// Top and bottom zones meet at 0.5 and then classify every line as
+    /// an edge, so valid fractions stay strictly below half the page.
+    public static let maximumEdgeFraction = 0.5
+
     /// A line in the top/bottom edge zone repeated (by normalised text,
     /// digits wild-carded) on at least this fraction of pages is stripped
-    /// as header/footer (SPEC §7.2).
-    public var headerFooterRepetitionThreshold: Double
+    /// as header/footer (SPEC §7.2). Clamped to `(0, 1]`; non-positive
+    /// or non-finite values fall back to the default.
+    public var headerFooterRepetitionThreshold: Double {
+        didSet {
+            headerFooterRepetitionThreshold = Self.clampedRepetitionThreshold(
+                headerFooterRepetitionThreshold)
+        }
+    }
     /// Repetition stripping only applies at/above this many pages; on a
     /// 1–2 page document "repeated" is meaningless. Standalone page
     /// numbers are stripped regardless (edge lines only).
     public var headerFooterMinimumPages: Int
     /// Fraction of page height at the top and bottom treated as the
-    /// header/footer edge zone.
-    public var edgeFraction: Double
+    /// header/footer edge zone. Clamped to `[0, 0.5)`; `>= 0.5` or
+    /// non-finite values fall back to the default so body text is not
+    /// treated as a header/footer.
+    public var edgeFraction: Double {
+        didSet { edgeFraction = Self.clampedEdgeFraction(edgeFraction) }
+    }
     /// Best-effort bold/italic detection from PDFKit selection fonts.
     public var extractEmphasis: Bool
 
@@ -245,22 +263,52 @@ public struct PdfReflowOptions: Sendable {
         edgeFraction: Double = 0.12,
         extractEmphasis: Bool = true
     ) {
-        self.headerFooterRepetitionThreshold = headerFooterRepetitionThreshold
+        self.headerFooterRepetitionThreshold = Self.clampedRepetitionThreshold(
+            headerFooterRepetitionThreshold)
         self.headerFooterMinimumPages = headerFooterMinimumPages
-        self.edgeFraction = edgeFraction
+        self.edgeFraction = Self.clampedEdgeFraction(edgeFraction)
         self.extractEmphasis = extractEmphasis
+    }
+
+    /// Non-positive thresholds make `count/pages >= threshold` true for
+    /// every counted edge line, which strips unique headers/footers.
+    static func clampedRepetitionThreshold(_ value: Double) -> Double {
+        guard value.isFinite, value > 0 else {
+            return defaultHeaderFooterRepetitionThreshold
+        }
+        return min(value, 1)
+    }
+
+    /// `edgeFraction >= 0.5` makes the top and bottom zones cover the
+    /// whole page, so repetition stripping can delete body text.
+    static func clampedEdgeFraction(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultEdgeFraction }
+        if value < 0 { return 0 }
+        if value >= maximumEdgeFraction { return defaultEdgeFraction }
+        return value
     }
 }
 
 public struct PdfOCROptions: Sendable {
+    /// Documented default render scale (≈220 dpi on US Letter).
+    public static let defaultRenderScale: CGFloat = 3
+
     /// Vision `recognitionLanguages` (e.g. ["en-US", "fr-FR"]). Nil = Vision's default.
     public var recognitionLanguages: [String]?
     /// Points→pixels when rendering pages for OCR. 3× ≈ 220 dpi on a US Letter page.
-    public var renderScale: CGFloat
+    /// Non-finite or non-positive values fall back to the default.
+    public var renderScale: CGFloat {
+        didSet { renderScale = Self.clampedRenderScale(renderScale) }
+    }
 
     public init(recognitionLanguages: [String]? = nil, renderScale: CGFloat = 3) {
         self.recognitionLanguages = recognitionLanguages
-        self.renderScale = renderScale
+        self.renderScale = Self.clampedRenderScale(renderScale)
+    }
+
+    static func clampedRenderScale(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite, value > 0 else { return defaultRenderScale }
+        return value
     }
 }
 
