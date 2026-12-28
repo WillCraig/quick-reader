@@ -59,10 +59,14 @@ binds `@AppStorage("iCloudEnabled")` and mirrors changes into the synced
 applies on next launch.
 
 The fallback covers container **creation** failure (simulator without
-entitlement/account, unprovisioned container, …). It cannot catch schema
-incompatibilities that only surface during asynchronous mirroring — the
-schema was therefore made CloudKit-compatible in `Models.swift` (below) and
-the remaining deliberate incompatibilities are listed under “Known limits”.
+entitlement/account, unprovisioned container, …). The factory logs that
+failure (`os.Logger`, category `sync`) and records the *effective* kind
+(`EffectiveSyncState`) so Settings can show “local only” after a fallback
+instead of implying the still-on iCloud toggle means this launch is
+syncing (#102). It cannot catch schema incompatibilities that only
+surface during asynchronous mirroring — the schema was therefore made
+CloudKit-compatible in `Models.swift` (below) and the remaining
+deliberate incompatibilities are listed under “Known limits”.
 
 ## What syncs vs what doesn't (SPEC §9)
 
