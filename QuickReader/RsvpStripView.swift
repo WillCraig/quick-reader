@@ -287,12 +287,17 @@ final class RsvpStripUIView: UIView {
     private let tableTitleLayer = CATextLayer()
     private let tableCaptionLayer = CATextLayer()
     private var tableVisible = false
+    /// True while the last layout showed the card, so its accessibility
+    /// override is handed back to the strip exactly once (#105).
+    private var tableCardAccessibilityActive = false
     private var tableDeadline: CFTimeInterval = 0
     private var consumedTableCardID: String?
     // === END table-card (#20 remainder) ===
 
     private struct CacheKey: Hashable {
-        var text: String; var size: CGFloat; var fontName: String; var hex: String; var bold: Bool; var underline: Bool; var isORP: Bool; var contentsScale: CGFloat
+        // orpCharIndex is the effective ORP index (#104); -1 for non-ORP
+        // trail shaping. ORP indices are >= 0, so the sentinel never collides.
+        var text: String; var size: CGFloat; var fontName: String; var hex: String; var bold: Bool; var underline: Bool; var isORP: Bool; var orpCharIndex: Int; var contentsScale: CGFloat
     }
     private var cache: [CacheKey: ShapedWord] = [:]
     private var lastCacheSignature = ""
@@ -502,18 +507,20 @@ final class RsvpStripUIView: UIView {
         qrFont(name: style.fontName, size: style.fontSize * scale, weight: .semibold)
     }
 
-    private func shaped(text: String, isORP: Bool, scale: CGFloat = 1) -> ShapedWord {
+    // Internal (not private) so QuickReaderTests can pin the cache behavior (#104).
+    func shaped(text: String, isORP: Bool, scale: CGFloat = 1) -> ShapedWord {
         // Bucket to 0.5pt: fit-scaled long words would otherwise mint
         // one cache entry per exact fit factor.
         let requestedSize = font(scale: scale).pointSize
         let size = (requestedSize * 2).rounded() / 2
         let contentsScale = window?.screen.scale ?? UIScreen.main.scale
-        let key = CacheKey(text: text, size: size, fontName: style.fontName, hex: style.orpColorHex, bold: style.orpBold, underline: style.orpUnderline, isORP: isORP, contentsScale: contentsScale)
+        let orpCharIndex = isORP ? (currentORPIndex >= 0 ? currentORPIndex : ORP.orpIndex(for: text)) : -1
+        let key = CacheKey(text: text, size: size, fontName: style.fontName, hex: style.orpColorHex, bold: style.orpBold, underline: style.orpUnderline, isORP: isORP, orpCharIndex: orpCharIndex, contentsScale: contentsScale)
         if let cached = cache[key] { return cached }
         let orpColor = style.orpColorHex.isEmpty ? uiColor(hex: style.textColorHex, fallback: .white) : uiColor(hex: style.orpColorHex, fallback: .systemRed)
         let word = WordShaper.shape(
             text: text, font: qrFont(name: style.fontName, size: size, weight: .semibold),
-            orpCharIndex: isORP ? (currentORPIndex >= 0 ? currentORPIndex : ORP.orpIndex(for: text)) : -1,
+            orpCharIndex: orpCharIndex,
             orpColor: orpColor,
             textColor: uiColor(hex: style.textColorHex, fallback: .white),
             orpBold: style.orpBold, orpUnderline: style.orpUnderline, contentsScale: contentsScale
@@ -671,8 +678,14 @@ final class RsvpStripUIView: UIView {
         tableTitleLayer.isHidden = !shown
         tableCaptionLayer.isHidden = !shown || !hasCaption
         guard shown else {
-            accessibilityLabel = nil
-            accessibilityTraits.remove(.button)
+            if tableCardAccessibilityActive {
+                // The card was shown on a previous layout: hand the strip's
+                // accessibility state back exactly once (#105). When no card
+                // was ever shown, leave refreshAccessibility() alone.
+                tableCardAccessibilityActive = false
+                refreshAccessibility()
+                accessibilityTraits.insert(.button)
+            }
             return
         }
         let cardWidth = min(max(220, width - 64), 420)
@@ -691,6 +704,7 @@ final class RsvpStripUIView: UIView {
         tableCaptionLayer.font = qrFont(name: style.fontName, size: max(12, style.fontSize * 0.38), weight: .regular)
         tableCaptionLayer.foregroundColor = textColor.withAlphaComponent(0.75).cgColor
         // Minimal VoiceOver affordance; strip-wide a11y is #36's slice.
+        tableCardAccessibilityActive = true
         accessibilityLabel = "Table — view. Tap to open the table in Full Page."
         accessibilityTraits.insert(.button)
     }
@@ -816,12 +830,13 @@ struct RsvpStripView: UIViewRepresentable {
         apply(to: view)
     }
 
-    private func apply(to view: RsvpStripUIView) {
+    // Internal (not private) so QuickReaderTests can pin change detection (#104).
+    func apply(to view: RsvpStripUIView) {
         view.backgroundColor = uiColor(hex: style.backgroundHex, fallback: .black)
         // Frame/title-card duration changes also reset the deadline, so a
         // pacing or title-card edit lands on the current word, not the next
         // one (§11 live effect; audit #35).
-        let changed = view.currentText != currentText || view.style != style || view.isPlaying != isPlaying
+        let changed = view.currentText != currentText || view.currentORPIndex != currentORPIndex || view.style != style || view.isPlaying != isPlaying
             || view.showsTitleCard != showsTitleCard
             || view.frameDurationSeconds != frameDurationSeconds
             || view.titleCardDurationSeconds != titleCardDurationSeconds
