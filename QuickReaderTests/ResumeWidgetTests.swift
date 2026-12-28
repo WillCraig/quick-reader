@@ -144,6 +144,14 @@ struct ResumeDeepLinkTests {
         #expect(parsed.resumePosition == nil)
     }
 
+    @Test("Bare builder (widget empty-state fallback) emits quickreader://resume with no query (#162)")
+    func bareBuilder() throws {
+        let url = try #require(ResumeDeepLink.url())
+        #expect(url.absoluteString == "quickreader://resume")
+        let parsed = try #require(ResumeDeepLink.parse(url))
+        #expect(parsed == ResumeDeepLinkRequest())
+    }
+
     @Test("Partial links keep only the halves they carry; unknown items and modes are dropped")
     func partialLink() throws {
         let url = try #require(URL(string: "quickreader://resume?chapter=7&mode=bogus&unknown=1"))

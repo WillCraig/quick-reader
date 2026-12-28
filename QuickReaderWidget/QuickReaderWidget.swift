@@ -43,19 +43,20 @@ struct ResumeProvider: TimelineProvider {
         ResumeSnapshotStore.load(from: ResumeSnapshotStore.sharedDefaults())
     }
 
-    private static var sample: ResumeSnapshot {
-        ResumeSnapshot(
-            bookID: UUID(uuidString: "00000000-0000-0000-0000-000000000001") ?? UUID(),
-            bookTitle: "The Design of Everyday Things",
-            author: "Don Norman",
-            chapterIndex: 3,
-            chapterTitle: "Knowledge in the Head and in the World",
-            tokenIndex: 1_240,
-            currentWord: "knowledge",
-            progressFraction: 0.42,
-            modeRaw: "rsvp"
-        )
-    }
+    /// Single sample snapshot shared by the timeline provider
+    /// (placeholder/gallery) and the `#Preview` below, so the two
+    /// cannot drift apart (issue #162).
+    static let sample = ResumeSnapshot(
+        bookID: UUID(uuidString: "00000000-0000-0000-0000-000000000001") ?? UUID(),
+        bookTitle: "The Design of Everyday Things",
+        author: "Don Norman",
+        chapterIndex: 3,
+        chapterTitle: "Knowledge in the Head and in the World",
+        tokenIndex: 1_240,
+        currentWord: "knowledge",
+        progressFraction: 0.42,
+        modeRaw: "rsvp"
+    )
 }
 
 struct ResumeWidgetView: View {
@@ -78,11 +79,14 @@ struct ResumeWidgetView: View {
         .widgetURL(resumeURL)
     }
 
-    private var resumeURL: URL {
+    private var resumeURL: URL? {
+        // Built via URLComponents (ResumeDeepLink), never force-unwrapped
+        // (issue #162): the bare link resumes the last book when there is
+        // no snapshot; nil (no tap action) only if even that fails.
         if let snapshot, let url = ResumeDeepLink.url(for: snapshot) {
             return url
         }
-        return URL(string: "\(ResumeDeepLink.scheme)://\(ResumeDeepLink.host)")!
+        return ResumeDeepLink.url()
     }
 
     private func content(for snapshot: ResumeSnapshot) -> some View {
@@ -174,16 +178,6 @@ struct QuickReaderResumeWidget: Widget {
 #Preview(as: .systemSmall) {
     QuickReaderResumeWidget()
 } timeline: {
-    ResumeEntry(date: .now, snapshot: ResumeSnapshot(
-        bookID: UUID(),
-        bookTitle: "The Design of Everyday Things",
-        author: "Don Norman",
-        chapterIndex: 3,
-        chapterTitle: "Knowledge in the Head and in the World",
-        tokenIndex: 1_240,
-        currentWord: "knowledge",
-        progressFraction: 0.42,
-        modeRaw: "rsvp"
-    ))
+    ResumeEntry(date: .now, snapshot: ResumeProvider.sample)
     ResumeEntry(date: .now, snapshot: nil)
 }
