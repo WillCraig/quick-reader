@@ -623,6 +623,185 @@ final class EpubKitTests: XCTestCase {
         }
     }
 
+    // MARK: - Hostile input: zip-bomb guard (issue #85)
+
+    /// A central directory claiming an inflated size over the absolute
+    /// cap must throw per entry, before any inflation allocation —
+    /// a small compressed payload must never drive a ~1 GB preallocation.
+    func testZipEntryClaimingOverCapThrows() throws {
+        let small = Data("hello hello hello, deflate me".utf8)
+        var zipBytes = [UInt8](makeZip(files: [("bomb.txt", small, true)]))
+        // Patch the (single) central-directory entry's uncompressed-size
+        // field (central header +24) to just over the cap, as a hostile
+        // producer would; the payload stays tiny.
+        let signature: [UInt8] = [0x50, 0x4B, 0x01, 0x02]
+        var centralIndex: Int?
+        for i in 0...(zipBytes.count - 4) where Array(zipBytes[i..<(i + 4)]) == signature {
+            centralIndex = i
+        }
+        let central = try XCTUnwrap(centralIndex)
+        let claimed = UInt32(ZipArchive.maxUncompressedEntrySize + 1)
+        for (offset, shift) in [0, 8, 16, 24].enumerated() {
+            zipBytes[central + 24 + offset] = UInt8((claimed >> UInt32(shift)) & 0xFF)
+        }
+        let archive = try ZipArchive(data: Data(zipBytes), fileName: "bomb.zip")
+        XCTAssertThrowsError(try archive.data(forEntryNamed: "bomb.txt")) { error in
+            guard let epubError = error as? EpubError,
+                  case .corruptZip(_, let detail) = epubError,
+                  detail.contains("limit") else {
+                return XCTFail("expected corruptZip over-limit error, got \(error)")
+            }
+        }
+    }
+
+    func testInflateRawDeflateRejectsOversizedClaimsAndOutput() throws {
+        let payload = Data(repeating: 0x61, count: 10_000)
+        let compressed = deflateRaw(payload)
+
+        // Over the absolute cap: rejected up front, no allocation.
+        XCTAssertThrowsError(
+            try ZipArchive.inflateRawDeflate(
+                compressed, expectedSize: ZipArchive.maxUncompressedEntrySize + 1,
+                entryName: "bomb.txt", fileName: "bomb.zip")
+        ) { error in
+            guard let epubError = error as? EpubError, case .corruptZip = epubError else {
+                return XCTFail("expected corruptZip, got \(error)")
+            }
+        }
+
+        // Stream producing more than the declared size also throws
+        // (bounded abort) instead of overflowing a preallocated buffer.
+        XCTAssertThrowsError(
+            try ZipArchive.inflateRawDeflate(
+                compressed, expectedSize: 100,
+                entryName: "bomb.txt", fileName: "bomb.zip")
+        ) { error in
+            guard let epubError = error as? EpubError, case .corruptZip = epubError else {
+                return XCTFail("expected corruptZip, got \(error)")
+            }
+        }
+    }
+
+    func testInflateRawDeflateMultiChunkAndTruncated() throws {
+        // ~240 KB of highly compressible text far exceeds one 64 KiB
+        // inflate chunk, exercising the streaming loop across chunks
+        // through the archive path as well as directly.
+        var big = Data()
+        let pattern = Data("hello hostile world ".utf8)
+        for _ in 0..<12_000 { big.append(pattern) }
+        XCTAssertGreaterThan(big.count, ZipArchive.inflateChunkSize * 2)
+        let zip = makeZip(files: [("big.txt", big, true)])
+        let archive = try ZipArchive(data: zip, fileName: "big.zip")
+        XCTAssertEqual(try archive.data(forEntryNamed: "big.txt"), big)
+
+        // A truncated stream throws instead of looping or trapping.
+        let compressed = deflateRaw(big)
+        let truncated = Array(compressed.dropLast(max(1, compressed.count / 2)))
+        XCTAssertThrowsError(
+            try ZipArchive.inflateRawDeflate(
+                truncated, expectedSize: big.count,
+                entryName: "big.txt", fileName: "big.zip")
+        ) { error in
+            guard let epubError = error as? EpubError, case .corruptZip = epubError else {
+                return XCTFail("expected corruptZip, got \(error)")
+            }
+        }
+    }
+
+    // MARK: - Hostile input: DOM depth limit (issue #86)
+
+    /// Crafted deeply-nested XHTML is rejected while building the DOM
+    /// (depth limit 512), not by a stack overflow in a later walk.
+    func testXMLDOMParserRejectsDeeplyNestedDocument() {
+        let deep = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            + "<html><body>"
+            + String(repeating: "<div>", count: 600)
+            + "deep"
+            + String(repeating: "</div>", count: 600)
+            + "</body></html>"
+        XCTAssertThrowsError(try XMLDOMParser.parse(Data(deep.utf8))) { error in
+            guard let failure = error as? XMLParseFailure,
+                  failure.detail.contains("too deeply") else {
+                return XCTFail("expected XMLParseFailure for excess depth, got \(error)")
+            }
+        }
+    }
+
+    /// Nesting exactly at the limit (html + body + 510 divs = 512
+    /// elements) still parses — the guard must not reject sane books.
+    func testXMLDOMParserAcceptsDocumentAtDepthLimit() throws {
+        let divs = XMLDOMParser.maxElementDepth - 2
+        let xml = "<html><body>"
+            + String(repeating: "<div>", count: divs)
+            + "at the limit"
+            + String(repeating: "</div>", count: divs)
+            + "</body></html>"
+        let root = try XMLDOMParser.parse(Data(xml.utf8))
+        XCTAssertEqual(root.textContent, "at the limit")
+    }
+
+    /// Even a hand-built tree far deeper than the parser limit (which
+    /// production never builds) must not overflow: every walk —
+    /// `textContent`, `descendants`, `firstDescendant`, heading and
+    /// footnote pre-scans, and the chapter walker itself — is iterative.
+    func testIterativeWalksHandleHandBuiltDeepTree() {
+        let root = XMLElement(rawName: "#document", attributes: [:])
+        var parent = root
+        for _ in 0..<1200 {
+            let div = XMLElement(rawName: "div", attributes: [:])
+            parent.children.append(.element(div))
+            parent = div
+        }
+        let span = XMLElement(rawName: "span", attributes: [:])
+        span.children.append(.text("deepwords"))
+        parent.children.append(.element(span))
+        let heading = XMLElement(rawName: "h1", attributes: [:])
+        heading.children.append(.text("Deep Heading"))
+        parent.children.append(.element(heading))
+
+        XCTAssertEqual(root.textContent, "deepwords Deep Heading")
+        XCTAssertEqual(root.descendants(where: { $0.name == "div" }).count, 1200)
+        XCTAssertEqual(root.firstDescendant(where: { $0.name == "span" })?.textContent, "deepwords")
+        XCTAssertEqual(ChapterWalker.firstHeading(in: root), "Deep Heading")
+        XCTAssertEqual(ChapterWalker.footnoteDefinitionIDs(in: root), [])
+
+        let walker = ChapterWalker(spineIndex: 0, baseDirectory: "", knownFootnoteIDs: [])
+        let result = walker.walk(document: root)
+        XCTAssertTrue(result.text.contains("deepwords"))
+        XCTAssertTrue(result.text.contains("Deep Heading"))
+    }
+
+    /// End to end: an EPUB whose only chapter is crafted deep nesting
+    /// fails cleanly (`noChaptersParsed`) instead of crashing.
+    func testEpubParserRejectsDeeplyNestedChapterWithoutCrashing() {
+        let container = "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+        let opf = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+        <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Deep Book</dc:title><dc:language>en</dc:language></metadata>
+        <manifest><item id="ch1" href="deep.xhtml" media-type="application/xhtml+xml"/></manifest>
+        <spine><itemref idref="ch1"/></spine>
+        </package>
+        """
+        let deepChapter = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            + "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Deep</title></head><body>"
+            + String(repeating: "<div>", count: 600)
+            + "deep words here"
+            + String(repeating: "</div>", count: 600)
+            + "</body></html>"
+        let epub = makeZip(files: [
+            ("mimetype", Data("application/epub+zip".utf8), false),
+            ("META-INF/container.xml", Data(container.utf8), false),
+            ("content.opf", Data(opf.utf8), false),
+            ("deep.xhtml", Data(deepChapter.utf8), false),
+        ])
+        XCTAssertThrowsError(try EpubParser.parse(data: epub, fileName: "deep.epub")) { error in
+            guard let epubError = error as? EpubError, case .noChaptersParsed = epubError else {
+                return XCTFail("expected noChaptersParsed, got \(error)")
+            }
+        }
+    }
+
     func testBookPositionOrdering() {
         XCTAssertTrue(BookPosition(chapterIndex: 0, tokenIndex: 5) < BookPosition(chapterIndex: 1, tokenIndex: 0))
         XCTAssertTrue(BookPosition(chapterIndex: 1, tokenIndex: 2) < BookPosition(chapterIndex: 1, tokenIndex: 3))

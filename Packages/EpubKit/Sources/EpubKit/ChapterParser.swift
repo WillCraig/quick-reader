@@ -153,11 +153,16 @@ enum FootnoteHeuristics {
         return false
     }
 
+    /// Iterative (issue #86): explicit stack instead of recursion.
     static func subtreeContainsBacklink(_ element: XMLElement) -> Bool {
-        for child in element.children {
-            if case .element(let childElement) = child {
-                if isBacklink(childElement) { return true }
-                if subtreeContainsBacklink(childElement) { return true }
+        var stack: [XMLElement] = []
+        for child in element.children.reversed() {
+            if case .element(let childElement) = child { stack.append(childElement) }
+        }
+        while let childElement = stack.popLast() {
+            if isBacklink(childElement) { return true }
+            for child in childElement.children.reversed() {
+                if case .element(let nested) = child { stack.append(nested) }
             }
         }
         return false
@@ -332,7 +337,7 @@ final class ChapterWalker {
     }
 
     func walk(document: XMLElement) -> ChapterWalkResult {
-        walkChildren(of: document, environment: Environment())
+        walkIteratively(document: document)
         let (tokens, text) = ChapterTokenizer.makeTokens(from: characters, chapterIndex: spineIndex)
         return ChapterWalkResult(
             tokens: tokens,
@@ -435,163 +440,200 @@ final class ChapterWalker {
         tokenCountSoFar
     }
 
-    // MARK: - Tree walk
+    // MARK: - Tree walk (iterative, issue #86)
 
-    private func walkChildren(of element: XMLElement, environment: Environment) {
-        for child in element.children {
-            switch child {
-            case .text(let string):
-                appendText(string, environment: environment)
-            case .element(let childElement):
-                walk(childElement, environment: environment)
-            }
-        }
+    /// One explicit-stack work item. `.exit` runs after an element's
+    /// children, reproducing the block/verse teardown order of the old
+    /// recursive walk (heuristic-verse emit before verse-context pop).
+    private enum WalkTask {
+        case text(String, Environment)
+        case element(XMLElement, Environment)
+        case exit(blockSaved: (savedPending: Bool, characterCount: Int)?, verseMarked: Bool)
     }
 
-    private func walk(_ element: XMLElement, environment: Environment) {
-        if let id = element.attribute("id"), !id.isEmpty, bodyIDPositions[id] == nil {
-            bodyIDPositions[id] = (spineIndex: spineIndex, tokenIndex: currentTokenIndex())
+    /// Iterative chapter walk: an explicit stack replaces recursion, so
+    /// document depth no longer maps to call-stack depth (issue #86).
+    /// The DOM depth limit in `XMLDOMParser` is the first line of
+    /// defence; this walk stays safe even for hand-built deep trees.
+    /// Per-element handling below is the former recursive `walk`
+    /// body verbatim, with `return` becoming `continue` and the
+    /// descend-into-children step becoming stack pushes.
+    private func walkIteratively(document: XMLElement) {
+        var stack: [WalkTask] = []
+        let rootEnvironment = Environment()
+        for child in document.children.reversed() {
+            switch child {
+            case .text(let string):
+                stack.append(.text(string, rootEnvironment))
+            case .element(let childElement):
+                stack.append(.element(childElement, rootEnvironment))
+            }
         }
+        while let task = stack.popLast() {
+            switch task {
+            case .text(let string, let environment):
+                appendText(string, environment: environment)
 
-        let tag = element.name
-        let skippedTags: Set<String> = [
-            "script", "style", "head", "svg", "iframe", "object", "embed",
-            "form", "input", "textarea", "select", "button", "noscript",
-            "template", "title", "rt",
-        ]
-        if skippedTags.contains(tag) || tag == "nav" { return }
-        // Project Gutenberg boilerplate (license header/footer blocks
-        // produced by Ebookmaker): not book text, never RSVP'd.
-        if GutenbergBoilerplate.isElement(element) { return }
-        // In-body contents listings (Gutenberg's `class="toc"` link
-        // paragraphs): a table of contents printed inside the text
-        // must not be read aloud as prose.
-        if element.tokens(attribute: "class").contains(where: { $0.lowercased() == "toc" }),
-           element.firstDescendant(where: { $0.name == "a" }) != nil { return }
-        if isHidden(element) { return }
+            case .exit(let blockSaved, let verseMarked):
+                if let blockSaved {
+                    exitBlock(blockSaved)
+                    let frame = blockFrames.removeLast()
+                    emitHeuristicVerse(frame: frame, endToken: currentTokenIndex())
+                }
+                if verseMarked {
+                    let context = verseStack.removeLast()
+                    emitVerse(kind: context.kind, startToken: context.startToken,
+                              lineStarts: context.lineStarts, endToken: currentTokenIndex())
+                }
 
-        var childEnvironment = environment
-        if FootnoteHeuristics.isNotesContainer(element) {
-            childEnvironment.inNotesSection = true
-        }
+            case .element(let element, let environment):
+                if let id = element.attribute("id"), !id.isEmpty, bodyIDPositions[id] == nil {
+                    bodyIDPositions[id] = (spineIndex: spineIndex, tokenIndex: currentTokenIndex())
+                }
 
-        if !FootnoteHeuristics.isNotesContainer(element),
-           FootnoteHeuristics.isFootnoteDefinition(element, inNotesSection: environment.inNotesSection) {
-            collectFootnote(element)
-            return
-        }
+                let tag = element.name
+                let skippedTags: Set<String> = [
+                    "script", "style", "head", "svg", "iframe", "object", "embed",
+                    "form", "input", "textarea", "select", "button", "noscript",
+                    "template", "title", "rt",
+                ]
+                if skippedTags.contains(tag) || tag == "nav" { continue }
+                // Project Gutenberg boilerplate (license header/footer blocks
+                // produced by Ebookmaker): not book text, never RSVP'd.
+                if GutenbergBoilerplate.isElement(element) { continue }
+                // In-body contents listings (Gutenberg's `class="toc"` link
+                // paragraphs): a table of contents printed inside the text
+                // must not be read aloud as prose.
+                if element.tokens(attribute: "class").contains(where: { $0.lowercased() == "toc" }),
+                   element.firstDescendant(where: { $0.name == "a" }) != nil { continue }
+                if isHidden(element) { continue }
 
-        if FootnoteHeuristics.isBacklink(element) { return }
+                var childEnvironment = environment
+                if FootnoteHeuristics.isNotesContainer(element) {
+                    childEnvironment.inNotesSection = true
+                }
 
-        if tag == "table" {
-            let collected = collectTable(element)
-            tables.append(TableCollected(
-                spineIndex: spineIndex, tokenIndex: currentTokenIndex(),
-                rows: collected.rows, caption: collected.caption))
-            return
-        }
+                if !FootnoteHeuristics.isNotesContainer(element),
+                   FootnoteHeuristics.isFootnoteDefinition(element, inNotesSection: environment.inNotesSection) {
+                    collectFootnote(element)
+                    continue
+                }
 
-        if tag == "sup" {
-            let isMarkerSuperscript = FootnoteHeuristics.isMarkerSuperscript(element)
-            // Check for noteref semantics (epub:type="noteref", role="doc-noteref", or class containing "noteref")
-            let hasNoterefSemantics = FootnoteHeuristics.epubTypes(of: element).contains("noteref")
-                || FootnoteHeuristics.roles(of: element).contains("doc-noteref")
-                || FootnoteHeuristics.classes(of: element).contains(where: { $0.contains("noteref") })
-            // Check for a known footnote anchor link
-            var hasKnownFootnoteAnchor = false
-            if let anchor = element.firstDescendant(where: { $0.name == "a" }),
-               let href = anchor.attribute("href") {
-                let fragment = EpubBookPath.splitFragment(href).fragment
-                if let fragment, knownFootnoteIDs.contains(fragment) {
-                    noterefs.append(NoterefCollected(
-                        fragment: fragment, spineIndex: spineIndex, tokenIndex: currentTokenIndex()))
-                    hasKnownFootnoteAnchor = true
+                if FootnoteHeuristics.isBacklink(element) { continue }
+
+                if tag == "table" {
+                    let collected = collectTable(element)
+                    tables.append(TableCollected(
+                        spineIndex: spineIndex, tokenIndex: currentTokenIndex(),
+                        rows: collected.rows, caption: collected.caption))
+                    continue
+                }
+
+                if tag == "sup" {
+                    let isMarkerSuperscript = FootnoteHeuristics.isMarkerSuperscript(element)
+                    // Check for noteref semantics (epub:type="noteref", role="doc-noteref", or class containing "noteref")
+                    let hasNoterefSemantics = FootnoteHeuristics.epubTypes(of: element).contains("noteref")
+                        || FootnoteHeuristics.roles(of: element).contains("doc-noteref")
+                        || FootnoteHeuristics.classes(of: element).contains(where: { $0.contains("noteref") })
+                    // Check for a known footnote anchor link
+                    var hasKnownFootnoteAnchor = false
+                    if let anchor = element.firstDescendant(where: { $0.name == "a" }),
+                       let href = anchor.attribute("href") {
+                        let fragment = EpubBookPath.splitFragment(href).fragment
+                        if let fragment, knownFootnoteIDs.contains(fragment) {
+                            noterefs.append(NoterefCollected(
+                                fragment: fragment, spineIndex: spineIndex, tokenIndex: currentTokenIndex()))
+                            hasKnownFootnoteAnchor = true
+                        }
+                    }
+                    // Only suppress digit/punctuation-only <sup> when it is actually a footnote marker:
+                    // links to a known footnote definition/anchor, OR carries noteref semantics.
+                    // Otherwise tokenize its text normally (e.g. E=mc<sup>2</sup> keeps "2").
+                    if isMarkerSuperscript && (hasKnownFootnoteAnchor || hasNoterefSemantics) {
+                        continue
+                    }
+                    // Fall through: the sup's children will be tokenized normally
+                }
+
+                if tag == "a", let href = element.attribute("href") {
+                    let fragment = EpubBookPath.splitFragment(href).fragment
+                    if let fragment, isNoteref(element, fragment: fragment) {
+                        noterefs.append(NoterefCollected(
+                            fragment: fragment, spineIndex: spineIndex, tokenIndex: currentTokenIndex()))
+                        continue
+                    }
+                }
+
+                if tag == "img" {
+                    if let src = element.attribute("src"), !src.isEmpty {
+                        let resolved = EpubBookPath.resolve(baseDir: baseDirectory, href: src)
+                        imageHrefs.append(resolved)
+                        let alt = element.attribute("alt")?
+                            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                        images.append(ImageCollected(
+                            spineIndex: spineIndex, tokenIndex: currentTokenIndex(),
+                            href: resolved, altText: (alt?.isEmpty == false) ? alt : nil))
+                    }
+                    appendBoundary()
+                    continue
+                }
+                if tag == "br" {
+                    recordLineBoundary()
+                    appendBoundary(paragraphStart: true)
+                    continue
+                }
+                if tag == "hr" {
+                    appendBoundary(paragraphStart: true)
+                    continue
+                }
+
+                if tag == "pre" {
+                    // Preserved lines (SPEC §5): newline = new line + paragraph
+                    // start for the next token; explicit code/verse context.
+                    // Handled synchronously (its subtree walk is itself
+                    // iterative, see `walkPreChildren`), so no exit task.
+                    let kind: VerseKind = isVerseMarked(element) ? .verse : .code
+                    let saved = enterBlock()
+                    verseStack.append(VerseContext(kind: kind, startToken: currentTokenIndex(), lineStarts: [currentTokenIndex()]))
+                    walkPreChildren(of: element, environment: environment)
+                    let context = verseStack.removeLast()
+                    emitVerse(kind: context.kind, startToken: context.startToken,
+                              lineStarts: context.lineStarts, endToken: currentTokenIndex())
+                    exitBlock(saved)
+                    continue
+                }
+
+                var styled = childEnvironment
+                if tag == "em" || tag == "i" { styled.isItalic = true }
+                if tag == "strong" || tag == "b" { styled.isBold = true }
+                let style = element.attribute("style")?.lowercased() ?? ""
+                if styleIndicatesItalic(style) { styled.isItalic = true }
+                if styleIndicatesBold(style) { styled.isBold = true }
+                if isHeadingTag(tag) { styled.isHeading = true }
+
+                let verseMarked = isVerseMarked(element)
+                if verseMarked {
+                    verseStack.append(VerseContext(kind: .verse, startToken: currentTokenIndex(), lineStarts: [currentTokenIndex()]))
+                }
+                var blockSaved: (savedPending: Bool, characterCount: Int)?
+                if blockTags.contains(tag) {
+                    // A fresh block inside a verse context starts a new line;
+                    // every block also opens a `<br>`-heuristic frame.
+                    if !verseStack.isEmpty { recordLineBoundary(includeFrames: false) }
+                    blockFrames.append(BlockFrame(startToken: currentTokenIndex()))
+                    blockSaved = enterBlock()
+                }
+                // Exit runs after all children (pushed first, popped last).
+                stack.append(.exit(blockSaved: blockSaved, verseMarked: verseMarked))
+                for child in element.children.reversed() {
+                    switch child {
+                    case .text(let string):
+                        stack.append(.text(string, styled))
+                    case .element(let childElement):
+                        stack.append(.element(childElement, styled))
+                    }
                 }
             }
-            // Only suppress digit/punctuation-only <sup> when it is actually a footnote marker:
-            // links to a known footnote definition/anchor, OR carries noteref semantics.
-            // Otherwise tokenize its text normally (e.g. E=mc<sup>2</sup> keeps "2").
-            if isMarkerSuperscript && (hasKnownFootnoteAnchor || hasNoterefSemantics) {
-                return
-            }
-            // Fall through: the sup's children will be tokenized normally
-        }
-
-        if tag == "a", let href = element.attribute("href") {
-            let fragment = EpubBookPath.splitFragment(href).fragment
-            if let fragment, isNoteref(element, fragment: fragment) {
-                noterefs.append(NoterefCollected(
-                    fragment: fragment, spineIndex: spineIndex, tokenIndex: currentTokenIndex()))
-                return
-            }
-        }
-
-        if tag == "img" {
-            if let src = element.attribute("src"), !src.isEmpty {
-                let resolved = EpubBookPath.resolve(baseDir: baseDirectory, href: src)
-                imageHrefs.append(resolved)
-                let alt = element.attribute("alt")?
-                    .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-                images.append(ImageCollected(
-                    spineIndex: spineIndex, tokenIndex: currentTokenIndex(),
-                    href: resolved, altText: (alt?.isEmpty == false) ? alt : nil))
-            }
-            appendBoundary()
-            return
-        }
-        if tag == "br" {
-            recordLineBoundary()
-            appendBoundary(paragraphStart: true)
-            return
-        }
-        if tag == "hr" {
-            appendBoundary(paragraphStart: true)
-            return
-        }
-
-        if tag == "pre" {
-            // Preserved lines (SPEC §5): newline = new line + paragraph
-            // start for the next token; explicit code/verse context.
-            let kind: VerseKind = isVerseMarked(element) ? .verse : .code
-            let saved = enterBlock()
-            verseStack.append(VerseContext(kind: kind, startToken: currentTokenIndex(), lineStarts: [currentTokenIndex()]))
-            walkPreChildren(of: element, environment: environment)
-            let context = verseStack.removeLast()
-            emitVerse(kind: context.kind, startToken: context.startToken,
-                      lineStarts: context.lineStarts, endToken: currentTokenIndex())
-            exitBlock(saved)
-            return
-        }
-
-        var styled = childEnvironment
-        if tag == "em" || tag == "i" { styled.isItalic = true }
-        if tag == "strong" || tag == "b" { styled.isBold = true }
-        let style = element.attribute("style")?.lowercased() ?? ""
-        if styleIndicatesItalic(style) { styled.isItalic = true }
-        if styleIndicatesBold(style) { styled.isBold = true }
-        if isHeadingTag(tag) { styled.isHeading = true }
-
-        let verseMarked = isVerseMarked(element)
-        if verseMarked {
-            verseStack.append(VerseContext(kind: .verse, startToken: currentTokenIndex(), lineStarts: [currentTokenIndex()]))
-        }
-        if blockTags.contains(tag) {
-            // A fresh block inside a verse context starts a new line;
-            // every block also opens a `<br>`-heuristic frame.
-            if !verseStack.isEmpty { recordLineBoundary(includeFrames: false) }
-            blockFrames.append(BlockFrame(startToken: currentTokenIndex()))
-            let saved = enterBlock()
-            walkChildren(of: element, environment: styled)
-            exitBlock(saved)
-            let frame = blockFrames.removeLast()
-            emitHeuristicVerse(frame: frame, endToken: currentTokenIndex())
-        } else {
-            walkChildren(of: element, environment: styled)
-        }
-        if verseMarked {
-            let context = verseStack.removeLast()
-            emitVerse(kind: context.kind, startToken: context.startToken,
-                      lineStarts: context.lineStarts, endToken: currentTokenIndex())
         }
     }
 
@@ -605,9 +647,13 @@ final class ChapterWalker {
     }
 
     /// `<pre>` subtree walk: text newlines become line boundaries.
+    /// Iterative (issue #86); document order is preserved by pushing
+    /// children reversed onto the explicit stack.
     private func walkPreChildren(of element: XMLElement, environment: Environment) {
-        for child in element.children {
-            switch child {
+        var stack: [XMLNode] = []
+        for child in element.children.reversed() { stack.append(child) }
+        while let node = stack.popLast() {
+            switch node {
             case .text(let string):
                 let segments = string.components(separatedBy: "\n")
                 for (i, segment) in segments.enumerated() {
@@ -621,10 +667,8 @@ final class ChapterWalker {
                 if childElement.name == "br" {
                     recordLineBoundary()
                     appendBoundary(paragraphStart: true)
-                } else if childElement.name == "code" || childElement.name == "span" {
-                    walkPreChildren(of: childElement, environment: environment)
                 } else {
-                    walkPreChildren(of: childElement, environment: environment)
+                    for child in childElement.children.reversed() { stack.append(child) }
                 }
             }
         }
@@ -637,30 +681,32 @@ final class ChapterWalker {
     private func collectTable(_ element: XMLElement) -> (rows: [[String]], caption: String?) {
         var rows: [[String]] = []
         var caption: String?
-        func visit(_ el: XMLElement) {
-            for child in el.elementChildren {
-                switch child.name {
-                case "caption":
-                    if caption == nil {
-                        let text = child.textContent
-                        caption = text.isEmpty ? nil : text
-                    }
-                case "tr":
-                    var row: [String] = []
-                    for cell in child.elementChildren where cell.name == "td" || cell.name == "th" {
-                        let span = max(1, Int(cell.attribute("colspan") ?? "") ?? 1)
-                        let text = cell.textContent
-                        for _ in 0..<span { row.append(text) }
-                    }
-                    if !row.isEmpty { rows.append(row) }
-                case "thead", "tbody", "tfoot":
-                    visit(child)
-                default:
-                    break
+        // Iterative (issue #86): the explicit stack visits section
+        // elements in the same document order the recursive `visit`
+        // did (children pushed reversed, popped in order).
+        var stack: [XMLElement] = []
+        for child in element.elementChildren.reversed() { stack.append(child) }
+        while let child = stack.popLast() {
+            switch child.name {
+            case "caption":
+                if caption == nil {
+                    let text = child.textContent
+                    caption = text.isEmpty ? nil : text
                 }
+            case "tr":
+                var row: [String] = []
+                for cell in child.elementChildren where cell.name == "td" || cell.name == "th" {
+                    let span = max(1, Int(cell.attribute("colspan") ?? "") ?? 1)
+                    let text = cell.textContent
+                    for _ in 0..<span { row.append(text) }
+                }
+                if !row.isEmpty { rows.append(row) }
+            case "thead", "tbody", "tfoot":
+                for nested in child.elementChildren.reversed() { stack.append(nested) }
+            default:
+                break
             }
         }
-        visit(element)
         return (rows, caption)
     }
 
@@ -725,29 +771,44 @@ final class ChapterWalker {
             backlinkFragments: backlinks))
     }
 
+    /// Iterative (issue #86): `.exitBlock` work items reproduce the
+    /// space-before-and-after a block element that the recursive walk
+    /// emitted around its children.
     private func collectFootnoteText(of element: XMLElement, pieces: inout [String], backlinks: inout [String]) {
-        for child in element.children {
-            switch child {
-            case .text(let string):
-                pieces.append(string)
-            case .element(let childElement):
-                let tag = childElement.name
-                let skipped: Set<String> = ["script", "style", "head", "svg", "iframe", "object", "embed", "table", "nav"]
-                if skipped.contains(tag) { continue }
-                if FootnoteHeuristics.isBacklink(childElement) {
-                    if tag == "a", let href = childElement.attribute("href"),
-                       let fragment = EpubBookPath.splitFragment(href).fragment {
-                        backlinks.append(fragment)
+        enum Task {
+            case node(XMLNode)
+            case exitBlock
+        }
+        var stack: [Task] = []
+        for child in element.children.reversed() { stack.append(.node(child)) }
+        while let task = stack.popLast() {
+            switch task {
+            case .exitBlock:
+                pieces.append(" ")
+            case .node(let node):
+                switch node {
+                case .text(let string):
+                    pieces.append(string)
+                case .element(let childElement):
+                    let tag = childElement.name
+                    let skipped: Set<String> = ["script", "style", "head", "svg", "iframe", "object", "embed", "table", "nav"]
+                    if skipped.contains(tag) { continue }
+                    if FootnoteHeuristics.isBacklink(childElement) {
+                        if tag == "a", let href = childElement.attribute("href"),
+                           let fragment = EpubBookPath.splitFragment(href).fragment {
+                            backlinks.append(fragment)
+                        }
+                        continue
                     }
-                    continue
+                    if tag == "img" || tag == "br" || tag == "hr" {
+                        pieces.append(" ")
+                        continue
+                    }
+                    let isBlock = blockTags.contains(tag)
+                    if isBlock { pieces.append(" ") }
+                    if isBlock { stack.append(.exitBlock) }
+                    for child in childElement.children.reversed() { stack.append(.node(child)) }
                 }
-                if tag == "img" || tag == "br" || tag == "hr" {
-                    pieces.append(" ")
-                    continue
-                }
-                if blockTags.contains(tag) { pieces.append(" ") }
-                collectFootnoteText(of: childElement, pieces: &pieces, backlinks: &backlinks)
-                if blockTags.contains(tag) { pieces.append(" ") }
             }
         }
     }
@@ -757,52 +818,61 @@ extension ChapterWalker {
     /// Pre-scan: ids of every footnote definition in a chapter DOM, so
     /// reference markers can be recognised (and suppressed) even before
     /// the definition chapter has been walked.
+    /// Iterative (issue #86): explicit stack carrying each element's
+    /// in-notes-section flag, replacing the recursive pre-scan.
     static func footnoteDefinitionIDs(in document: XMLElement) -> Set<String> {
         var ids: Set<String> = []
-        collectDefinitionIDs(in: document, inNotesSection: false, into: &ids)
-        return ids
-    }
-
-    private static func collectDefinitionIDs(in element: XMLElement, inNotesSection: Bool, into ids: inout Set<String>) {
-        let notesForChildren = inNotesSection || FootnoteHeuristics.isNotesContainer(element)
-        if !FootnoteHeuristics.isNotesContainer(element),
-           FootnoteHeuristics.isFootnoteDefinition(element, inNotesSection: inNotesSection),
-           let id = element.attribute("id"), !id.isEmpty {
-            ids.insert(id)
-        }
-        for child in element.children {
-            if case .element(let childElement) = child {
-                collectDefinitionIDs(in: childElement, inNotesSection: notesForChildren, into: &ids)
+        var stack: [(element: XMLElement, inNotesSection: Bool)] = [(element: document, inNotesSection: false)]
+        while let task = stack.popLast() {
+            let element = task.element
+            let isNotesContainer = FootnoteHeuristics.isNotesContainer(element)
+            let notesForChildren = task.inNotesSection || isNotesContainer
+            if !isNotesContainer,
+               FootnoteHeuristics.isFootnoteDefinition(element, inNotesSection: task.inNotesSection),
+               let id = element.attribute("id"), !id.isEmpty {
+                ids.insert(id)
+            }
+            for child in element.children.reversed() {
+                if case .element(let childElement) = child {
+                    stack.append((element: childElement, inNotesSection: notesForChildren))
+                }
             }
         }
+        return ids
     }
 
     /// First heading text outside skipped/footnote subtrees (the
     /// heading-fallback chapter title, SPEC §7.1 step 2).
+    /// Iterative (issue #86): pre-order explicit-stack search with the
+    /// same pruning as the old recursive `headingSearch`. An empty
+    /// heading does not stop the search (matching the recursive
+    /// version, where a nil from an empty heading let the parent move
+    /// on to the next sibling); its own children are not searched.
     static func firstHeading(in document: XMLElement) -> String? {
-        headingSearch(in: document, inNotesSection: false)
-    }
-
-    private static func headingSearch(in element: XMLElement, inNotesSection: Bool) -> String? {
         let skipped: Set<String> = [
             "script", "style", "head", "svg", "table", "nav", "title",
             "iframe", "object", "form", "noscript", "template",
         ]
-        if skipped.contains(element.name) { return nil }
-        if GutenbergBoilerplate.isElement(element) { return nil }
-        if !FootnoteHeuristics.isNotesContainer(element),
-           FootnoteHeuristics.isFootnoteDefinition(element, inNotesSection: inNotesSection) {
-            return nil
-        }
-        let notesForChildren = inNotesSection || FootnoteHeuristics.isNotesContainer(element)
-        if ["h1", "h2", "h3", "h4", "h5", "h6"].contains(element.name) {
-            let text = element.textContent
-            return text.isEmpty ? nil : text
-        }
-        for child in element.children {
-            if case .element(let childElement) = child,
-               let found = headingSearch(in: childElement, inNotesSection: notesForChildren) {
-                return found
+        var stack: [(element: XMLElement, inNotesSection: Bool)] = [(element: document, inNotesSection: false)]
+        while let task = stack.popLast() {
+            let element = task.element
+            if skipped.contains(element.name) { continue }
+            if GutenbergBoilerplate.isElement(element) { continue }
+            let isNotesContainer = FootnoteHeuristics.isNotesContainer(element)
+            if !isNotesContainer,
+               FootnoteHeuristics.isFootnoteDefinition(element, inNotesSection: task.inNotesSection) {
+                continue
+            }
+            if ["h1", "h2", "h3", "h4", "h5", "h6"].contains(element.name) {
+                let text = element.textContent
+                if !text.isEmpty { return text }
+                continue
+            }
+            let notesForChildren = task.inNotesSection || isNotesContainer
+            for child in element.children.reversed() {
+                if case .element(let childElement) = child {
+                    stack.append((element: childElement, inNotesSection: notesForChildren))
+                }
             }
         }
         return nil

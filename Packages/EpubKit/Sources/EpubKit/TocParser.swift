@@ -46,11 +46,25 @@ enum TocParser {
         return entries
     }
 
+    /// Iterative document-order walk (issue #86): an explicit stack
+    /// carrying each element's list depth replaces recursion, so deeply
+    /// nested nav markup cannot overflow the call stack. Entries are
+    /// appended in the same order the recursive walk produced them.
     private static func collectNavLinks(in element: XMLElement, listDepth: Int, baseDir: String, into entries: inout [RawTocEntry]) {
-        for child in element.children {
-            guard case .element(let childElement) = child else { continue }
+        var stack: [(element: XMLElement, listDepth: Int)] = []
+        for child in element.children.reversed() {
+            if case .element(let childElement) = child {
+                stack.append((element: childElement, listDepth: listDepth))
+            }
+        }
+        while let task = stack.popLast() {
+            let childElement = task.element
             if childElement.name == "ol" || childElement.name == "ul" {
-                collectNavLinks(in: childElement, listDepth: listDepth + 1, baseDir: baseDir, into: &entries)
+                for child in childElement.children.reversed() {
+                    if case .element(let nested) = child {
+                        stack.append((element: nested, listDepth: task.listDepth + 1))
+                    }
+                }
             } else if childElement.name == "a", let href = childElement.attribute("href") {
                 let title = childElement.textContent
                 let (file, fragment) = EpubBookPath.splitFragment(href)
@@ -59,11 +73,19 @@ enum TocParser {
                         title: title,
                         resolvedHref: EpubBookPath.resolve(baseDir: baseDir, href: file),
                         fragment: fragment,
-                        depth: max(0, listDepth - 1)))
+                        depth: max(0, task.listDepth - 1)))
                 }
-                collectNavLinks(in: childElement, listDepth: listDepth, baseDir: baseDir, into: &entries)
+                for child in childElement.children.reversed() {
+                    if case .element(let nested) = child {
+                        stack.append((element: nested, listDepth: task.listDepth))
+                    }
+                }
             } else {
-                collectNavLinks(in: childElement, listDepth: listDepth, baseDir: baseDir, into: &entries)
+                for child in childElement.children.reversed() {
+                    if case .element(let nested) = child {
+                        stack.append((element: nested, listDepth: task.listDepth))
+                    }
+                }
             }
         }
     }
@@ -101,14 +123,23 @@ enum TocParser {
         return collected.map(\.entry)
     }
 
+    /// Iterative document-order walk (issue #86), mirroring
+    /// `collectNavLinks`: `depth` increments only for a navpoint's
+    /// children, exactly as the recursive version did.
     private static func collectNavPoints(
         in element: XMLElement,
         depth: Int,
         baseDir: String,
         into collected: inout [(order: Int, playOrder: Int?, entry: RawTocEntry)]
     ) {
-        for child in element.children {
-            guard case .element(let childElement) = child else { continue }
+        var stack: [(element: XMLElement, depth: Int)] = []
+        for child in element.children.reversed() {
+            if case .element(let childElement) = child {
+                stack.append((element: childElement, depth: depth))
+            }
+        }
+        while let task = stack.popLast() {
+            let childElement = task.element
             if childElement.name == "navpoint" {
                 let label = childElement.firstDescendant(where: { $0.name == "text" })?.textContent ?? ""
                 let src = childElement.elementChildren.first(where: { $0.name == "content" })?.attribute("src")
@@ -121,11 +152,19 @@ enum TocParser {
                             title: label,
                             resolvedHref: EpubBookPath.resolve(baseDir: baseDir, href: file),
                             fragment: fragment,
-                            depth: depth)))
+                            depth: task.depth)))
                 }
-                collectNavPoints(in: childElement, depth: depth + 1, baseDir: baseDir, into: &collected)
+                for child in childElement.children.reversed() {
+                    if case .element(let nested) = child {
+                        stack.append((element: nested, depth: task.depth + 1))
+                    }
+                }
             } else {
-                collectNavPoints(in: childElement, depth: depth, baseDir: baseDir, into: &collected)
+                for child in childElement.children.reversed() {
+                    if case .element(let nested) = child {
+                        stack.append((element: nested, depth: task.depth))
+                    }
+                }
             }
         }
     }

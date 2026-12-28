@@ -55,40 +55,51 @@ final class XMLElement {
     }
 
     /// All descendant text in document order, whitespace-collapsed.
+    /// Iterative (explicit stack, issue #86) so a deeply nested tree
+    /// cannot overflow the call stack however it was constructed.
     var textContent: String {
         var pieces: [String] = []
-        collectText(into: &pieces)
-        return pieces.joined(separator: " ").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-    }
-
-    private func collectText(into pieces: inout [String]) {
-        for child in children {
-            switch child {
+        var stack: [XMLNode] = []
+        for child in children.reversed() { stack.append(child) }
+        while let node = stack.popLast() {
+            switch node {
             case .text(let string):
                 pieces.append(string)
             case .element(let el):
-                el.collectText(into: &pieces)
+                for child in el.children.reversed() { stack.append(child) }
             }
         }
+        return pieces.joined(separator: " ").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
-    /// Depth-first descendants (excluding self) matching `predicate`.
+    /// Depth-first descendants (excluding self) matching `predicate`,
+    /// in document (pre-order) order. Iterative (issue #86).
     func descendants(where predicate: (XMLElement) -> Bool) -> [XMLElement] {
         var result: [XMLElement] = []
-        for child in children {
-            if case .element(let el) = child {
-                if predicate(el) { result.append(el) }
-                result.append(contentsOf: el.descendants(where: predicate))
+        var stack: [XMLElement] = []
+        for child in children.reversed() {
+            if case .element(let el) = child { stack.append(el) }
+        }
+        while let el = stack.popLast() {
+            if predicate(el) { result.append(el) }
+            for child in el.children.reversed() {
+                if case .element(let childElement) = child { stack.append(childElement) }
             }
         }
         return result
     }
 
+    /// First descendant (document order, excluding self) matching
+    /// `predicate`. Iterative (issue #86).
     func firstDescendant(where predicate: (XMLElement) -> Bool) -> XMLElement? {
-        for child in children {
-            if case .element(let el) = child {
-                if predicate(el) { return el }
-                if let found = el.firstDescendant(where: predicate) { return found }
+        var stack: [XMLElement] = []
+        for child in children.reversed() {
+            if case .element(let el) = child { stack.append(el) }
+        }
+        while let el = stack.popLast() {
+            if predicate(el) { return el }
+            for child in el.children.reversed() {
+                if case .element(let childElement) = child { stack.append(childElement) }
             }
         }
         return nil
@@ -104,6 +115,13 @@ indirect enum XMLNode {
 /// data. The parser class itself is never shared across concurrency
 /// boundaries: it lives only inside the synchronous `parse` call.
 enum XMLDOMParser {
+    /// Maximum element nesting accepted while building a DOM (issue
+    /// #86). Real EPUB/XHTML nesting is tens of levels; 512 is generous
+    /// headroom while keeping every downstream walk — and DOM teardown
+    /// — far from stack overflow. Deeper documents are rejected with
+    /// ``XMLParseFailure`` rather than crashing the process.
+    static let maxElementDepth = 512
+
     static func parse(_ data: Data) throws -> XMLElement {
         let prepared = preprocessNamedEntities(data)
         let builder = DOMBuilder()
@@ -112,7 +130,14 @@ enum XMLDOMParser {
         parser.shouldProcessNamespaces = false
         parser.shouldReportNamespacePrefixes = false
         parser.shouldResolveExternalEntities = false
-        guard parser.parse(), parser.parserError == nil else {
+        let parsed = parser.parse()
+        // Checked first: aborting on excess depth makes `parse()` fail
+        // (possibly with a generic abort error), but the real reason is
+        // the depth limit.
+        if builder.exceededDepth {
+            throw XMLParseFailure(detail: "the document is nested too deeply (over \(maxElementDepth) levels)")
+        }
+        guard parsed, parser.parserError == nil else {
             let detail = parser.parserError.map { describe($0) } ?? "malformed XML"
             throw XMLParseFailure(detail: detail)
         }
@@ -192,6 +217,7 @@ enum XMLDOMParser {
 
 private final class DOMBuilder: NSObject, XMLParserDelegate {
     let root = XMLElement(rawName: "#document", attributes: [:])
+    private(set) var exceededDepth = false
     private var stack: [XMLElement] = []
 
     override init() {
@@ -206,6 +232,17 @@ private final class DOMBuilder: NSObject, XMLParserDelegate {
         qualifiedName qName: String?,
         attributes attributeDict: [String: String] = [:]
     ) {
+        guard !exceededDepth else { return }
+        // `stack` holds `[#document, ...open elements]`, so the new
+        // element's depth is `stack.count` (first element: 1). Reject
+        // (and stop the parser) as soon as nesting passes the limit —
+        // XMLParser stops here instead of building the unbounded stack
+        // a crafted ~1 MB document would otherwise produce (issue #86).
+        guard stack.count <= XMLDOMParser.maxElementDepth else {
+            exceededDepth = true
+            parser.abortParsing()
+            return
+        }
         let element = XMLElement(rawName: elementName, attributes: attributeDict)
         stack[stack.count - 1].children.append(.element(element))
         stack.append(element)
@@ -217,15 +254,17 @@ private final class DOMBuilder: NSObject, XMLParserDelegate {
         namespaceURI: String?,
         qualifiedName qName: String?
     ) {
+        guard !exceededDepth else { return }
         if stack.count > 1 { stack.removeLast() }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        guard !string.isEmpty else { return }
+        guard !exceededDepth, !string.isEmpty else { return }
         stack[stack.count - 1].children.append(.text(string))
     }
 
     func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        guard !exceededDepth else { return }
         if let string = String(data: CDATABlock, encoding: .utf8), !string.isEmpty {
             stack[stack.count - 1].children.append(.text(string))
         }
