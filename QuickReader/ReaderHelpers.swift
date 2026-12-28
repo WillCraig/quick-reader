@@ -564,3 +564,43 @@ public enum LinearSearch {
         return results
     }
 }
+
+// MARK: - Missing source file vs demo stream (#116)
+
+/// When the reader cannot load a token cache and the book has no stored
+/// source file, decide whether to fabricate demo text or report the
+/// missing file. Production must not hide data loss behind a readable
+/// demo chapter; previews and tests may still synthesize a stream.
+public enum ReaderMissingSourcePolicy {
+    public enum Action: Equatable, Sendable {
+        /// Preview/test books with no files on disk.
+        case synthesizeDemo
+        /// Real books whose source file name was never stored or was lost.
+        case reportMissingFile
+    }
+
+    /// Shown when a book has no stored source file and demo text is off.
+    public static let missingFileMessage =
+        "This book has no stored file, so it can't be opened."
+
+    /// Demo streams are allowed only in DEBUG (SwiftUI previews and tests).
+    public static var allowsDemoStream: Bool {
+        #if DEBUG
+        true
+        #else
+        false
+        #endif
+    }
+
+    /// `sourceFileName` is the book's stored source name. A non-nil name
+    /// is handled by the rebuild path; this policy only covers the
+    /// no-source-file fallback, and never synthesizes demo text when a
+    /// source name is present.
+    public static func action(
+        sourceFileName: String?,
+        allowsDemoStream: Bool
+    ) -> Action {
+        guard sourceFileName == nil else { return .reportMissingFile }
+        return allowsDemoStream ? .synthesizeDemo : .reportMissingFile
+    }
+}

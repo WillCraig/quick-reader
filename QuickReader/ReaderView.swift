@@ -902,11 +902,22 @@ struct ReaderView: View {
             }
         }
         if book.sourceFileName == nil {
-            // Demo/preview books (no files on disk): synthesize a readable
-            // stream so the reader is exercisable in the simulator.
-            apply(cache: Self.demoCache(chapterCount: max(1, book.chapterCount)))
-            loaded = true
-            return
+            // #116: demo text is only for previews/tests. Production books
+            // with no stored source file must show a real error so data
+            // loss or a bad import is not hidden behind a fake chapter.
+            switch ReaderMissingSourcePolicy.action(
+                sourceFileName: book.sourceFileName,
+                allowsDemoStream: ReaderMissingSourcePolicy.allowsDemoStream
+            ) {
+            case .synthesizeDemo:
+                apply(cache: Self.demoCache(chapterCount: max(1, book.chapterCount)))
+                loaded = true
+                return
+            case .reportMissingFile:
+                loadError = ReaderMissingSourcePolicy.missingFileMessage
+                loaded = true
+                return
+            }
         }
         loaded = true
     }

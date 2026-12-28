@@ -889,3 +889,44 @@ struct LongWordTests {
         #expect(shaped.totalWidth * fit <= available + 0.5)
     }
 }
+
+@Suite("Missing source file vs demo stream (#116)")
+struct ReaderMissingSourcePolicyTests {
+    @Test("Production books with no source file report a missing-file error, not demo text")
+    func productionMissingSourceReportsError() {
+        #expect(
+            ReaderMissingSourcePolicy.action(sourceFileName: nil, allowsDemoStream: false)
+                == .reportMissingFile
+        )
+        #expect(!ReaderMissingSourcePolicy.missingFileMessage.isEmpty)
+    }
+
+    @Test("Preview and test books may still synthesize a demo stream")
+    func previewAllowsDemoStream() {
+        #expect(
+            ReaderMissingSourcePolicy.action(sourceFileName: nil, allowsDemoStream: true)
+                == .synthesizeDemo
+        )
+    }
+
+    @Test("A stored source file name never takes the demo fallback")
+    func storedSourceNeverSynthesizesDemo() {
+        #expect(
+            ReaderMissingSourcePolicy.action(sourceFileName: "book.epub", allowsDemoStream: true)
+                == .reportMissingFile
+        )
+        #expect(
+            ReaderMissingSourcePolicy.action(sourceFileName: "book.epub", allowsDemoStream: false)
+                == .reportMissingFile
+        )
+    }
+
+    @Test("Demo streams stay available in DEBUG builds used by previews and tests")
+    func debugBuildsAllowDemoStream() {
+        #if DEBUG
+        #expect(ReaderMissingSourcePolicy.allowsDemoStream)
+        #else
+        #expect(!ReaderMissingSourcePolicy.allowsDemoStream)
+        #endif
+    }
+}
