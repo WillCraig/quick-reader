@@ -157,6 +157,22 @@ public enum PdfIngestor {
         }
     }
 
+    /// Collects per-page lines keyed by position: a nil provider result
+    /// (unreadable page, #138) becomes an empty page at that index rather
+    /// than being skipped, so array position always equals page index.
+    static func collectExtractedPages(
+        pageCount: Int,
+        pageProvider: (Int) -> [ExtractedLine]?
+    ) -> [[ExtractedLine]] {
+        guard pageCount > 0 else { return [] }
+        var pages: [[ExtractedLine]] = []
+        pages.reserveCapacity(pageCount)
+        for index in 0..<pageCount {
+            pages.append(pageProvider(index) ?? [])
+        }
+        return pages
+    }
+
     static func readData(url: URL) throws -> Data {
         do {
             return try Data(contentsOf: url)
@@ -197,12 +213,13 @@ public enum PdfIngestor {
             throw PdfIngestionError.noTextLayer(
                 reason: "Open it in page view, then tap “Make readable” to run OCR.")
         }
-        var pages: [[ExtractedLine]] = []
-        pages.reserveCapacity(document.pageCount)
-        for index in 0..<document.pageCount {
-            guard let page = document.page(at: index) else { continue }
-            pages.append(PdfLineExtractor.lines(
-                for: page, pageIndex: index, extractEmphasis: options.extractEmphasis))
+        // #138: a page PDFKit cannot vend must still occupy its slot
+        // (as an empty page), otherwise every later page's text shifts
+        // to the wrong index in `pageList` / outline chapter ranges.
+        let pages = collectExtractedPages(pageCount: document.pageCount) { index in
+            guard let page = document.page(at: index) else { return nil }
+            return PdfLineExtractor.lines(
+                for: page, pageIndex: index, extractEmphasis: options.extractEmphasis)
         }
         let stripped = PdfLineExtractor.strippingHeadersFooters(pages: pages, options: options)
         let ordered = stripped.map(PdfLineExtractor.readingOrder)
@@ -273,9 +290,15 @@ public enum PdfIngestor {
             throw PdfIngestionError.pageOutOfRange(index: pageIndex, pageCount: document.pageCount)
         }
         let rect = page.bounds(for: .mediaBox)
-        let safeScale = max(scale, 0.1)
-        let width = max(1, Int((rect.width * safeScale).rounded()))
-        let height = max(1, Int((rect.height * safeScale).rounded()))
+        // #87: never feed a caller's scale or a page box straight into
+        // `Int(...)` — NaN/infinity trap there, and a huge MediaBox at a
+        // large scale allocates a multi-GB bitmap before `CGContext`
+        // can refuse it. Validate in `Double` against a pixel budget.
+        let dimensions = try validatedRenderDimensions(
+            pageWidth: Double(rect.width), pageHeight: Double(rect.height), scale: scale)
+        let safeScale = dimensions.scale
+        let width = dimensions.width
+        let height = dimensions.height
         guard let context = CGContext(
             data: nil,
             width: width,
@@ -296,6 +319,50 @@ public enum PdfIngestor {
             throw PdfIngestionError.renderingFailed(reason: "The page image couldn't be finished.")
         }
         return image
+    }
+
+    // MARK: - Render bounds (#87)
+
+    static let minimumRenderScale: CGFloat = 0.1
+    static let maximumRenderScale: CGFloat = 8
+    /// Hard cap on rendered pixels per page (≈4096×4096, ~64 MB RGBA).
+    /// A letter page at 3× is ~4.4 MP; anything far above this is a
+    /// pathological MediaBox, not a reading surface, and must be refused
+    /// before allocating the bitmap (jetsam risk).
+    static let maximumRenderPixels: Double = 16_777_216
+
+    /// Validates scale + page size and computes bitmap dimensions.
+    /// Pure `Double` math (no `Int` conversion until every value is
+    /// proven finite and inside the pixel budget), so no input — NaN,
+    /// infinity, zero/negative, or a 20 000 pt MediaBox — can trap.
+    static func validatedRenderDimensions(
+        pageWidth: Double,
+        pageHeight: Double,
+        scale: CGFloat
+    ) throws -> (width: Int, height: Int, scale: CGFloat) {
+        // `max(scale, 0.1)` does NOT sanitise NaN (`max(.nan, 0.1) == .nan`),
+        // so finiteness/positivity are required explicitly, then clamped.
+        guard scale.isFinite, scale > 0 else {
+            throw PdfIngestionError.renderingFailed(
+                reason: "The requested page size isn't valid.")
+        }
+        let clampedScale = min(max(scale, minimumRenderScale), maximumRenderScale)
+        guard pageWidth.isFinite, pageHeight.isFinite, pageWidth > 0, pageHeight > 0 else {
+            throw PdfIngestionError.renderingFailed(
+                reason: "This page has no usable size to draw.")
+        }
+        let scaleDouble = Double(clampedScale)
+        let width = max(1, (pageWidth * scaleDouble).rounded())
+        let height = max(1, (pageHeight * scaleDouble).rounded())
+        let pixels = width * height
+        guard width.isFinite, height.isFinite, pixels.isFinite,
+              pixels <= maximumRenderPixels else {
+            throw PdfIngestionError.renderingFailed(
+                reason: "This page is too large to draw at that size.")
+        }
+        // Pixel budget bounds each dimension too (the other is ≥ 1), so
+        // these conversions cannot overflow/trap.
+        return (Int(width), Int(height), clampedScale)
     }
 
     static func encode(image: CGImage, format: PdfImageFormat) throws -> Data {
@@ -322,29 +389,30 @@ public enum PdfIngestor {
         var startPageIndex: Int
     }
 
-    /// Flattened PDF outline in document order. Pages before the first
-    /// bookmark (if any) become an untitled opening chapter; with no
-    /// outline at all, one untitled chapter covers the whole document.
-    static func chapterBoundaries(document: PDFDocument) -> [ChapterBoundary] {
-        var entries: [(title: String?, pageIndex: Int)] = []
-        func visit(_ outline: PDFOutline) {
-            for childIndex in 0..<outline.numberOfChildren {
-                guard let child = outline.child(at: childIndex) else { continue }
-                if let destination = child.destination, let page = destination.page {
-                    let label = child.label?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    entries.append((label?.isEmpty == false ? label : nil, document.index(for: page)))
-                }
-                visit(child)
-            }
-        }
-        if let root = document.outlineRoot {
-            visit(root)
-        }
-        // Document order; first bookmark wins when two share a page.
+    /// Caps for the outline walk (#139). Real books nest a handful of
+    /// levels with at most thousands of bookmarks; a malformed/cyclic
+    /// `/Outlines` tree from an untrusted PDF must not hang, recurse
+    /// until the stack overflows, or allocate unboundedly.
+    static let maximumOutlineDepth = 32
+    static let maximumOutlineEntries = 10_000
+
+    /// Sorts + deduplicates raw outline entries into chapter boundaries.
+    /// Sort key is `(pageIndex, insertionOrder)` — `sorted(by:)` alone is
+    /// not stable, so without the insertion-order tiebreak "first bookmark
+    /// wins when two share a page" would not be guaranteed (#139).
+    /// Pure (no PDFKit) so the ordering rule is unit-testable exactly.
+    static func deduplicatedBoundaries(
+        entries: [(title: String?, pageIndex: Int, insertionOrder: Int)],
+        pageCount: Int
+    ) -> [ChapterBoundary] {
         var seenPages = Set<Int>()
         var boundaries: [ChapterBoundary] = []
-        for entry in entries.sorted(by: { $0.pageIndex < $1.pageIndex }) {
-            guard entry.pageIndex >= 0, entry.pageIndex < document.pageCount,
+        let ordered = entries.sorted { a, b in
+            if a.pageIndex != b.pageIndex { return a.pageIndex < b.pageIndex }
+            return a.insertionOrder < b.insertionOrder
+        }
+        for entry in ordered {
+            guard entry.pageIndex >= 0, entry.pageIndex < pageCount,
                   !seenPages.contains(entry.pageIndex) else { continue }
             seenPages.insert(entry.pageIndex)
             boundaries.append(ChapterBoundary(title: entry.title, startPageIndex: entry.pageIndex))
@@ -356,6 +424,58 @@ public enum PdfIngestor {
             boundaries.insert(ChapterBoundary(title: nil, startPageIndex: 0), at: 0)
         }
         return boundaries
+    }
+
+    /// Flattened PDF outline in document order. Pages before the first
+    /// bookmark (if any) become an untitled opening chapter; with no
+    /// outline at all, one untitled chapter covers the whole document.
+    ///
+    /// Iterative pre-order walk with an explicit stack (#139): an
+    /// `ObjectIdentifier` visited set breaks outline cycles/shared nodes,
+    /// and depth + total-entry caps bound malformed trees. No recursion,
+    /// so a deeply nested outline cannot overflow the stack.
+    static func chapterBoundaries(document: PDFDocument) -> [ChapterBoundary] {
+        var entries: [(title: String?, pageIndex: Int, insertionOrder: Int)] = []
+        if let root = document.outlineRoot {
+            var visited: Set<ObjectIdentifier> = [ObjectIdentifier(root)]
+            var stack: [(outline: PDFOutline, depth: Int)] = []
+            var enqueuedCount = 1 // the root
+            var insertionOrder = 0
+
+            func pushChildren(of outline: PDFOutline, depth: Int) {
+                guard depth < maximumOutlineDepth else { return }
+                let count = outline.numberOfChildren
+                guard count > 0 else { return }
+                // Reverse push so the stack pops children in document order.
+                for childIndex in (0..<count).reversed() {
+                    guard enqueuedCount < maximumOutlineEntries else { return }
+                    guard let child = outline.child(at: childIndex) else { continue }
+                    enqueuedCount += 1
+                    stack.append((outline: child, depth: depth + 1))
+                }
+            }
+
+            pushChildren(of: root, depth: 0)
+            var processedCount = 0
+            while let node = stack.popLast() {
+                let identifier = ObjectIdentifier(node.outline)
+                guard !visited.contains(identifier) else { continue } // cycle/shared node
+                visited.insert(identifier)
+                processedCount += 1
+                guard processedCount <= maximumOutlineEntries else { break }
+                if let destination = node.outline.destination, let page = destination.page {
+                    let label = node.outline.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    entries.append((
+                        title: label?.isEmpty == false ? label : nil,
+                        pageIndex: document.index(for: page),
+                        insertionOrder: insertionOrder
+                    ))
+                    insertionOrder += 1
+                }
+                pushChildren(of: node.outline, depth: node.depth)
+            }
+        }
+        return deduplicatedBoundaries(entries: entries, pageCount: document.pageCount)
     }
 
     // MARK: - Result assembly (shared by reflow + OCR)

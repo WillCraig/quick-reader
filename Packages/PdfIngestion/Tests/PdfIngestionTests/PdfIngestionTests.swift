@@ -580,6 +580,250 @@ final class PdfIngestionTests: XCTestCase {
         }
     }
 
+    // MARK: - Regression: render bounds (#87)
+
+    func testRenderDimensionsRejectNonFiniteScalesAndOversizedPages() throws {
+        // NaN/infinity/zero/negative scales throw .renderingFailed (the
+        // old `max(scale, 0.1)` passed NaN through into trapping Int()).
+        for badScale: CGFloat in [.nan, .infinity, 0, -1] {
+            XCTAssertThrowsError(
+                try PdfIngestor.validatedRenderDimensions(
+                    pageWidth: 612, pageHeight: 792, scale: badScale),
+                "scale \(badScale) must throw") { error in
+                guard let pdfError = error as? PdfIngestionError,
+                      case .renderingFailed = pdfError else {
+                    XCTFail("Expected renderingFailed for scale \(badScale), got \(error)")
+                    return
+                }
+            }
+        }
+        // Pathological page boxes throw instead of allocating gigabytes,
+        // and no Double input can trap the Int conversions.
+        for (w, h) in [(20_000.0, 20_000.0), (1e308, 10.0), (Double.nan, 792.0),
+                       (612.0, Double.infinity), (0.0, 792.0), (-5.0, 792.0)] {
+            XCTAssertThrowsError(
+                try PdfIngestor.validatedRenderDimensions(
+                    pageWidth: w, pageHeight: h, scale: 3)) { error in
+                guard let pdfError = error as? PdfIngestionError,
+                      case .renderingFailed = pdfError else {
+                    XCTFail("Expected renderingFailed for \(w)×\(h), got \(error)")
+                    return
+                }
+            }
+        }
+        // Normal pages size exactly; scales clamp to 0.1...8.
+        let letter = try PdfIngestor.validatedRenderDimensions(
+            pageWidth: 612, pageHeight: 792, scale: 2)
+        XCTAssertEqual(letter.width, 1224)
+        XCTAssertEqual(letter.height, 1584)
+        XCTAssertEqual(letter.scale, 2)
+        let clampedHigh = try PdfIngestor.validatedRenderDimensions(
+            pageWidth: 100, pageHeight: 100, scale: 100)
+        XCTAssertEqual(clampedHigh.scale, PdfIngestor.maximumRenderScale)
+        XCTAssertEqual(clampedHigh.width, 800)
+        let clampedLow = try PdfIngestor.validatedRenderDimensions(
+            pageWidth: 612, pageHeight: 792, scale: 0.01)
+        XCTAssertEqual(clampedLow.scale, PdfIngestor.minimumRenderScale)
+        XCTAssertEqual(clampedLow.width, 61)
+        XCTAssertEqual(clampedLow.height, 79)
+
+        // The public entry point traps on nothing: NaN scale is a throw.
+        let data = try bornDigitalPDF()
+        XCTAssertThrowsError(try PdfIngestor.renderPage(pdf: data, pageIndex: 0, scale: .nan)) { error in
+            guard let pdfError = error as? PdfIngestionError,
+                  case .renderingFailed = pdfError else {
+                XCTFail("Expected renderingFailed, got \(error)")
+                return
+            }
+        }
+    }
+
+    // MARK: - Regression: missing-page alignment (#138)
+
+    func testCollectExtractedPagesKeepsMissingPageSlot() {
+        let pages = PdfIngestor.collectExtractedPages(pageCount: 3) { index in
+            if index == 1 { return nil } // PDFKit could not vend this page
+            return [makeExtractedLine("page \(index + 1) text", pageIndex: index)]
+        }
+        XCTAssertEqual(pages.count, 3)
+        XCTAssertEqual(pages[0].map(\.text), ["page 1 text"])
+        XCTAssertTrue(pages[1].isEmpty, "missing page must keep its slot empty (#138)")
+        XCTAssertEqual(pages[2].map(\.pageIndex), [2],
+                       "later pages must not shift index after a missing page")
+    }
+
+    // MARK: - Regression: outline ordering + caps (#139)
+
+    func testDeduplicatedBoundariesSortByPageThenInsertionOrder() {
+        // Shuffled input: sort must be by (pageIndex, insertionOrder), and
+        // the earliest-inserted bookmark wins a shared page — `sorted(by:)`
+        // alone is unstable and guarantees neither.
+        let boundaries = PdfIngestor.deduplicatedBoundaries(
+            entries: [
+                (title: "Duplicate inserted later", pageIndex: 2, insertionOrder: 5),
+                (title: "Chapter Two", pageIndex: 2, insertionOrder: 1),
+                (title: "Chapter One", pageIndex: 1, insertionOrder: 9),
+                (title: "Out of range", pageIndex: 99, insertionOrder: 0),
+                (title: "Negative", pageIndex: -1, insertionOrder: 0),
+            ],
+            pageCount: 4)
+        XCTAssertEqual(boundaries.map(\.startPageIndex), [0, 1, 2])
+        XCTAssertEqual(boundaries.map(\.title), [nil, "Chapter One", "Chapter Two"])
+
+        // No in-range entries -> single untitled chapter (existing fallback).
+        let empty = PdfIngestor.deduplicatedBoundaries(entries: [], pageCount: 3)
+        XCTAssertEqual(empty.map(\.startPageIndex), [0])
+        XCTAssertEqual(empty.map(\.title), [nil as String?])
+
+        // Caps exist and are finite (the walk itself is exercised
+        // end-to-end by testHandWrittenOutlinePDFReflowsToOutlineChapters).
+        XCTAssertGreaterThan(PdfIngestor.maximumOutlineDepth, 0)
+        XCTAssertGreaterThan(PdfIngestor.maximumOutlineEntries, 0)
+    }
+
+    // MARK: - Regression: OCR cancellation + single-flight (#88)
+
+    func testOCRJobRegistryCancelsPriorJob() async throws {
+        let registry = PdfOCRJobRegistry<String>()
+        let firstID = UUID()
+        let secondID = UUID()
+        let first = Task<String, Error> {
+            try await Task.sleep(for: .seconds(30))
+            return "first"
+        }
+        registry.register(key: "book", id: firstID, task: first)
+        XCTAssertTrue(registry.isRegistered(key: "book", id: firstID))
+
+        // A different book's job must not disturb this one.
+        let otherID = UUID()
+        let other = Task<String, Error> { "other" }
+        registry.register(key: "other-book", id: otherID, task: other)
+        XCTAssertTrue(registry.isRegistered(key: "book", id: firstID))
+        XCTAssertTrue(registry.isRegistered(key: "other-book", id: otherID))
+
+        // Re-registering the same book cancels its prior job (#88 dedupe).
+        let second = Task<String, Error> { "second" }
+        registry.register(key: "book", id: secondID, task: second)
+        XCTAssertFalse(registry.isRegistered(key: "book", id: firstID))
+        XCTAssertTrue(registry.isRegistered(key: "book", id: secondID))
+
+        do {
+            _ = try await first.value
+            XCTFail("prior OCR job must be cancelled by the new registration")
+        } catch is CancellationError {
+            // expected
+        }
+        let secondValue = try await second.value
+        XCTAssertEqual(secondValue, "second")
+        let otherValue = try await other.value
+        XCTAssertEqual(otherValue, "other")
+        registry.finish(key: "book", id: secondID)
+        registry.finish(key: "other-book", id: otherID)
+        XCTAssertFalse(registry.isRegistered(key: "book", id: secondID))
+        XCTAssertFalse(registry.isRegistered(key: "other-book", id: otherID))
+
+        // Job keys are content digests: same bytes -> same key, different
+        // bytes -> different key.
+        let data = Data("same book".utf8)
+        XCTAssertEqual(
+            PdfIngestor.makeReadableJobKey(pdfData: data),
+            PdfIngestor.makeReadableJobKey(pdfData: data))
+        XCTAssertNotEqual(
+            PdfIngestor.makeReadableJobKey(pdfData: data),
+            PdfIngestor.makeReadableJobKey(pdfData: Data("other book".utf8)))
+    }
+
+    func testRunOCRTaskPropagatesCancellationToSyncWork() async throws {
+        // The plumbing makeReadable uses: cancelling the caller must cancel
+        // the synchronous work promptly (it polls Task.isCancelled the way
+        // the per-page loop polls checkCancellation()).
+        let registry = PdfOCRJobRegistry<String>()
+        let task = Task<String, Error> {
+            try await PdfIngestor.runOCRTask(registry: registry) { () throws -> String in
+                var spins = 0
+                while !Task.isCancelled && spins < 500 {
+                    Thread.sleep(forTimeInterval: 0.01)
+                    spins += 1
+                }
+                try Task.checkCancellation()
+                return "completed"
+            }
+        }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("cancelled OCR work must throw CancellationError, not complete")
+        } catch is CancellationError {
+            // expected
+        } catch {
+            XCTFail("expected CancellationError, got \(error)")
+        }
+    }
+
+    // MARK: - Regression: OCR reading order + per-page failure isolation (#140)
+
+    func testOCRReadingOrderBucketsByYBandThenMinX() {
+        struct Obs { var id: String; var midY: Double; var minX: Double }
+        // Band 60 spans midY [0.900, 0.915): within it minX decides, so the
+        // left line wins despite sitting lower — the old tolerance
+        // comparator was not transitive for such close baselines.
+        let items = [
+            Obs(id: "bottom", midY: 0.02, minX: 0.0),
+            Obs(id: "right-top", midY: 0.908, minX: 0.5),
+            Obs(id: "mid", midY: 0.895, minX: 0.0),
+            Obs(id: "left-top", midY: 0.902, minX: 0.1),
+        ]
+        let ordered = PdfIngestor.ocrReadingOrder(
+            items, midY: { $0.midY }, minX: { $0.minX })
+        XCTAssertEqual(ordered.map(\.id), ["left-top", "right-top", "mid", "bottom"])
+        XCTAssertEqual(PdfIngestor.ocrYBand(midY: 0.905), 60)
+        XCTAssertEqual(PdfIngestor.ocrYBand(midY: 0.895), 59)
+        XCTAssertEqual(PdfIngestor.ocrYBand(midY: .nan), 0)
+        XCTAssertEqual(PdfIngestor.ocrYBand(midY: .infinity), 0)
+    }
+
+    func testCollectOCRPagesIsolatesPerPageFailures() throws {
+        let collection = try PdfIngestor.collectOCRPages(pageCount: 3) { index in
+            if index == 1 {
+                throw PdfIngestionError.ocrFailed(reason: "boom")
+            }
+            return (lines: [makeExtractedLine("text", pageIndex: 999)],
+                    confidence: Double(index) + 0.5)
+        }
+        XCTAssertEqual(collection.failedPageIndices, [1])
+        XCTAssertEqual(collection.pages.count, 3)
+        XCTAssertTrue(collection.pages[1].isEmpty)
+        XCTAssertEqual(collection.pages[2].map(\.pageIndex), [2])
+        XCTAssertEqual(collection.confidences, [0.5, 0, 2.5])
+
+        // Cancellation is never swallowed as a per-page failure.
+        XCTAssertThrowsError(
+            try PdfIngestor.collectOCRPages(pageCount: 3) { _ -> (lines: [ExtractedLine], confidence: Double) in
+                throw CancellationError()
+            }) { error in
+            XCTAssertTrue(error is CancellationError, "got \(error)")
+        }
+    }
+
+    func testMakeReadableThrowsWhenEveryPageFails() throws {
+        // At 8× a letter page exceeds the render pixel budget (#87), so
+        // every page fails to render; with nothing OCR'd the sync core
+        // must throw .ocrFailed reporting the pages (end report, #140)
+        // rather than returning an empty book.
+        let data = try makePDF(pages: [[], []])
+        XCTAssertThrowsError(
+            try PdfIngestor.makeReadableSync(
+                pdfData: data, options: PdfOCROptions(renderScale: 8))) { error in
+            guard let pdfError = error as? PdfIngestionError,
+                  case .ocrFailed(let reason) = pdfError else {
+                XCTFail("Expected ocrFailed, got \(error)")
+                return
+            }
+            XCTAssertTrue(reason.contains("page 1"), reason)
+            XCTAssertTrue(reason.contains("page 2"), reason)
+        }
+    }
+
     // MARK: - OCR
 
     func makeTextImage(text: String, width: Int = 1200, height: Int = 300) -> CGImage? {
@@ -768,13 +1012,56 @@ final class PdfIngestionTests: XCTestCase {
 
     func testStandalonePageNumberDetection() {
         typealias L = PdfLineExtractor
-        XCTAssertTrue(L.isStandalonePageNumber("7"))
-        XCTAssertTrue(L.isStandalonePageNumber("Page 7"))
-        XCTAssertTrue(L.isStandalonePageNumber("Page 7 of 12"))
-        XCTAssertTrue(L.isStandalonePageNumber("— 7 —"))
-        XCTAssertFalse(L.isStandalonePageNumber("Page seven"))
-        XCTAssertFalse(L.isStandalonePageNumber("Chapter 7 begins"))
-        XCTAssertFalse(L.isStandalonePageNumber("1,000"))
+        // #141: detection now requires document context; a value is a
+        // plausible folio only in 1...pageCount.
+        XCTAssertTrue(L.isStandalonePageNumber("7", pageIndex: 6, pageCount: 12))
+        XCTAssertTrue(L.isStandalonePageNumber("Page 7", pageIndex: 6, pageCount: 12))
+        XCTAssertTrue(L.isStandalonePageNumber("Page 7 of 12", pageIndex: 6, pageCount: 12))
+        XCTAssertTrue(L.isStandalonePageNumber("— 7 —", pageIndex: 6, pageCount: 12))
+        XCTAssertFalse(L.isStandalonePageNumber("Page seven", pageIndex: 6, pageCount: 12))
+        XCTAssertFalse(L.isStandalonePageNumber("Chapter 7 begins", pageIndex: 6, pageCount: 12))
+        XCTAssertFalse(L.isStandalonePageNumber("1,000", pageIndex: 6, pageCount: 12))
+        // Numeric headings/years outside the folio range are kept (#141).
+        XCTAssertFalse(L.isStandalonePageNumber("1984", pageIndex: 0, pageCount: 400))
+        XCTAssertFalse(L.isStandalonePageNumber("1914", pageIndex: 3, pageCount: 100))
+        XCTAssertFalse(L.isStandalonePageNumber("Page 1984", pageIndex: 0, pageCount: 100))
+        XCTAssertFalse(L.isStandalonePageNumber("0", pageIndex: 0, pageCount: 12))
+        XCTAssertFalse(L.isStandalonePageNumber("13", pageIndex: 0, pageCount: 12))
+        // In-range values still strip, and invalid context never strips.
+        XCTAssertTrue(L.isStandalonePageNumber("1984", pageIndex: 1983, pageCount: 2_000))
+        XCTAssertFalse(L.isStandalonePageNumber("1", pageIndex: 0, pageCount: 0))
+        XCTAssertFalse(L.isStandalonePageNumber("1", pageIndex: 5, pageCount: 3))
+    }
+
+    func makeExtractedLine(_ text: String, pageIndex: Int = 0) -> ExtractedLine {
+        ExtractedLine(
+            text: text,
+            bounds: .zero,
+            pageRect: CGRect(x: 0, y: 0, width: 612, height: 792),
+            pageIndex: pageIndex,
+            isBold: false,
+            isItalic: false,
+            hasReliableBounds: false)
+    }
+
+    func testStrippingKeepsOutOfRangeNumericHeadingButStripsFolio() {
+        // #141 end-to-end through the stripper: on page 1 of a 2-page
+        // book, "1984" cannot be a folio so the heading survives; the
+        // trailing "2" on page 2 is in 1...2 so it is stripped.
+        let pages: [[ExtractedLine]] = [
+            [makeExtractedLine("1984", pageIndex: 0),
+             makeExtractedLine("Opening words follow here now.", pageIndex: 0),
+             makeExtractedLine("More body text on this page.", pageIndex: 0)],
+            [makeExtractedLine("Chapter body begins right here.", pageIndex: 1),
+             makeExtractedLine("Second line of body text.", pageIndex: 1),
+             makeExtractedLine("2", pageIndex: 1)],
+        ]
+        let stripped = PdfLineExtractor.strippingHeadersFooters(
+            pages: pages, options: PdfReflowOptions())
+        XCTAssertEqual(stripped[0].map(\.text),
+                       ["1984", "Opening words follow here now.", "More body text on this page."])
+        XCTAssertEqual(stripped[1].map(\.text),
+                       ["Chapter body begins right here.", "Second line of body text."])
     }
 
     // MARK: - Full-text index over reflow tokens (#24, SPEC §7.2 Path A)
