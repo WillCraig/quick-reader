@@ -138,20 +138,17 @@ struct PerBookSettingsView: View {
                 Toggle("Override page theme", isOn: customPageTheme)
                 if pageTheme != nil {
                     Picker("Page theme", selection: pageThemeBinding) {
-                        Text("Paper").tag("paper")
-                        Text("Pure White").tag("pureWhite")
-                        Text("Sepia").tag("sepia")
-                        Text("Dim").tag("dim")
-                        Text("OLED Black").tag("oledBlack")
+                        ForEach(ThemePalette.allThemes, id: \.self) { theme in
+                            Text(Self.themeLabel(theme)).tag(theme)
+                        }
                     }
                 }
                 Toggle("Override strip theme", isOn: customStripTheme)
                 if stripTheme != nil {
                     Picker("Strip theme", selection: stripThemeBinding) {
-                        Text("OLED Black").tag("oledBlack")
-                        Text("Paper").tag("paper")
-                        Text("Sepia").tag("sepia")
-                        Text("Dim").tag("dim")
+                        ForEach(ThemePalette.allThemes, id: \.self) { theme in
+                            Text(Self.themeLabel(theme)).tag(theme)
+                        }
                     }
                 }
                 Text("Global: page \(globalPageTheme), strip \(globalStripTheme), page \(Int(globalPageFontSize)) pt, strip \(Int(globalStripFontSize)) pt.")
@@ -279,6 +276,19 @@ struct PerBookSettingsView: View {
     }
     private var stripFontSizeBinding: Binding<Double> {
         Binding(get: { stripFontSize ?? globalStripFontSize }, set: { stripFontSize = $0 })
+    }
+
+    /// Display label for a `ThemePalette.allThemes` tag (#145: both
+    /// pickers are driven by `allThemes` so a new theme — Pure White
+    /// was missing from the strip picker — can never be dropped).
+    private static func themeLabel(_ theme: String) -> String {
+        switch theme {
+        case "pureWhite": "Pure White"
+        case "sepia": "Sepia"
+        case "dim": "Dim"
+        case "oledBlack": "OLED Black"
+        default: "Paper"
+        }
     }
 
     private var customPageTheme: Binding<Bool> {

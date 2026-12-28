@@ -120,7 +120,12 @@ public final class Book {
     }
 
     public var progressPercent: Int {
-        Int((progressFraction * 100).rounded())
+        // #148: clamp first — a synced/corrupt fraction outside 0...1
+        // must never display as e.g. 101% or a negative. min/max also
+        // tame non-finite values (inf -> 100, -inf/NaN -> 0) instead of
+        // trapping in `Int(...)`.
+        let clamped = min(1, max(0, progressFraction))
+        return Int((clamped * 100).rounded())
     }
 
     /// Current position as the shared value type, or the start of the book.

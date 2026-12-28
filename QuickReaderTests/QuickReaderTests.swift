@@ -105,4 +105,19 @@ struct ModelTests {
         #expect(fetched.first?.bookPosition == BookPosition(chapterIndex: 1, tokenIndex: 500))
         #expect(fetched.first?.chapters?.first?.title == "General Remarks")
     }
+
+    @Test("progressPercent clamps the fraction to 0...100 (#148)")
+    func progressPercentClamped() {
+        let book = Book(title: "T", author: "A")
+        let cases: [(fraction: Double, expected: Int)] = [
+            (0, 0), (0.42, 42), (0.999, 100), (1, 100),
+            (1.01, 100), (2, 100),           // never 101%+
+            (-0.5, 0), (-1, 0),              // never negative
+            (.infinity, 100), (-.infinity, 0), (.nan, 0),
+        ]
+        for (fraction, expected) in cases {
+            book.progressFraction = fraction
+            #expect(book.progressPercent == expected, "fraction \(fraction)")
+        }
+    }
 }

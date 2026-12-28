@@ -210,8 +210,18 @@ public struct BookMetadataDraft: Equatable {
         self.language = language
     }
 
+    /// Sane range for a series number (#91): fractional books (2.5)
+    /// are fine, but a series position is a small non-negative count —
+    /// anything outside this (or non-finite: "inf"/"nan" parse as
+    /// Doubles) is rejected before it can trap `Int(value)` or persist.
+    public static let seriesIndexRange: ClosedRange<Double> = 0...10_000
+
+    private static func isAcceptableSeriesIndex(_ value: Double) -> Bool {
+        value.isFinite && seriesIndexRange.contains(value)
+    }
+
     public static func seriesIndexText(_ value: Double?) -> String {
-        guard let value else { return "" }
+        guard let value, isAcceptableSeriesIndex(value) else { return "" }
         return value == value.rounded() ? String(Int(value)) : String(value)
     }
 
@@ -222,16 +232,21 @@ public struct BookMetadataDraft: Equatable {
     /// Title is required by the Library/Book Sheet UI (§3); empty never saves.
     public var isTitleValid: Bool { !trimmed(title).isEmpty }
 
-    /// Series number is optional; empty is fine, non-empty must parse.
+    /// Series number is optional; empty is fine, non-empty must parse
+    /// to a finite value in `seriesIndexRange` (#91: `Double("inf")`
+    /// succeeds, so a bare `!= nil` check let "inf" through to a trap).
     public var isSeriesIndexValid: Bool {
         let text = trimmed(seriesIndexText)
-        return text.isEmpty || Double(text) != nil
+        guard !text.isEmpty else { return true }
+        guard let value = Double(text) else { return false }
+        return Self.isAcceptableSeriesIndex(value)
     }
 
     public var parsedSeriesIndex: Double? {
         let text = trimmed(seriesIndexText)
-        guard !text.isEmpty else { return nil }
-        return Double(text)
+        guard !text.isEmpty, let value = Double(text),
+              Self.isAcceptableSeriesIndex(value) else { return nil }
+        return value
     }
 
     public var canSave: Bool { isTitleValid && isSeriesIndexValid }
