@@ -113,15 +113,15 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.QuickReaderTests
         GENERATE_INFOPLIST_FILE: "YES"
-  # Resume Widget (#17, SPEC §4.6/§16 v1): WidgetKit home-screen widget
-  # showing the last-read book + progress, tap = quickreader://resume
+  # Resume Widget (#17, #101, SPEC §4.6/§16 v1): WidgetKit home-screen
+  # widget showing the last-read book + progress, tap = quickreader://resume
   # deep link to the exact position. Reads only the small snapshot the
   # app publishes to App Group "group.com.willcraig.QuickReader"
-  # (NOT yet entitled on either target — see the entitlements comments;
-  # until the App Group capability is added to both targets in the
-  # Xcode GUI the snapshot store fails closed and the widget shows its
-  # empty state). The shared ResumeSnapshot.swift is compiled into
-  # both targets so the writer/reader contract cannot drift.
+  # (entitled on both targets — see the .entitlements files). Unsigned
+  # simulator builds skip entitlement application, so the snapshot
+  # store fails closed and the widget shows its honest empty state.
+  # The shared ResumeSnapshot.swift is compiled into both targets so
+  # the writer/reader contract cannot drift.
   QuickReaderWidget:
     type: app-extension
     platform: iOS

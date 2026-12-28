@@ -13,34 +13,45 @@ import WidgetKit
 // network, no SwiftData in the extension — if no valid snapshot is
 // visible (nothing read yet, or the App Group is not provisioned for
 // this build), the widget shows its empty state honestly instead of
-// inventing content.
+// inventing content. Empty-state copy distinguishes those two cases
+// (#101).
 
 struct ResumeEntry: TimelineEntry {
     let date: Date
     let snapshot: ResumeSnapshot?
+    let emptyState: ResumeWidgetEmptyState
 }
 
 struct ResumeProvider: TimelineProvider {
     func placeholder(in context: Context) -> ResumeEntry {
-        ResumeEntry(date: Date(), snapshot: Self.sample)
+        ResumeEntry(date: Date(), snapshot: Self.sample, emptyState: .noResumeData)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ResumeEntry) -> Void) {
         // Quicklook/gallery snapshot: sample so the picker looks right;
         // real timelines (below) only ever carry stored state.
-        completion(ResumeEntry(date: Date(), snapshot: context.isPreview ? Self.sample : Self.current()))
+        if context.isPreview {
+            completion(ResumeEntry(date: Date(), snapshot: Self.sample, emptyState: .noResumeData))
+        } else {
+            completion(Self.current(date: Date()))
+        }
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ResumeEntry>) -> Void) {
-        let entry = ResumeEntry(date: Date(), snapshot: Self.current())
+        let entry = Self.current(date: Date())
         // Backstop refresh; the app-driven reloadAllTimelines() on
         // pause is the primary update path (SPEC §4.6).
         let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
         completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
     }
 
-    private static func current() -> ResumeSnapshot? {
-        ResumeSnapshotStore.load(from: ResumeSnapshotStore.sharedDefaults())
+    private static func current(date: Date) -> ResumeEntry {
+        let defaults = ResumeSnapshotStore.sharedDefaults()
+        return ResumeEntry(
+            date: date,
+            snapshot: ResumeSnapshotStore.load(from: defaults),
+            emptyState: ResumeWidgetEmptyState.resolve(sharedDefaults: defaults)
+        )
     }
 
     /// Single sample snapshot shared by the timeline provider
@@ -61,13 +72,14 @@ struct ResumeProvider: TimelineProvider {
 
 struct ResumeWidgetView: View {
     let snapshot: ResumeSnapshot?
+    var emptyState: ResumeWidgetEmptyState = .noResumeData
 
     var body: some View {
         Group {
             if let snapshot {
                 content(for: snapshot)
             } else {
-                emptyState
+                emptyStateView
             }
         }
         .containerBackground(for: .widget) {
@@ -134,20 +146,20 @@ struct ResumeWidgetView: View {
         .padding()
     }
 
-    private var emptyState: some View {
+    private var emptyStateView: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Quick Reader", systemImage: "books.vertical")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
 
-            Text("Import a book to begin")
+            Text(emptyState.title)
                 .font(.headline)
                 .lineLimit(2)
 
             Spacer(minLength: 4)
 
-            Text("Your place will appear here.")
+            Text(emptyState.message)
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
@@ -167,7 +179,7 @@ struct QuickReaderWidgetBundle: WidgetBundle {
 struct QuickReaderResumeWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "QuickReaderResumeWidget", provider: ResumeProvider()) { entry in
-            ResumeWidgetView(snapshot: entry.snapshot)
+            ResumeWidgetView(snapshot: entry.snapshot, emptyState: entry.emptyState)
         }
         .configurationDisplayName("Continue Reading")
         .description("Resume your last book at the exact word.")
@@ -178,6 +190,7 @@ struct QuickReaderResumeWidget: Widget {
 #Preview(as: .systemSmall) {
     QuickReaderResumeWidget()
 } timeline: {
-    ResumeEntry(date: .now, snapshot: ResumeProvider.sample)
-    ResumeEntry(date: .now, snapshot: nil)
+    ResumeEntry(date: .now, snapshot: ResumeProvider.sample, emptyState: .noResumeData)
+    ResumeEntry(date: .now, snapshot: nil, emptyState: .noResumeData)
+    ResumeEntry(date: .now, snapshot: nil, emptyState: .sharedStoreUnavailable)
 }

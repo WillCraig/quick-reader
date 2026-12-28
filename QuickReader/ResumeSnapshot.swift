@@ -100,22 +100,42 @@ public struct ResumeSnapshot: Codable, Equatable, Sendable {
 /// The App Group (`group.com.willcraig.QuickReader`, entitled on both
 /// targets — see the .entitlements files) is the ONLY channel between
 /// app and widget: no network, no shared files (SPEC §4.6). If the
-/// suite is unavailable (e.g. provisioning has not landed for the
-/// group on a given build), `save` reports false and `load` returns
-/// nil, and the widget falls back to its empty state — never faked.
+/// suite is unavailable (unsigned build, missing entitlement, or
+/// provisioning has not landed), `sharedDefaults` returns nil, `save`
+/// reports false and `load` returns nil, and the widget falls back to
+/// its honest empty state — never faked.
+///
+/// `UserDefaults(suiteName:)` is not a reliable availability probe: it
+/// can return a private suite and accept writes even when this process
+/// is not entitled to the group (#101). Availability is therefore
+/// gated on `containerURL(forSecurityApplicationGroupIdentifier:)`.
 public enum ResumeSnapshotStore {
     public static let appGroupIdentifier = "group.com.willcraig.QuickReader"
     public static let storageKey = "quickreader.resumeSnapshot.v1"
 
+    /// Shared App Group container, or nil when this process is not
+    /// entitled to the group (unsigned simulator, missing capability).
+    public static func appGroupContainerURL() -> URL? {
+        FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: appGroupIdentifier)
+    }
+
+    /// True only when this process can open the shared App Group container.
+    public static func isSharedStoreAvailable() -> Bool {
+        appGroupContainerURL() != nil
+    }
+
     /// The shared suite, or nil when this process has no access to it.
     public static func sharedDefaults() -> UserDefaults? {
-        UserDefaults(suiteName: appGroupIdentifier)
+        guard isSharedStoreAvailable() else { return nil }
+        return UserDefaults(suiteName: appGroupIdentifier)
     }
 
     /// Encode + store a valid snapshot. Returns false (writing nothing)
-    /// for an invalid snapshot, an unavailable suite, or an encode
-    /// failure — callers treat this as best-effort (the SwiftData /
-    /// position-file stores remain the record of truth, SPEC §9).
+    /// for an invalid snapshot, an unavailable suite, an encode
+    /// failure, or a write that cannot be read back — callers treat
+    /// this as best-effort (the SwiftData / position-file stores remain
+    /// the record of truth, SPEC §9).
     @discardableResult
     public static func save(_ snapshot: ResumeSnapshot, to defaults: UserDefaults?) -> Bool {
         guard snapshot.isValid, let defaults else { return false }
@@ -124,7 +144,7 @@ public enum ResumeSnapshotStore {
         encoder.dateEncodingStrategy = .deferredToDate
         guard let data = try? encoder.encode(snapshot) else { return false }
         defaults.set(data, forKey: storageKey)
-        return true
+        return defaults.data(forKey: storageKey) == data
     }
 
     /// Load the stored snapshot, or nil when there is none or it does
@@ -142,6 +162,37 @@ public enum ResumeSnapshotStore {
 
     public static func clear(in defaults: UserDefaults?) {
         defaults?.removeObject(forKey: storageKey)
+    }
+}
+
+/// Widget empty-state copy. Distinguishes "nothing published yet" from
+/// "the App Group channel is unavailable" so a dead store cannot look
+/// like an empty library (#101).
+public enum ResumeWidgetEmptyState: Equatable, Sendable {
+    case noResumeData
+    case sharedStoreUnavailable
+
+    public var title: String {
+        switch self {
+        case .noResumeData:
+            return "Import a book to begin"
+        case .sharedStoreUnavailable:
+            return "Can't show your last book"
+        }
+    }
+
+    public var message: String {
+        switch self {
+        case .noResumeData:
+            return "Your place will appear here."
+        case .sharedStoreUnavailable:
+            return "Open Quick Reader after the shared widget store is available."
+        }
+    }
+
+    /// `sharedDefaults == nil` means the App Group suite is unavailable.
+    public static func resolve(sharedDefaults: UserDefaults?) -> Self {
+        sharedDefaults == nil ? .sharedStoreUnavailable : .noResumeData
     }
 }
 

@@ -26,13 +26,17 @@
 	<array>
 		<string>iCloud.com.willcraig.QuickReader</string>
 	</array>
-	<!-- Resume Widget (#17): App Group group.com.willcraig.QuickReader
-	     is INTENTIONALLY not entitled yet (coordinator, RUN 2): CLI
-	     signed builds fail provisioning for unregistered groups
-	     ("No Accounts" — registration needs an Xcode GUI account
-	     session). The snapshot store fails closed (widget empty
-	     state, app unaffected). To enable live widget data: in
-	     Xcode GUI, add the App Groups capability to both targets
-	     with group.com.willcraig.QuickReader, then Run again. -->
+	<!-- Resume Widget (#17, #101, SPEC §4.6): App Group shared with the
+	     QuickReaderWidget extension for the last-book snapshot.
+	     Both targets must declare the same group or the widget never
+	     sees published data. Unsigned simulator builds
+	     (CODE_SIGNING_ALLOWED=NO) skip entitlement application; the
+	     snapshot store then fails closed and the widget shows the
+	     honest "store unavailable" empty state. Signed device builds
+	     need this group provisioned (INSTALL.md). -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.willcraig.QuickReader</string>
+	</array>
 </dict>
 </plist>
