@@ -153,9 +153,9 @@ struct ReaderView: View {
         _position = State(initialValue: resumePosition ?? book.bookPosition)
         // §11 default mode applies until a "last mode" exists; after any
         // session the §3 resume rule (last mode) takes precedence — once.
-        let storedMode = UserDefaults.standard.string(forKey: "lastReaderMode")
-            ?? UserDefaults.standard.string(forKey: "defaultReadingMode")
-            ?? "rsvp"
+        let storedMode = UserDefaults.standard.string(forKey: SettingsKeys.lastReaderMode)
+            ?? UserDefaults.standard.string(forKey: SettingsKeys.defaultReadingMode)
+            ?? SettingsDefaults.defaultReadingMode
         // [a11y #36] §12: RTL books open in Full Page (RSVP RTL is v2);
         // --- Resume Widget (#17): linked mode beats stored (non-RTL). ---
         let linkedMode = resumeModeRaw.map { ReaderMode(storageValue: $0) }
