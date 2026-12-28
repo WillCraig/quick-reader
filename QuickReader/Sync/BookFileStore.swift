@@ -25,8 +25,11 @@ import Foundation
 //
 // Real ubiquity sync cannot be exercised in the simulator (no iCloud
 // account); everything here is layered so the *decisions* are pure and
-// unit-tested, and only `makeDefault` touches `FileManager` ubiquity APIs.
-// Device verification of the sync leg is issue #40. See SYNC.md.
+// unit-tested, and only the deferred ubiquity resolver touches
+// `FileManager` ubiquity APIs. `makeDefault` itself does not call
+// `url(forUbiquityContainerIdentifier:)` — that API can block for
+// seconds on first use and must not run on the launch/main path
+// (#103). Device verification of the sync leg is issue #40. See SYNC.md.
 
 public enum BookStorageKind: String, Codable, Sendable {
     case local
@@ -207,9 +210,20 @@ public struct BookFileStore: Sendable {
     /// reachable at all (even if gated local-only — it stays in the read
     /// search path so previously synced books remain openable after the
     /// toggle is turned off). Nil when iCloud is unavailable/signed out.
-    public var iCloudDirectory: URL?
+    /// For stores from `makeDefault`, the first read resolves the
+    /// container off the main thread and caches the result (#103).
+    public var iCloudDirectory: URL? {
+        switch iCloudDirectorySource {
+        case .explicit(let url):
+            return url
+        case .deferred(let resolver):
+            return resolver.url()
+        }
+    }
     public var iCloudEnabled: Bool
     public var isLocalOnlyForBook: Bool
+
+    private let iCloudDirectorySource: ICloudDirectorySource
 
     public init(
         localDirectory: URL,
@@ -218,7 +232,19 @@ public struct BookFileStore: Sendable {
         isLocalOnlyForBook: Bool = false
     ) {
         self.localDirectory = localDirectory
-        self.iCloudDirectory = iCloudDirectory
+        self.iCloudDirectorySource = .explicit(iCloudDirectory)
+        self.iCloudEnabled = iCloudEnabled
+        self.isLocalOnlyForBook = isLocalOnlyForBook
+    }
+
+    fileprivate init(
+        localDirectory: URL,
+        deferredICloudDirectory: UbiquityBooksDirectoryResolver,
+        iCloudEnabled: Bool,
+        isLocalOnlyForBook: Bool
+    ) {
+        self.localDirectory = localDirectory
+        self.iCloudDirectorySource = .deferred(deferredICloudDirectory)
         self.iCloudEnabled = iCloudEnabled
         self.isLocalOnlyForBook = isLocalOnlyForBook
     }
@@ -462,8 +488,16 @@ public struct BookFileStore: Sendable {
         return dir
     }
 
-    /// `Documents/Books` inside the ubiquity container, or nil when iCloud
-    /// is unavailable (signed out, no container, directory uncreatable).
+    /// Starts ubiquity-container resolution on a background queue.
+    /// Safe to call from launch/`init`; does not block the caller (#103).
+    public static func prefetchUbiquityContainer() {
+        UbiquityBooksDirectoryResolver.shared.prefetch()
+    }
+
+    /// Builds a store for the current device. Does **not** call
+    /// `url(forUbiquityContainerIdentifier:)` — that lookup is deferred
+    /// until the first iCloud directory read, runs off the main thread,
+    /// and is cached (#103). Local directory access never waits on it.
     /// `ubiquityBooksDirectory` is injectable for tests; pass nil to use
     /// the real FileManager resolution.
     public static func makeDefault(
@@ -476,23 +510,38 @@ public struct BookFileStore: Sendable {
         let enabled = iCloudEnabled
             ?? defaults.bool(forKey: SyncContainerPlan.iCloudEnabledDefaultsKey)
         let local = localDirectory(fileManager: fileManager)
-        let iCloud = resolvedUbiquityBooksDirectory(
-            fileManager: fileManager,
-            injected: ubiquityBooksDirectory
-        )
         return BookFileStore(
             localDirectory: local,
-            iCloudDirectory: iCloud,
+            deferredICloudDirectory: ubiquityResolver(
+                fileManager: fileManager,
+                injected: ubiquityBooksDirectory
+            ),
             iCloudEnabled: enabled,
             isLocalOnlyForBook: isLocalOnlyForBook
         )
     }
 
-    private static func resolvedUbiquityBooksDirectory(
+    private static func ubiquityResolver(
         fileManager: FileManager,
         injected: (() -> URL?)?
+    ) -> UbiquityBooksDirectoryResolver {
+        if let injected {
+            return UbiquityBooksDirectoryResolver(resolve: injected)
+        }
+        if fileManager === FileManager.default {
+            return .shared
+        }
+        return UbiquityBooksDirectoryResolver {
+            resolveUbiquityBooksDirectory(fileManager: fileManager)
+        }
+    }
+
+    /// `Documents/Books` inside the ubiquity container, or nil when iCloud
+    /// is unavailable (signed out, no container, directory uncreatable).
+    /// Callers must invoke this off the main thread (#103).
+    fileprivate static func resolveUbiquityBooksDirectory(
+        fileManager: FileManager
     ) -> URL? {
-        if let injected { return injected() }
         guard fileManager.ubiquityIdentityToken != nil,
               let container = fileManager.url(
                   forUbiquityContainerIdentifier: SyncContainerPlan.cloudKitContainerIdentifier
@@ -507,5 +556,67 @@ public struct BookFileStore: Sendable {
         } catch {
             return nil
         }
+    }
+}
+
+// MARK: - Deferred ubiquity resolution (#103)
+
+private enum ICloudDirectorySource: Sendable {
+    case explicit(URL?)
+    case deferred(UbiquityBooksDirectoryResolver)
+}
+
+/// Resolves the ubiquity books directory once, off the main thread, and
+/// caches the result (including nil). Apple documents that
+/// `url(forUbiquityContainerIdentifier:)` can block and must not run on
+/// the main thread.
+private final class ResolvedURLBox: @unchecked Sendable {
+    var url: URL?
+}
+
+private final class UbiquityBooksDirectoryResolver: @unchecked Sendable {
+    static let shared = UbiquityBooksDirectoryResolver {
+        BookFileStore.resolveUbiquityBooksDirectory(fileManager: .default)
+    }
+
+    private static let queueKey = DispatchSpecificKey<UInt8>()
+
+    private let queue = DispatchQueue(
+        label: "com.willcraig.QuickReader.ubiquityBooksDirectory"
+    )
+    private let resolve: () -> URL?
+    private var cached: URL??
+
+    init(resolve: @escaping () -> URL?) {
+        self.resolve = resolve
+        queue.setSpecific(key: Self.queueKey, value: 1)
+    }
+
+    func prefetch() {
+        queue.async { _ = self.resolveOnQueue() }
+    }
+
+    func url() -> URL? {
+        // `queue.sync` may run the block on the calling thread, including
+        // the main thread. Always hop with async + wait so the ubiquity
+        // lookup cannot execute on main (#103).
+        if DispatchQueue.getSpecific(key: Self.queueKey) != nil {
+            return resolveOnQueue()
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = ResolvedURLBox()
+        queue.async {
+            box.url = self.resolveOnQueue()
+            semaphore.signal()
+        }
+        semaphore.wait()
+        return box.url
+    }
+
+    private func resolveOnQueue() -> URL? {
+        if let cached { return cached }
+        let value = resolve()
+        cached = .some(value)
+        return value
     }
 }

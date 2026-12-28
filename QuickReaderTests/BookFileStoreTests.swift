@@ -39,6 +39,38 @@ private func makeStore(
     )
 }
 
+/// Thread-safe stand-in for the blocking ubiquity lookup (#103).
+private final class UbiquityLookupProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private let directory: URL?
+    private var callCount = 0
+    private var sawOffMainThread = false
+
+    init(directory: URL?) {
+        self.directory = directory
+    }
+
+    var calls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return callCount
+    }
+
+    var resolvedOffMainThread: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sawOffMainThread
+    }
+
+    func resolve() -> URL? {
+        lock.lock()
+        callCount += 1
+        if !Thread.isMainThread { sawOffMainThread = true }
+        lock.unlock()
+        return directory
+    }
+}
+
 // MARK: - Pure policy (SPEC §9/§11)
 
 @Suite("Book storage policy (SPEC §9/§11, pure)")
@@ -331,6 +363,64 @@ struct BookFileStoreDefaultAndUsageTests {
         let unavailable = BookFileStore.makeDefault(defaults: defaults, ubiquityBooksDirectory: { nil })
         #expect(unavailable.decision.reason == .iCloudUnavailableFallback)
         #expect(unavailable.sourceDirectory == unavailable.localDirectory)
+    }
+
+    /// #103: constructing the default store (the launch / first-frame
+    /// path) must not run the blocking ubiquity lookup. Local directory
+    /// access stays available before that lookup; the first iCloud
+    /// directory read resolves once, off the main thread, and caches.
+    @Test("makeDefault defers the ubiquity lookup until first iCloud directory use")
+    @MainActor
+    func makeDefaultDefersUbiquityLookup() throws {
+        let iCloud = try makeBookTempDirectory()
+        defer { try? FileManager.default.removeItem(at: iCloud) }
+        let suite = "BookFileStoreDeferTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: SyncContainerPlan.iCloudEnabledDefaultsKey)
+
+        let probe = UbiquityLookupProbe(directory: iCloud)
+        let store = BookFileStore.makeDefault(
+            defaults: defaults,
+            ubiquityBooksDirectory: { probe.resolve() }
+        )
+
+        #expect(probe.calls == 0)
+        #expect(store.cacheDirectory == store.localDirectory)
+        #expect(probe.calls == 0)
+
+        #expect(store.iCloudDirectory == iCloud)
+        #expect(probe.calls == 1)
+        #expect(probe.resolvedOffMainThread)
+        #expect(store.sourceDirectory == iCloud)
+        #expect(store.iCloudDirectory == iCloud)
+        #expect(probe.calls == 1)
+    }
+
+    @Test("local file access works when the deferred ubiquity lookup is unavailable")
+    @MainActor
+    func localAccessWhenUbiquityUnavailable() throws {
+        let suite = "BookFileStoreLocalFallbackTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: SyncContainerPlan.iCloudEnabledDefaultsKey)
+
+        let probe = UbiquityLookupProbe(directory: nil)
+        let store = BookFileStore.makeDefault(
+            defaults: defaults,
+            ubiquityBooksDirectory: { probe.resolve() }
+        )
+
+        #expect(probe.calls == 0)
+        #expect(FileManager.default.fileExists(atPath: store.localDirectory.path))
+        #expect(store.cacheDirectory == store.localDirectory)
+        #expect(probe.calls == 0)
+
+        #expect(store.iCloudDirectory == nil)
+        #expect(probe.calls == 1)
+        #expect(store.decision.reason == .iCloudUnavailableFallback)
+        #expect(store.sourceDirectory == store.localDirectory)
+        #expect(store.existingSourceURL(forFileName: "missing.epub") == nil)
     }
 
     @Test("diskUsageBytes sums sources (both locations) + local caches, once each; placeholders/missing count 0")
