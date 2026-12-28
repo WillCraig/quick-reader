@@ -314,6 +314,146 @@ final class TextBookParserTests: XCTestCase {
         }
     }
 
+    // MARK: - Issue #131: insertion indexes mirror the final tokenizer
+
+    func testMarkdownTableIndexAfterHyphenRejoin() throws {
+        // `exam-\nple` rejoins to ONE final token, so the table marker
+        // after the paragraph lands at token 6 — the old raw-group
+        // count said 7 (`exam-` and `ple` counted separately).
+        let text = "An exam-\nple sits right here today.\n\n"
+            + "| Name | Count |\n| --- | --- |\n| hedges | 4 |\n\n"
+            + "After the table some words follow along today.\n"
+        let book = try TextBookParser.parse(data: Data(text.utf8), format: .markdown, fileName: "hyphen.md")
+        let tokens = book.chapters[0].tokens
+        XCTAssertEqual(tokens.map(\.text),
+                       ["An", "example", "sits", "right", "here", "today.",
+                        "After", "the", "table", "some", "words", "follow", "along", "today."])
+        XCTAssertEqual(book.tableRefs,
+                       [TableRef(chapterIndex: 0, tokenIndex: 6,
+                                  rows: [["Name", "Count"], ["hedges", "4"]])])
+        XCTAssertEqual(tokens[6].text, "After") // marker precedes this token
+    }
+
+    func testMarkdownTableIndexAfterOrphanPunctuation() throws {
+        // Standalone `...` and `—` merge into the preceding final
+        // tokens (`Wait...`, `hello—`), so they must not advance the
+        // insertion index (raw-group counting said 8, final says 6).
+        let text = "Wait ... hello — what happened here today.\n\n"
+            + "| Name | Count |\n| --- | --- |\n| hedges | 4 |\n\n"
+            + "After the table some words follow along today.\n"
+        let book = try TextBookParser.parse(data: Data(text.utf8), format: .markdown, fileName: "orphan.md")
+        let tokens = book.chapters[0].tokens
+        XCTAssertEqual(Array(tokens.map(\.text).prefix(6)),
+                       ["Wait...", "hello—", "what", "happened", "here", "today."])
+        XCTAssertEqual(book.tableRefs.first?.tokenIndex, 6)
+        XCTAssertEqual(tokens[6].text, "After")
+    }
+
+    func testTXTverseLineIndexesAfterOrphanPunctuation() throws {
+        // The `...` on line 2 merges into `Wait...`, so verse line 3
+        // starts at token 6 (raw-group counting said 7).
+        let text = """
+        short line one
+        Wait ... now here
+        third short line
+        fourth short line end
+
+        A prose paragraph follows here with enough ordinary words to read plainly today.
+        """
+        let book = try TextBookParser.parse(data: Data(text.utf8), format: .txt, fileName: "verse131.txt")
+        let chapter = book.chapters[0]
+        XCTAssertEqual(chapter.tokens[3].text, "Wait...")
+        XCTAssertEqual(chapter.verseBlocks.count, 1)
+        XCTAssertEqual(chapter.verseBlocks[0].lines.map { [$0.startToken, $0.endToken] },
+                       [[0, 3], [3, 6], [6, 9], [9, 13]])
+        XCTAssertEqual(chapter.tokens[6].text, "third")
+    }
+
+    // MARK: - Issue #134: TextBookError.unreadableFile + legacy encodings
+
+    func testParseURLOfMissingFileThrowsTextBookUnreadableFile() {
+        let url = URL(fileURLWithPath: "/tmp/quick-reader-definitely-missing-134.txt")
+        XCTAssertThrowsError(try TextBookParser.parse(url: url, format: .txt)) { error in
+            XCTAssertNil(error as? EpubError, "must not leak EpubError: \(error)")
+            guard let textError = error as? TextBookError,
+                  case .unreadableFile(let path, let detail) = textError
+            else {
+                return XCTFail("expected TextBookError.unreadableFile, got \(error)")
+            }
+            XCTAssertEqual(path, url.path)
+            XCTAssertFalse(detail.isEmpty)
+            XCTAssertTrue(textError.message.contains(path), textError.message)
+        }
+    }
+
+    /// Encodes `text` in the legacy encoding named by IANA name.
+    private func dataEncoded(_ text: String, iana: String) throws -> Data {
+        let cfEncoding = CFStringConvertIANACharSetNameToEncoding(iana as CFString)
+        XCTAssertNotEqual(cfEncoding, kCFStringEncodingInvalidId)
+        let encoding = String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
+        return try XCTUnwrap(text.data(using: encoding), "cannot encode fixture as \(iana)")
+    }
+
+    func testLegacyGBKEncodingDecodedWithWarning() throws {
+        let chinese = "你好世界，这是一个用于测试编码的中文文本。今天的天气很好，我们一起去公园里散散步，呼吸新鲜空气。"
+        let data = try dataEncoded(chinese, iana: "GBK")
+        XCTAssertNil(String(data: data, encoding: .utf8), "fixture must not be valid UTF-8")
+        let book = try TextBookParser.parse(data: data, format: .txt, fileName: "chinese.txt")
+        XCTAssertTrue(book.chapters[0].text.contains("你好世界"), book.chapters[0].text)
+        XCTAssertTrue(book.chapters[0].text.contains("公园里散散步"), book.chapters[0].text)
+        XCTAssertFalse(book.chapters[0].text.contains("Äã"), book.chapters[0].text)
+        let warning = book.warnings.first ?? ""
+        XCTAssertTrue(warning.lowercased().contains("gb18030") || warning.lowercased().contains("gbk"), warning)
+        XCTAssertTrue(warning.lowercased().contains("guessed"), warning)
+    }
+
+    func testLegacyShiftJISEncodingDecodedWithWarning() throws {
+        let japanese = "こんにちは世界、これはエンコーディングをテストするための日本語テキストです。今日は良い天気なので公園を散歩します。"
+        let data = try XCTUnwrap(japanese.data(using: .shiftJIS))
+        XCTAssertNil(String(data: data, encoding: .utf8), "fixture must not be valid UTF-8")
+        let book = try TextBookParser.parse(data: data, format: .txt, fileName: "japanese.txt")
+        XCTAssertTrue(book.chapters[0].text.contains("こんにちは"), book.chapters[0].text)
+        XCTAssertTrue(book.chapters[0].text.contains("公園を散歩します"), book.chapters[0].text)
+        let warning = book.warnings.first ?? ""
+        XCTAssertTrue(warning.lowercased().contains("932") || warning.lowercased().contains("shift"), warning)
+        XCTAssertTrue(warning.lowercased().contains("guessed"), warning)
+    }
+
+    func testLegacyKOI8REncodingDecodedWithWarning() throws {
+        let russian = "Привет мир, это русский текст для проверки кодировки. "
+            + "Сегодня хорошая погода, и мы идем в парк через старый мост, "
+            + "покупаем хлеб в пекарне на углу и весело говорим о последних уроках в школе."
+        let data = try dataEncoded(russian, iana: "KOI8-R")
+        XCTAssertNil(String(data: data, encoding: .utf8), "fixture must not be valid UTF-8")
+        let book = try TextBookParser.parse(data: data, format: .txt, fileName: "russian.txt")
+        let texts = book.chapters[0].tokens.map(\.text)
+        XCTAssertTrue(texts.contains("Привет"), texts.joined(separator: " "))
+        XCTAssertTrue(texts.contains("русский"), texts.joined(separator: " "))
+        XCTAssertTrue(book.chapters[0].text.contains("Сегодня"), book.chapters[0].text)
+        let warning = book.warnings.first ?? ""
+        XCTAssertTrue(warning.lowercased().contains("koi8"), warning)
+        XCTAssertTrue(warning.lowercased().contains("guessed"), warning)
+    }
+
+    func testWindows1252FallbackDecodesAndWarns() throws {
+        // Same bytes as the Latin-1 case in
+        // testTXLEncodingsUTF16BOMAndWindows1252: the fallback now
+        // decodes identically AND surfaces a guessing warning.
+        var latin = Data("Caf".utf8)
+        latin.append(0xE9)
+        latin.append(contentsOf: Array(" morning light fell over the quiet harbor town, and it".utf8))
+        latin.append(0x92)
+        latin.append(contentsOf: Array("s view was wide.\n".utf8))
+        let book = try TextBookParser.parse(data: latin, format: .txt, fileName: "cafe1252.txt")
+        let texts = book.chapters[0].tokens.map(\.text)
+        XCTAssertTrue(texts.contains("Café"), texts.joined(separator: " "))
+        XCTAssertTrue(texts.contains("it’s"), texts.joined(separator: " "))
+        let warning = book.warnings.first ?? ""
+        XCTAssertTrue(warning.lowercased().contains("windows-1252"), warning)
+        XCTAssertTrue(warning.lowercased().contains("guessed"), warning)
+    }
+
     // MARK: - Fixtures (invented; no real book text)
 
     /// Gutenberg-style TXT: invented header/footer marker words, a

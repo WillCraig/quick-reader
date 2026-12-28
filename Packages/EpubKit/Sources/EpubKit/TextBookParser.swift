@@ -7,6 +7,11 @@ import RsvpEngine
 public enum TextBookError: Error, Equatable, Sendable {
     case emptyFile(file: String)
     case noReadableText(file: String)
+    /// The file the parser was asked to read could not be opened.
+    /// Mirrors ``EpubError/unreadableFile(path:detail:)`` so URL-based
+    /// text imports fail with the error type their callers already
+    /// catch (#134) instead of leaking an EPUB error type.
+    case unreadableFile(path: String, detail: String)
 
     public var message: String {
         switch self {
@@ -14,6 +19,8 @@ public enum TextBookError: Error, Equatable, Sendable {
             return "\(file) is empty, so it cannot be opened as a book."
         case .noReadableText(let file):
             return "No readable text could be found in \(file). The file may be damaged or not a text book."
+        case .unreadableFile(let path, let detail):
+            return "\(path) could not be read: \(detail)"
         }
     }
 }
@@ -53,7 +60,9 @@ public enum TextBookFormat: String, Sendable, Equatable, CaseIterable {
 /// identically. This file is additive: the EPUB parser is untouched.
 ///
 /// * **TXT** — decoded (UTF-8, UTF-16 via BOM/BOM-less heuristic, then
-///   Windows-1252/Latin-1 fallback); Project Gutenberg header/footer
+///   a detected legacy-encoding fallback — GBK, Shift-JIS, KOI8-R,
+///   Windows-1252, … — reported as a book warning when guessed, #134);
+///   Project Gutenberg header/footer
 ///   stripped between the `START/END OF THE PROJECT GUTENBERG` markers
 ///   (the header's `Title:`/`Author:` lines become metadata); hard
 ///   line breaks rejoined into paragraphs (blank line = paragraph
@@ -86,12 +95,27 @@ public enum TextBookParser {
     /// Parses `data` as the given format.
     public static func parse(data: Data, format: TextBookFormat, fileName: String = "book.txt") throws -> EpubBook {
         guard !data.isEmpty else { throw TextBookError.emptyFile(file: fileName) }
-        let text = decodeText(data)
+        let decoded = decodeData(data)
+        let book: EpubBook
         switch format {
-        case .txt: return try parseText(text, fileName: fileName)
-        case .markdown: return try parseMarkdown(text, fileName: fileName)
-        case .html: return try parseHTML(text, fileName: fileName)
+        case .txt: book = try parseText(decoded.text, fileName: fileName)
+        case .markdown: book = try parseMarkdown(decoded.text, fileName: fileName)
+        case .html: book = try parseHTML(decoded.text, fileName: fileName)
         }
+        return withEncodingWarning(book, decoded: decoded, fileName: fileName)
+    }
+
+    /// Appends a plain-language warning when decoding had to guess a
+    /// legacy encoding (#134) instead of silently mojibaking the text
+    /// through a Windows-1252 fallback.
+    static func withEncodingWarning(_ book: EpubBook, decoded: DecodedData, fileName: String) -> EpubBook {
+        guard let encodingName = decoded.guessedEncodingName else { return book }
+        var book = book
+        book.warnings.append(
+            "\(fileName) appears to use the \(encodingName) character encoding, "
+                + "which was guessed because the file is not UTF-8 or UTF-16. "
+                + "Some characters may appear garbled.")
+        return book
     }
 
     /// Parses by filename extension, falling back to content sniffing
@@ -108,14 +132,16 @@ public enum TextBookParser {
         return try parse(data: data, format: format, fileName: fileName)
     }
 
-    /// Decodes text from `url` (UTF-8 / UTF-16 / Latin-1 fallback,
-    /// see ``decodeText(_:)``) and parses it as `format`.
+    /// Decodes text from `url` (UTF-8 / UTF-16 / detected legacy
+    /// encoding fallback, see ``decodeText(_:)``) and parses it as
+    /// `format`. Read failures throw ``TextBookError/unreadableFile``
+    /// (#134) — the type callers of this parser already catch.
     public static func parse(url: URL, format: TextBookFormat) throws -> EpubBook {
         let data: Data
         do {
             data = try Data(contentsOf: url)
         } catch {
-            throw EpubError.unreadableFile(path: url.path, detail: error.localizedDescription)
+            throw TextBookError.unreadableFile(path: url.path, detail: error.localizedDescription)
         }
         return try parse(data: data, format: format,
                          fileName: url.lastPathComponent.isEmpty ? "book.txt" : url.lastPathComponent)
@@ -162,39 +188,399 @@ public enum TextBookParser {
         return .txt
     }
 
-    // MARK: - Decoding (UTF-8 / UTF-16 BOM + heuristic / Latin-1)
+    // MARK: - Decoding (UTF-8 / UTF-16 BOM + heuristic / detected legacy)
+
+    /// Result of decoding source bytes: the text plus, when a legacy
+    /// encoding had to be guessed, its IANA encoding name (`nil` when
+    /// a confident path — BOM, UTF-16 NUL pattern, strict UTF-8 —
+    /// applied). Surfaced as a book warning by
+    /// ``withEncodingWarning(_:decoded:fileName:)`` (#134).
+    struct DecodedData {
+        var text: String
+        var guessedEncodingName: String?
+    }
 
     /// Decodes source bytes to a string with LF line endings.
     /// Order: UTF-16 when a BOM says so (or when the NUL-byte pattern
-    /// of BOM-less UTF-16 is unmistakable), strict UTF-8, then
-    /// Windows-1252 (a Latin-1 superset whose printable range covers
-    /// the smart-quote bytes old Gutenberg files use). A leading BOM
-    /// character is dropped.
+    /// of BOM-less UTF-16 is unmistakable), strict UTF-8, then a
+    /// legacy-encoding fallback (#134): NSString's encoding detection
+    /// for multi-byte CJK encodings (GBK/GB18030, Shift-JIS/cp932,
+    /// Big5, EUC-*), whose strict validity is strong evidence, and
+    /// plausibility-scored single-byte candidates otherwise (KOI8-R,
+    /// windows-1251, windows-1256, windows-1252, … — NSString
+    /// detection alone misreads KOI8-R Russian as Arabic/ISO-8859-5).
+    /// Any fallback decode is a guess and is reported via
+    /// ``DecodedData/guessedEncodingName``. A leading BOM character
+    /// is dropped.
     static func decodeText(_ data: Data) -> String {
+        decodeData(data).text
+    }
+
+    static func decodeData(_ data: Data) -> DecodedData {
         var text: String?
+        var guessed: String.Encoding?
         if data.starts(with: [0xFF, 0xFE]) {
             text = String(data: data, encoding: .utf16LittleEndian)
         } else if data.starts(with: [0xFE, 0xFF]) {
             text = String(data: data, encoding: .utf16BigEndian)
         } else if data.starts(with: [0xEF, 0xBB, 0xBF]) {
-            text = String(data: Data(data.dropFirst(3)), encoding: .utf8)
+            let payload = Data(data.dropFirst(3))
+            text = String(data: payload, encoding: .utf8)
+            if text == nil, let fallback = legacyDecodedText(payload) {
+                text = fallback.text
+                guessed = fallback.encoding
+            }
         } else if let heuristic = utf16HeuristicEncoding(data) {
             text = String(data: data, encoding: heuristic)
         }
-        if text == nil, data.starts(with: [0xEF, 0xBB, 0xBF]) {
-            text = String(data: Data(data.dropFirst(3)), encoding: .windowsCP1252)
+        if text == nil, !data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            if let utf8 = String(data: data, encoding: .utf8) {
+                text = utf8
+            } else if let fallback = legacyDecodedText(data) {
+                text = fallback.text
+                guessed = fallback.encoding
+            }
         }
         if text == nil {
-            text = String(data: data, encoding: .utf8)
-                ?? String(data: data, encoding: .windowsCP1252)
+            text = String(data: data, encoding: .windowsCP1252)
                 ?? String(decoding: data, as: UTF8.self)
+            if guessed == nil { guessed = .windowsCP1252 }
         }
         var result = text ?? ""
         if result.hasPrefix("\u{FEFF}") { result.removeFirst() }
-        return result
+        let normalized = result
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        return DecodedData(
+            text: normalized,
+            guessedEncodingName: guessed.map { encodingIANAName($0) })
     }
+
+    /// Legacy-encoding fallback for bytes that are not strict UTF-8.
+    /// Returns the decoded text and the winning encoding, or nil when
+    /// no candidate strictly decodes (the caller then keeps its
+    /// Windows-1252/lossy last resort).
+    static func legacyDecodedText(_ data: Data) -> (text: String, encoding: String.Encoding)? {
+        // 1. NSString detection, trusted for multi-byte CJK encodings:
+        //    a strict decode in GB18030/cp932/Big5/EUC-* that yields
+        //    CJK letters is strong evidence, and detection separates
+        //    those families better than generic plausibility scoring.
+        var detectedLossy: ObjCBool = false
+        var converted: NSString?
+        let detectedEncoding = String.Encoding(
+            rawValue: NSString.stringEncoding(
+                for: data, encodingOptions: nil,
+                convertedString: &converted, usedLossyConversion: &detectedLossy))
+        if !detectedLossy.boolValue,
+           isMultiByteLegacyEncoding(detectedEncoding),
+           let decoded = String(data: data, encoding: detectedEncoding),
+           containsCJKLetter(decoded)
+        {
+            return (decoded, detectedEncoding)
+        }
+
+        // 2. Score the detected encoding plus curated legacy
+        //    candidates on a sample; the best-scoring strict decode
+        //    of the full data wins. Detected first so ties keep it.
+        var candidates: [String.Encoding] = []
+        func addCandidate(_ encoding: String.Encoding?) {
+            if let encoding, !candidates.contains(encoding) {
+                candidates.append(encoding)
+            }
+        }
+        // UTF-family detections are not legacy candidates: BOM and the
+        // UTF-16 NUL-pattern heuristic already own those paths, and a
+        // spurious UTF-16 detection on binary data would decode NUL
+        // bytes into printable characters, defeating sniffFormat's
+        // mostly-printable gate for extension-less binary files.
+        if !encodingIANAName(detectedEncoding).lowercased().hasPrefix("utf") {
+            addCandidate(detectedEncoding)
+        }
+        for ianaName in legacyCandidateIANANames {
+            addCandidate(encoding(forIANA: ianaName))
+        }
+        addCandidate(.windowsCP1252)
+
+        var scored: [(order: Int, encoding: String.Encoding, score: Double)] = []
+        for (order, encoding) in candidates.enumerated() {
+            guard let sample = strictDecodedSample(data, encoding: encoding) else { continue }
+            scored.append((order, encoding, encodingPlausibilityScore(sample)))
+        }
+        scored.sort {
+            $0.score != $1.score ? $0.score > $1.score : $0.order < $1.order
+        }
+        for entry in scored {
+            if let full = String(data: data, encoding: entry.encoding) {
+                return (full, entry.encoding)
+            }
+        }
+        return nil
+    }
+
+    /// IANA names of legacy encodings worth trying when strict UTF-8
+    /// fails, in tie-break order only (scoring decides).
+    static let legacyCandidateIANANames: [String] = [
+        "KOI8-R", "KOI8-U", "windows-1251", "ISO-8859-5",
+        "windows-1256", "ISO-8859-6",
+        "windows-1255", "ISO-8859-8",
+        "windows-1253", "ISO-8859-7",
+        "windows-1250", "ISO-8859-2",
+        "windows-1254", "ISO-8859-9",
+        "windows-1257", "ISO-8859-13",
+        "windows-1252", "ISO-8859-1",
+        "windows-874", "TIS-620",
+        "GB18030", "Big5", "Shift_JIS", "windows-31j",
+        "EUC-JP", "EUC-KR", "ISO-2022-JP", "ISO-2022-KR",
+    ]
+
+    static func encoding(forIANA name: String) -> String.Encoding? {
+        let cfEncoding = CFStringConvertIANACharSetNameToEncoding(name as CFString)
+        guard cfEncoding != kCFStringEncodingInvalidId else { return nil }
+        return String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
+    }
+
+    static func encodingIANAName(_ encoding: String.Encoding) -> String {
+        let cfEncoding = CFStringConvertNSStringEncodingToEncoding(encoding.rawValue)
+        if let name = CFStringConvertEncodingToIANACharSetName(cfEncoding) {
+            return String(name)
+        }
+        return "unknown (\(encoding.rawValue))"
+    }
+
+    static func isMultiByteLegacyEncoding(_ encoding: String.Encoding) -> Bool {
+        let name = encodingIANAName(encoding).lowercased()
+        return name.contains("gb18030") || name.contains("gbk") || name.contains("gb2312")
+            || name.contains("big5") || name.contains("932") || name.contains("shift")
+            || name.contains("euc") || name.contains("iso-2022")
+    }
+
+    static func containsCJKLetter(_ text: String) -> Bool {
+        text.unicodeScalars.contains { isCJKLetterScalar($0) }
+    }
+
+    static func isCJKLetterScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x3000...0x303F, 0x3040...0x30FF, 0x31F0...0x31FF,
+             0x3400...0x4DBF, 0x4E00...0x9FFF, 0xAC00...0xD7A3,
+             0xF900...0xFAFF, 0xFF66...0xFF9D, 0x20000...0x2A6DF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Strictly decodes a bounded sample for scoring, trimming a few
+    /// trailing bytes so a multi-byte character split by the sample
+    /// boundary does not reject the right encoding.
+    static func strictDecodedSample(_ data: Data, encoding: String.Encoding) -> String? {
+        var sample = Data(data.prefix(32768))
+        for _ in 0...8 {
+            if let decoded = String(data: sample, encoding: encoding) {
+                return decoded
+            }
+            guard !sample.isEmpty else { return nil }
+            sample.removeLast()
+        }
+        return String(data: sample, encoding: encoding)
+    }
+
+    /// Generic text-plausibility score for a candidate decode (higher
+    /// is better). Signals, all script-generic: letter/CJK ratio,
+    /// uncommon-symbol and control ratios, mid-word mixed-case and
+    /// all-caps-word ratios (wrong Cyrillic decodings turn ordinary
+    /// words into `aBCd`/`ABCD` shapes), vowel ratio for cased
+    /// scripts, mixed-script words, and a multilingual stopword hit
+    /// rate (correct decodes contain the/в/le/في…; gibberish does
+    /// not). Used only to choose among legacy candidates — strict
+    /// UTF-8/BOM paths never reach it.
+    static func encodingPlausibilityScore(_ text: String) -> Double {
+        let sample = String(text.prefix(4096))
+        guard !sample.isEmpty else { return 0 }
+        let commonPunctuation: Set<Character> = [
+            ".", ",", ";", ":", "!", "?", "\"", "'", "(", ")", "[", "]", "{", "}",
+            "<", ">", "-", "—", "–", "/", "\\", "|", "@", "#", "$", "%", "^", "&",
+            "*", "+", "=", "~", "`", "«", "»", "“", "”", "‘", "’", "‹", "›",
+            "„", "‚", "·", "•", "…", "،", "。", "！", "？", "；", "：", "、", "，",
+        ]
+        var letters = 0, cjkLetters = 0, symbols = 0, controls = 0
+        for character in sample {
+            if character == "\u{FFFD}" {
+                controls += 1
+                continue
+            }
+            let scalars = character.unicodeScalars
+            if scalars.contains(where: {
+                ($0.value < 0x20 && $0.value != 0x09 && $0.value != 0x0A && $0.value != 0x0D)
+                    || (0x7F...0x9F).contains($0.value) || (0xE000...0xF8FF).contains($0.value)
+            }) {
+                controls += 1
+                continue
+            }
+            if character.isLetter {
+                letters += 1
+                if scalars.contains(where: { isCJKLetterScalar($0) }) { cjkLetters += 1 }
+            } else if character.isNumber || character.isWhitespace
+                        || commonPunctuation.contains(character) {
+                // Ordinary word characters: no penalty.
+            } else {
+                symbols += 1
+            }
+        }
+
+        var words = 0, mixedCaseLetters = 0, allCapsWords = 0
+        var mixedScriptWords = 0, stopWords = 0
+        var vowels = 0, casedScriptLetters = 0
+        for word in sample.split(whereSeparator: { $0.isWhitespace }) {
+            words += 1
+            let wordLetters = Array(word.filter { $0.isLetter })
+            guard !wordLetters.isEmpty else { continue }
+            if Set(wordLetters.map { letterScriptBucket($0) }).count > 1 {
+                mixedScriptWords += 1
+            }
+            let upperCount = wordLetters.filter { $0.isUppercase }.count
+            if wordLetters.count >= 3, upperCount == wordLetters.count {
+                allCapsWords += 1
+            }
+            for (index, letter) in wordLetters.enumerated() where index > 0 && letter.isUppercase {
+                mixedCaseLetters += 1
+            }
+            for letter in wordLetters {
+                let bucket = letterScriptBucket(letter)
+                if bucket == 1 || bucket == 2 || bucket == 3 { // Latin/Greek/Cyrillic
+                    casedScriptLetters += 1
+                    let lowered = String(letter).lowercased()
+                    if lowered.count == 1, legacyVowels.contains(lowered) {
+                        vowels += 1
+                    }
+                }
+            }
+            let token = String(word)
+                .lowercased()
+                .trimmingCharacters(in: .punctuationCharacters)
+            if legacyStopwords.contains(token) { stopWords += 1 }
+        }
+
+        let total = Double(sample.count)
+        let maxWords = Double(max(words, 1))
+        var score = Double(letters) / total * 10
+            + Double(cjkLetters) / total * 20
+            - Double(symbols) / total * 60
+            - Double(controls) / total * 200
+            - Double(mixedCaseLetters) / Double(max(letters, 1)) * 60
+            - max(0, Double(allCapsWords) / maxWords - 0.25) * 60
+            - Double(mixedScriptWords) / maxWords * 30
+            + Double(stopWords) / maxWords * 120
+        if casedScriptLetters >= 20 {
+            let vowelRatio = Double(vowels) / Double(casedScriptLetters)
+            if vowelRatio < 0.12 || vowelRatio > 0.70 {
+                score -= 20
+            } else if vowelRatio < 0.20 || vowelRatio > 0.60 {
+                score -= 5
+            }
+        }
+        return score
+    }
+
+    /// Coarse script buckets for mixed-script detection and the vowel
+    /// check: 1 Latin, 2 Greek, 3 Cyrillic, 4 Armenian, 5 Hebrew,
+    /// 6 Arabic, 7 Devanagari, 8 Thai, 9 Hiragana, 10 Katakana,
+    /// 11 Hangul, 12 Han, 13 Georgian, 99 other letters.
+    static func letterScriptBucket(_ character: Character) -> Int {
+        guard let value = character.unicodeScalars.first?.value else { return 99 }
+        switch value {
+        case 0x41...0x5A, 0x61...0x7A, 0xC0...0x24F, 0x1E00...0x1EFF: return 1
+        case 0x370...0x3FF, 0x1F00...0x1FFF: return 2
+        case 0x400...0x52F: return 3
+        case 0x530...0x58F: return 4
+        case 0x590...0x5FF: return 5
+        case 0x600...0x6FF, 0xFB50...0xFDFF, 0xFE70...0xFEFF: return 6
+        case 0x900...0x97F: return 7
+        case 0xE00...0xE7F: return 8
+        case 0x3040...0x309F: return 9
+        case 0x30A0...0x30FF: return 10
+        case 0xAC00...0xD7A3, 0x1100...0x11FF: return 11
+        case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0xF900...0xFAFF, 0x20000...0x2A6DF: return 12
+        case 0x10A0...0x10FF: return 13
+        default: return 99
+        }
+    }
+
+    /// Vowels for the Latin/Greek/Cyrillic vowel-ratio check
+    /// (lowercased single-letter strings; includes common accents).
+    static let legacyVowels: Set<String> = [
+        "a", "e", "i", "o", "u", "y",
+        "à", "á", "â", "ã", "ä", "å", "æ", "è", "é", "ê", "ë",
+        "ì", "í", "î", "ï", "ò", "ó", "ô", "õ", "ö", "ø", "ù", "ú", "û", "ü", "ý", "ÿ",
+        "а", "е", "ё", "и", "о", "у", "ы", "э", "ю", "я", "і", "ї", "є",
+        "α", "ε", "η", "ι", "ο", "υ", "ω", "ά", "έ", "ή", "ί", "ό", "ύ", "ώ",
+    ]
+
+    /// Multilingual stopwords for the plausibility score. Deliberately
+    /// small and generic — enough to reward a correct decode (which
+    /// contains function words) over gibberish decodings of the same
+    /// bytes (which almost never do).
+    static let legacyStopwords: Set<String> = [
+        // English
+        "the", "of", "and", "a", "an", "to", "in", "is", "it", "you", "that", "he",
+        "was", "for", "on", "are", "as", "with", "his", "they", "at", "be", "this",
+        "have", "from", "or", "one", "had", "by", "but", "not", "what", "all",
+        "were", "we", "when", "your", "can", "said", "there", "she", "do", "how",
+        "their", "will", "over", "its", "now", "find", "long", "day", "did", "get",
+        "come", "made", "may", "part", "under", "about", "out", "many", "then",
+        "them", "these", "some", "her", "would", "make", "like", "him", "into",
+        "time", "has", "look", "two", "more", "go", "see", "first", "way", "could",
+        // Russian / Ukrainian / Bulgarian (shared Cyrillic function words)
+        "в", "и", "на", "с", "по", "не", "что", "это", "он", "она", "они", "мы",
+        "вы", "я", "ты", "как", "а", "то", "все", "так", "его", "но", "да", "к",
+        "у", "же", "за", "бы", "только", "её", "мне", "было", "вот", "от", "меня",
+        "ещё", "нет", "о", "из", "ему", "теперь", "когда", "даже", "ну", "вдруг",
+        "ли", "если", "уже", "или", "ни", "быть", "был", "него", "до", "вас",
+        "для", "при", "над", "под", "без", "между", "сегодня", "потом", "там", "где",
+        // German
+        "der", "die", "und", "in", "den", "von", "zu", "mit", "sich", "des", "auf",
+        "für", "ist", "im", "dem", "nicht", "ein", "eine", "als", "auch", "es",
+        "an", "werden", "aus", "er", "hat", "dass", "sie", "nach", "wird", "bei",
+        "einer", "um", "am", "sind", "noch", "wie", "einem", "über", "einen", "so",
+        "zum", "haben", "nur", "oder", "aber", "vor", "mehr", "durch", "man", "sein",
+        "war", "ich",
+        // French
+        "le", "la", "les", "de", "des", "du", "un", "une", "et", "est", "dans",
+        "que", "qui", "il", "ne", "sur", "pas", "ce", "se", "au", "aux", "en",
+        "pour", "par", "plus", "je", "tu", "nous", "vous", "ils", "elles", "mon",
+        "ton", "son", "notre", "votre", "leur", "a", "à", "avec", "tout", "toute",
+        "tous",
+        // Spanish / Portuguese / Italian basics
+        "el", "los", "las", "un", "una", "y", "en", "es", "del", "se", "por",
+        "para", "con", "no", "su", "al", "lo", "como", "más", "pero", "ya", "este",
+        "sí", "porque", "esta", "entre", "cuando", "muy", "sin", "sobre", "también",
+        "me", "hasta", "hay", "donde", "quien", "desde", "todo", "nos", "durante",
+        "todos", "uno", "les", "ni", "contra", "otros", "ese", "eso", "ante",
+        "ellos", "esto", "antes", "algunos", "unos", "yo", "otro", "otras", "otra",
+        "o", "os", "do", "da", "dos", "das", "em", "um", "uma", "e", "é", "que",
+        "se", "com", "não", "por", "para", "quando", "mais", "muito", "já",
+        "il", "lo", "gli", "di", "che", "e", "è", "un", "una", "per", "con", "del",
+        "della", "dello", "al", "alla", "da", "in", "su", "sulla", "anche", "come",
+        "ma", "se", "non", "questo", "questa", "quello", "quella",
+        // Dutch / Polish basics
+        "de", "het", "een", "van", "ik", "te", "dat", "die", "in", "een", "hij",
+        "het", "niet", "zijn", "is", "op", "aan", "met", "als", "voor", "hij",
+        "had", "hebben", "maar", "om", "hem", "dan", "zouden", "of", "wat", "mijn",
+        "men", "dit", "zo", "door", "over", "ze", "zich", "bij", "ook", "tot",
+        "je", "mij", "uit", "der", "daar", "aan", "hoe", "ons", "kunnen", "er",
+        "i", "w", "na", "z", "do", "nie", "to", "się", "że", "był", "a", "jak",
+        "ale", "po", "o", "tym", "za", "który", "tak", "przez", "co", "czy", "już",
+        "od", "jeśli", "jego", "ich", "może", "być", "tylko", "bardzo", "jeszcze",
+        "też", "kiedy", "tam", "gdzie", "mi", "go", "nie",
+        // Arabic / Hebrew / Greek basics
+        "في", "من", "إلى", "على", "أن", "إن", "ما", "لا", "هذا", "هذه", "ذلك",
+        "التي", "الذي", "كان", "عند", "بين", "غير", "كل", "أي", "بعد", "قبل", "لدى",
+        "של", "לא", "הוא", "היא", "הם", "אני", "אתה", "אנחנו", "אתם", "זה", "זאת",
+        "על", "מן", "אל", "כי", "אם", "גם", "רק", "כבר",
+        "το", "ο", "η", "τα", "του", "της", "και", "σε", "να", "είναι", "για",
+        "που", "με", "δεν", "θα", "από", "ως", "προς", "κατά", "μετά", "πριν",
+        "υπό", "αντί", "χωρίς",
+    ]
 
     /// BOM-less UTF-16 detection: in ASCII-heavy UTF-16LE text almost
     /// every odd byte is NUL (and vice versa for BE). Only fires when
@@ -990,6 +1376,27 @@ final class TextChapterBuilder {
     private(set) var characters: [StyledCharacter] = []
     private var pendingSpace = false
     private var pendingParagraphStart = true
+
+    // Incremental token counting for O(1) insertion-point indices,
+    // mirroring `ChapterWalker.appendStyled` in ChapterParser.swift
+    // (issue #131). The walker maintains this counter for exactly the
+    // rules the final `ChapterTokenizer.makeTokens` numbering applies:
+    // a whitespace group counts once its first letter/number lands
+    // (pure-punctuation groups — leading orphans that prepend, later
+    // orphans that merge back — never count), and a group following
+    // `alnum + "-" + space` whose first letter is lowercase is a
+    // hyphen-rejoined continuation of the previous counted group, not
+    // a new token. Counting raw whitespace groups instead (the old
+    // `ChapterTokenizer.startedTokenCount` rescan) put table/verse
+    // markers one or more tokens off after `exam-\nple` or `word ...`.
+    // `ChapterParser.swift` is owned by another change, so the
+    // walker's mirrored counter is replicated here behind the same
+    // `appendStyled` seam rather than shared by extraction.
+    private var tokenCountSoFar = 0
+    private var inGroup = false
+    private var groupCounted = false
+    private var pendingHyphenJoin = false
+
     private(set) var tables: [RawTable] = []
     private(set) var verseBlocks: [VerseBlockRef] = []
 
@@ -1014,16 +1421,48 @@ final class TextChapterBuilder {
                 continue
             }
             if pendingSpace {
-                characters.append(StyledCharacter(
+                appendStyled(StyledCharacter(
                     character: " ", isItalic: false, isBold: false,
                     isHeading: heading, isParagraphStart: false))
                 pendingSpace = false
             }
-            characters.append(StyledCharacter(
+            appendStyled(StyledCharacter(
                 character: character, isItalic: italic, isBold: bold,
                 isHeading: heading, isParagraphStart: pendingParagraphStart))
             pendingParagraphStart = false
         }
+    }
+
+    /// Appends one styled character while maintaining the incremental
+    /// token count. Mirrors `ChapterWalker.appendStyled` exactly —
+    /// keep the two in step (see the note on `tokenCountSoFar`).
+    private func appendStyled(_ styled: StyledCharacter) {
+        let character = styled.character
+        if character.isWhitespace {
+            // Record whether the group that just ended could rejoin the
+            // next one across a line-break hyphen (exam- ple).
+            pendingHyphenJoin = characters.count >= 2
+                && characters[characters.count - 1].character == "-"
+                && (characters[characters.count - 2].character.isLetter
+                    || characters[characters.count - 2].character.isNumber)
+            inGroup = false
+            groupCounted = false
+        } else {
+            if !inGroup {
+                inGroup = true
+                if pendingHyphenJoin, character.isLetter, character.isLowercase {
+                    groupCounted = true // merged token already counted
+                } else {
+                    groupCounted = false
+                }
+                pendingHyphenJoin = false
+            }
+            if !groupCounted, character.isLetter || character.isNumber {
+                tokenCountSoFar += 1
+                groupCounted = true
+            }
+        }
+        characters.append(styled)
     }
 
     /// A single joining space (hard-wrapped line join).
@@ -1037,9 +1476,11 @@ final class TextChapterBuilder {
     }
 
     /// Insertion-point token index now (same convention as EPUB
-    /// table refs: the next token to be written).
+    /// table refs: the next token to be written), maintained
+    /// incrementally by ``appendStyled(_:)`` so it mirrors the final
+    /// tokenizer's numbering after hyphen rejoins and orphan merges.
     func currentTokenIndex() -> Int {
-        ChapterTokenizer.startedTokenCount(characters)
+        tokenCountSoFar
     }
 
     func recordTable(rows: [[String]], caption: String?) {
