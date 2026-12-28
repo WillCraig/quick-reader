@@ -4,8 +4,9 @@ import RsvpEngine
 /// Paragraph assembly + tokenisation for reflowed PDF text (SPEC §4.2).
 /// This is the PDF-flavoured slice of tokenisation: whitespace-delimited
 /// tokens with punctuation attached, hyphenated line-breaks rejoined.
-/// It deliberately knows nothing about EPUB runs or URLs beyond keeping
-/// them in one whitespace-delimited token.
+/// Punctuation pacing is NOT reimplemented here: it delegates to
+/// RsvpEngine's shared classifier (#136), so PDF and EPUB streams pace
+/// identically.
 enum PdfTokenizer {
 
     // MARK: Paragraph breaks
@@ -123,55 +124,46 @@ enum PdfTokenizer {
 
     // MARK: Punctuation class (SPEC §4.3 pacing signals)
 
-    private static let abbreviations: Set<String> = [
-        "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "etc",
-        "e.g", "i.e", "u.s", "u.k", "cf", "fig", "no", "approx", "dept",
-        "govt", "inc", "ltd", "al",
-    ]
-
-    /// `isParagraphEnd` wins over sentence end: the last token of a
-    /// paragraph carries `.paragraphEnd` even if it ends with ".".
-    /// Abbreviations ("Dr.", "e.g.", "U.S.") are `.none` so they do not
-    /// trigger sentence pauses (SPEC §4.2).
-    static func punctuationClass(of token: String, isParagraphEnd: Bool) -> PunctuationClass {
-        if isParagraphEnd { return .paragraphEnd }
-        guard let last = coreLastCharacter(of: token) else { return .none }
-        switch last {
-        case ",", "，", "、":
-            return .comma
-        case ";", ":", "；", "：", "؛":
-            return .semicolonColon
-        case ".", "!", "?", "。", "！", "？":
-            return isAbbreviation(token) ? .none : .sentenceEnd
-        default:
-            // Any other trailing punctuation (…, em-dash, etc.) is .other;
-            // trailing letters/digits are .none.
-            if last.isLetter || last.isNumber { return .none }
-            return .other
-        }
+    /// Punctuation classification delegates to RsvpEngine's shared
+    /// classifier (#136): PdfIngestion already depends on RsvpEngine
+    /// (see Package.swift), so there is one closer set, one abbreviation
+    /// list, and one sentence-end rule for PDF and EPUB streams. The
+    /// former private copies had already diverged — PDF always classed
+    /// `etc.` as `.none`, RsvpEngine classes sentence-final `etc.`
+    /// (before a capitalized next token) as `.sentenceEnd`.
+    ///
+    /// `isParagraphEnd` wins over sentence end in the shared classifier:
+    /// the last token of a paragraph carries `.paragraphEnd` even if it
+    /// ends with ".". Abbreviations ("Dr.", "e.g.", "U.S.") are `.none`
+    /// unless sentence-final in context (next token capitalized).
+    ///
+    /// - Parameter nextTokenText: next token in the stream, when known,
+    ///   for contextual abbreviation handling. Defaults to `nil` so
+    ///   existing call sites (`PdfIngestor`) keep compiling unchanged;
+    ///   with no next token a contextual abbreviation such as `etc.`
+    ///   stays `.none`, matching the old 2-argument behaviour.
+    static func punctuationClass(
+        of token: String,
+        isParagraphEnd: Bool,
+        nextTokenText: String? = nil
+    ) -> PunctuationClass {
+        Tokenizer.punctuationClass(
+            for: token,
+            isLastInParagraph: isParagraphEnd,
+            nextTokenText: nextTokenText)
     }
 
+    /// Compatibility shim kept for internal callers/tests: whether
+    /// `token` (closers aside, ending in ".") is a known abbreviation
+    /// or initialism. Now answered by the shared classifier — with no
+    /// next token, a contextual abbreviation classes as `.none` while
+    /// an ordinary sentence-final word classes as `.sentenceEnd`.
     static func isAbbreviation(_ token: String) -> Bool {
-        // Core: token minus trailing closers, lowercased, final "." removed
-        // for the set lookup (so "Dr." → "dr", "e.g." → "e.g").
         var core = token
-        while let last = core.last, "\"”’'`.)]}>»".contains(last), last != "." {
+        while let last = core.last, "\"”’'`.)]}>» ›".contains(last), last != "." {
             core.removeLast()
         }
-        while let last = core.last, "\"”’'`".contains(last) {
-            core.removeLast()
-        }
-        var lowered = core.lowercased()
-        if lowered.hasSuffix(".") { lowered.removeLast() }
-        if abbreviations.contains(lowered) { return true }
-        // Initialisms like "U.S." / "P.O.": letters each followed by ".".
-        if lowered.count >= 3 {
-            let parts = lowered.split(separator: ".", omittingEmptySubsequences: false)
-            if parts.allSatisfy({ $0.count == 1 && $0.first?.isLetter == true }), !parts.isEmpty {
-                // e.g. "u.s" → ["u","s"]
-                return true
-            }
-        }
-        return false
+        guard core.hasSuffix(".") else { return false }
+        return punctuationClass(of: core, isParagraphEnd: false) == .none
     }
 }
