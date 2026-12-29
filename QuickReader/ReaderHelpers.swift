@@ -173,9 +173,15 @@ public enum ChapterTextBuilder {
         // on long chapters (a 18k-token chunk rebuilt on every Full
         // Page render stalled for seconds).
         var offset = 0
+        var previousWasHeading = false
         for (index, token) in tokens.enumerated() {
             if index > 0 {
-                let separator = (token.isParagraphStart || token.isHeading) ? "\n\n" : " "
+                // Every word of a multi-word heading carries `isHeading`
+                // (#252). Break paragraphs only at paragraph starts or the
+                // transition into a heading, not between heading words.
+                let startsBlock = token.isParagraphStart
+                    || (token.isHeading && !previousWasHeading)
+                let separator = startsBlock ? "\n\n" : " "
                 text += separator
                 offset += separator.count
             }
@@ -183,6 +189,7 @@ public enum ChapterTextBuilder {
             text += token.text
             offset += token.text.count
             ranges.append(start..<offset)
+            previousWasHeading = token.isHeading
         }
         return Built(text: text, ranges: ranges)
     }
@@ -231,35 +238,69 @@ public struct SentencePeekModel: Equatable, Sendable {
     /// Index of the tapped/current word inside `current`.
     public var currentTokenIndex: Int
 
-    /// Splits a chapter into sentences: a sentence ends after a
-    /// `sentenceEnd` or `paragraphEnd` token (§4.5).
+    /// Splits a chapter into body sentences (§4.5): heading tokens belong
+    /// to no sentence, paragraph-start tokens begin a new sentence, and a
+    /// sentence ends after a `sentenceEnd` or `paragraphEnd` token.
     public static func sentences(in chapter: [Token]) -> [SentenceRange] {
         var result: [SentenceRange] = []
-        var start = 0
+        var currentTokens: [Token] = []
+        var currentIndices: [Int] = []
+
+        func flush() {
+            guard let first = currentIndices.first, let last = currentIndices.last else {
+                currentTokens.removeAll(keepingCapacity: true)
+                currentIndices.removeAll(keepingCapacity: true)
+                return
+            }
+            result.append(SentenceRange(
+                tokenRange: first..<(last + 1),
+                tokens: currentTokens
+            ))
+            currentTokens.removeAll(keepingCapacity: true)
+            currentIndices.removeAll(keepingCapacity: true)
+        }
+
         for index in chapter.indices {
-            let cls = chapter[index].punctuationClass
-            if cls == .sentenceEnd || cls == .paragraphEnd {
-                result.append(SentenceRange(tokenRange: start..<(index + 1), tokens: Array(chapter[start...(index)])))
-                start = index + 1
+            let token = chapter[index]
+            guard !token.isHeading else { continue }
+            if token.isParagraphStart, !currentTokens.isEmpty { flush() }
+            currentTokens.append(token)
+            currentIndices.append(index)
+            if token.punctuationClass == .sentenceEnd
+                || token.punctuationClass == .paragraphEnd {
+                flush()
             }
         }
-        if start < chapter.count {
-            result.append(SentenceRange(tokenRange: start..<chapter.count, tokens: Array(chapter[start...])))
-        }
+        flush()
         return result
     }
 
-    /// Peek model around `tokenIndex` in one chapter (clamped).
+    /// Peek model around `tokenIndex` in one chapter (clamped). A position
+    /// on a heading resolves forward to the first body sentence (#253).
     public static func peek(in chapter: [Token], around tokenIndex: Int) -> SentencePeekModel? {
         guard !chapter.isEmpty else { return nil }
         let clamped = min(max(tokenIndex, 0), chapter.count - 1)
         let all = sentences(in: chapter)
-        guard let idx = all.firstIndex(where: { $0.tokenRange.contains(clamped) }) else { return nil }
+        let index: Int
+        let currentTokenIndex: Int
+        if chapter[clamped].isHeading {
+            guard let forward = all.firstIndex(where: { $0.tokenRange.upperBound > clamped }) else {
+                return nil
+            }
+            index = forward
+            currentTokenIndex = all[forward].tokenRange.lowerBound
+        } else {
+            guard let found = all.firstIndex(where: { $0.tokenRange.contains(clamped) }) else {
+                return nil
+            }
+            index = found
+            currentTokenIndex = clamped
+        }
         return SentencePeekModel(
-            previous: idx > 0 ? all[idx - 1] : nil,
-            current: all[idx],
-            next: idx + 1 < all.count ? all[idx + 1] : nil,
-            currentTokenIndex: clamped
+            previous: index > 0 ? all[index - 1] : nil,
+            current: all[index],
+            next: index + 1 < all.count ? all[index + 1] : nil,
+            currentTokenIndex: currentTokenIndex
         )
     }
 }
