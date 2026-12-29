@@ -38,113 +38,117 @@ struct ZipArchive: Sendable {
 
     let fileName: String
     let entries: [Entry]
-    /// Archive bytes, materialised once at init (not per entry read).
-    private let bytes: [UInt8]
+    /// Archive bytes kept as `Data` (issue #125). Parsing and entry
+    /// reads go through `withUnsafeBytes` so a `Data` slice with a
+    /// non-zero `startIndex` still indexes from 0 inside the buffer.
+    private let archive: Data
     private let byName: [String: Entry]
 
     /// Parses only the central directory. Entry payloads are inflated
     /// lazily by ``data(forEntryNamed:)`` so a book with a damaged late
     /// chapter still yields its earlier chapters (partial import, §12).
     init(data: Data, fileName: String) throws {
-        self.fileName = fileName
         guard !data.isEmpty else { throw EpubError.emptyFile(file: fileName) }
         guard data.count >= 22 else {
             throw EpubError.corruptZip(file: fileName, detail: "the file is too small to be a ZIP archive")
         }
 
-        let bytes = [UInt8](data)
-        self.bytes = bytes
-        func u16(_ offset: Int) throws -> Int {
-            guard offset >= 0, offset + 2 <= bytes.count else {
-                throw EpubError.corruptZip(file: fileName, detail: "unexpected end of file at byte \(offset)")
-            }
-            return Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
-        }
-        func u32(_ offset: Int) throws -> UInt32 {
-            guard offset >= 0, offset + 4 <= bytes.count else {
-                throw EpubError.corruptZip(file: fileName, detail: "unexpected end of file at byte \(offset)")
-            }
-            return UInt32(bytes[offset])
-                | (UInt32(bytes[offset + 1]) << 8)
-                | (UInt32(bytes[offset + 2]) << 16)
-                | (UInt32(bytes[offset + 3]) << 24)
-        }
-
-        // Locate End Of Central Directory (signature 0x06054b50), scanning
-        // back over a possible trailing comment (max 64 KiB + 22 bytes).
-        let eocdSignature: UInt32 = 0x0605_4b50
-        let searchFloor = max(0, bytes.count - (65_557))
-        var eocdOffset: Int?
-        var probe = bytes.count - 22
-        while probe >= searchFloor {
-            if try u32(probe) == eocdSignature {
-                let commentLength = try u16(probe + 20)
-                if probe + 22 + commentLength == bytes.count {
-                    eocdOffset = probe
-                    break
+        let parsed: [Entry] = try data.withUnsafeBytes { bytes in
+            func u16(_ offset: Int) throws -> Int {
+                guard offset >= 0, offset + 2 <= bytes.count else {
+                    throw EpubError.corruptZip(file: fileName, detail: "unexpected end of file at byte \(offset)")
                 }
+                return Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
             }
-            probe -= 1
-        }
-        guard let eocd = eocdOffset else {
-            throw EpubError.corruptZip(file: fileName, detail: "no ZIP end-of-directory record was found")
-        }
-
-        let diskNumber = try u16(eocd + 4)
-        let centralDisk = try u16(eocd + 6)
-        let entriesOnDisk = try u16(eocd + 8)
-        let totalEntries = try u16(eocd + 10)
-        let centralSize = Int(try u32(eocd + 12))
-        let centralOffset = Int(try u32(eocd + 16))
-        if diskNumber != 0 || centralDisk != 0 || entriesOnDisk != totalEntries {
-            throw EpubError.unsupportedZipFeature(file: fileName, feature: "multi-disk archives")
-        }
-        if totalEntries == 0xFFFF || centralSize == 0xFFFF_FFFF || centralOffset == 0xFFFF_FFFF {
-            throw EpubError.unsupportedZipFeature(file: fileName, feature: "ZIP64 archives over 4 GiB")
-        }
-        guard centralOffset >= 0, centralOffset + centralSize <= bytes.count else {
-            throw EpubError.corruptZip(file: fileName, detail: "the ZIP directory lies outside the file")
-        }
-
-        var parsed: [Entry] = []
-        var cursor = centralOffset
-        for _ in 0..<totalEntries {
-            guard try u32(cursor) == 0x0201_4b50 else {
-                throw EpubError.corruptZip(file: fileName, detail: "damaged ZIP directory entry at byte \(cursor)")
+            func u32(_ offset: Int) throws -> UInt32 {
+                guard offset >= 0, offset + 4 <= bytes.count else {
+                    throw EpubError.corruptZip(file: fileName, detail: "unexpected end of file at byte \(offset)")
+                }
+                return UInt32(bytes[offset])
+                    | (UInt32(bytes[offset + 1]) << 8)
+                    | (UInt32(bytes[offset + 2]) << 16)
+                    | (UInt32(bytes[offset + 3]) << 24)
             }
-            let method = try u16(cursor + 10)
-            let crc = try u32(cursor + 16)
-            let compressedSize = try u32(cursor + 20)
-            let uncompressedSize = try u32(cursor + 24)
-            let nameLength = try u16(cursor + 28)
-            let extraLength = try u16(cursor + 30)
-            let commentLength = try u16(cursor + 32)
-            let localOffset = try u32(cursor + 42)
-            if compressedSize == 0xFFFF_FFFF || uncompressedSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
+
+            // Locate End Of Central Directory (signature 0x06054b50), scanning
+            // back over a possible trailing comment (max 64 KiB + 22 bytes).
+            let eocdSignature: UInt32 = 0x0605_4b50
+            let searchFloor = max(0, bytes.count - (65_557))
+            var eocdOffset: Int?
+            var probe = bytes.count - 22
+            while probe >= searchFloor {
+                if try u32(probe) == eocdSignature {
+                    let commentLength = try u16(probe + 20)
+                    if probe + 22 + commentLength == bytes.count {
+                        eocdOffset = probe
+                        break
+                    }
+                }
+                probe -= 1
+            }
+            guard let eocd = eocdOffset else {
+                throw EpubError.corruptZip(file: fileName, detail: "no ZIP end-of-directory record was found")
+            }
+
+            let diskNumber = try u16(eocd + 4)
+            let centralDisk = try u16(eocd + 6)
+            let entriesOnDisk = try u16(eocd + 8)
+            let totalEntries = try u16(eocd + 10)
+            let centralSize = Int(try u32(eocd + 12))
+            let centralOffset = Int(try u32(eocd + 16))
+            if diskNumber != 0 || centralDisk != 0 || entriesOnDisk != totalEntries {
+                throw EpubError.unsupportedZipFeature(file: fileName, feature: "multi-disk archives")
+            }
+            if totalEntries == 0xFFFF || centralSize == 0xFFFF_FFFF || centralOffset == 0xFFFF_FFFF {
                 throw EpubError.unsupportedZipFeature(file: fileName, feature: "ZIP64 archives over 4 GiB")
             }
-            let nameStart = cursor + 46
-            let nameEnd = nameStart + nameLength
-            guard nameEnd + extraLength + commentLength <= bytes.count else {
-                throw EpubError.corruptZip(file: fileName, detail: "truncated ZIP directory entry")
+            guard centralOffset >= 0, centralOffset + centralSize <= bytes.count else {
+                throw EpubError.corruptZip(file: fileName, detail: "the ZIP directory lies outside the file")
             }
-            let rawName = Array(bytes[nameStart..<nameEnd])
-            var name = String(bytes: rawName, encoding: .utf8)
-                ?? String(bytes: rawName, encoding: .isoLatin1)
-                ?? ""
-            // Some Windows-created archives use backslashes.
-            name = name.replacingOccurrences(of: "\\", with: "/")
-            parsed.append(Entry(
-                name: name,
-                method: UInt16(method),
-                compressedSize: Int(compressedSize),
-                uncompressedSize: Int(uncompressedSize),
-                crc32: crc,
-                localHeaderOffset: Int(localOffset)
-            ))
-            cursor = nameEnd + extraLength + commentLength
+
+            var parsed: [Entry] = []
+            var cursor = centralOffset
+            for _ in 0..<totalEntries {
+                guard try u32(cursor) == 0x0201_4b50 else {
+                    throw EpubError.corruptZip(file: fileName, detail: "damaged ZIP directory entry at byte \(cursor)")
+                }
+                let method = try u16(cursor + 10)
+                let crc = try u32(cursor + 16)
+                let compressedSize = try u32(cursor + 20)
+                let uncompressedSize = try u32(cursor + 24)
+                let nameLength = try u16(cursor + 28)
+                let extraLength = try u16(cursor + 30)
+                let commentLength = try u16(cursor + 32)
+                let localOffset = try u32(cursor + 42)
+                if compressedSize == 0xFFFF_FFFF || uncompressedSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
+                    throw EpubError.unsupportedZipFeature(file: fileName, feature: "ZIP64 archives over 4 GiB")
+                }
+                let nameStart = cursor + 46
+                let nameEnd = nameStart + nameLength
+                guard nameEnd + extraLength + commentLength <= bytes.count else {
+                    throw EpubError.corruptZip(file: fileName, detail: "truncated ZIP directory entry")
+                }
+                let rawName = Array(bytes[nameStart..<nameEnd])
+                var name = String(bytes: rawName, encoding: .utf8)
+                    ?? String(bytes: rawName, encoding: .isoLatin1)
+                    ?? ""
+                // Some Windows-created archives use backslashes.
+                name = name.replacingOccurrences(of: "\\", with: "/")
+                parsed.append(Entry(
+                    name: name,
+                    method: UInt16(method),
+                    compressedSize: Int(compressedSize),
+                    uncompressedSize: Int(uncompressedSize),
+                    crc32: crc,
+                    localHeaderOffset: Int(localOffset)
+                ))
+                cursor = nameEnd + extraLength + commentLength
+            }
+            return parsed
         }
 
+        self.fileName = fileName
+        self.archive = data
         self.entries = parsed
         var map: [String: Entry] = [:]
         for entry in parsed where !entry.name.hasSuffix("/") {
@@ -175,49 +179,49 @@ struct ZipArchive: Sendable {
                 file: fileName,
                 detail: "entry \(name) expands to \(entry.uncompressedSize) bytes, over the \(Self.maxUncompressedEntrySize)-byte limit for a single EPUB entry")
         }
-        let bytes = self.bytes
-        func u16(_ offset: Int) throws -> Int {
-            guard offset >= 0, offset + 2 <= bytes.count else {
+        let inflated: Data = try archive.withUnsafeBytes { bytes in
+            func u16(_ offset: Int) throws -> Int {
+                guard offset >= 0, offset + 2 <= bytes.count else {
+                    throw EpubError.corruptZip(file: fileName, detail: "entry \(name) has a damaged local header")
+                }
+                return Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+            }
+            func u32(_ offset: Int) throws -> UInt32 {
+                guard offset >= 0, offset + 4 <= bytes.count else {
+                    throw EpubError.corruptZip(file: fileName, detail: "entry \(name) has a damaged local header")
+                }
+                return UInt32(bytes[offset])
+                    | (UInt32(bytes[offset + 1]) << 8)
+                    | (UInt32(bytes[offset + 2]) << 16)
+                    | (UInt32(bytes[offset + 3]) << 24)
+            }
+
+            let local = entry.localHeaderOffset
+            guard try u32(local) == 0x0403_4b50 else {
                 throw EpubError.corruptZip(file: fileName, detail: "entry \(name) has a damaged local header")
             }
-            return Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
-        }
-        func u32(_ offset: Int) throws -> UInt32 {
-            guard offset >= 0, offset + 4 <= bytes.count else {
-                throw EpubError.corruptZip(file: fileName, detail: "entry \(name) has a damaged local header")
+            let localNameLength = try u16(local + 26)
+            let localExtraLength = try u16(local + 28)
+            let dataStart = local + 30 + localNameLength + localExtraLength
+            let dataEnd = dataStart + entry.compressedSize
+            guard dataStart >= 0, dataEnd <= bytes.count, dataStart <= dataEnd else {
+                throw EpubError.corruptZip(file: fileName, detail: "entry \(name) is truncated")
             }
-            return UInt32(bytes[offset])
-                | (UInt32(bytes[offset + 1]) << 8)
-                | (UInt32(bytes[offset + 2]) << 16)
-                | (UInt32(bytes[offset + 3]) << 24)
-        }
+            let compressed = UnsafeRawBufferPointer(rebasing: bytes[dataStart..<dataEnd])
 
-        let local = entry.localHeaderOffset
-        guard try u32(local) == 0x0403_4b50 else {
-            throw EpubError.corruptZip(file: fileName, detail: "entry \(name) has a damaged local header")
-        }
-        let localNameLength = try u16(local + 26)
-        let localExtraLength = try u16(local + 28)
-        let dataStart = local + 30 + localNameLength + localExtraLength
-        let dataEnd = dataStart + entry.compressedSize
-        guard dataStart >= 0, dataEnd <= bytes.count, dataStart <= dataEnd else {
-            throw EpubError.corruptZip(file: fileName, detail: "entry \(name) is truncated")
-        }
-        let compressed = Array(bytes[dataStart..<dataEnd])
-
-        let inflated: Data
-        switch entry.method {
-        case 0: // STORE
-            guard entry.compressedSize == entry.uncompressedSize else {
-                throw EpubError.corruptZip(file: fileName, detail: "stored entry \(name) has inconsistent sizes")
+            switch entry.method {
+            case 0: // STORE
+                guard entry.compressedSize == entry.uncompressedSize else {
+                    throw EpubError.corruptZip(file: fileName, detail: "stored entry \(name) has inconsistent sizes")
+                }
+                return Data(compressed)
+            case 8: // DEFLATE (raw RFC 1951)
+                return try Self.inflateRawDeflate(compressed, expectedSize: entry.uncompressedSize, entryName: name, fileName: fileName)
+            default:
+                throw EpubError.unsupportedZipFeature(
+                    file: fileName,
+                    feature: "compression method \(entry.method) used by \(name)")
             }
-            inflated = Data(compressed)
-        case 8: // DEFLATE (raw RFC 1951)
-            inflated = try Self.inflateRawDeflate(compressed, expectedSize: entry.uncompressedSize, entryName: name, fileName: fileName)
-        default:
-            throw EpubError.unsupportedZipFeature(
-                file: fileName,
-                feature: "compression method \(entry.method) used by \(name)")
         }
 
         guard inflated.count == entry.uncompressedSize else {
@@ -255,6 +259,12 @@ struct ZipArchive: Sendable {
     /// produces, and decoding aborts (throws) as soon as it produces
     /// more than the declared (already capped) size.
     static func inflateRawDeflate(_ compressed: [UInt8], expectedSize: Int, entryName: String, fileName: String) throws -> Data {
+        try compressed.withUnsafeBytes { raw in
+            try inflateRawDeflate(raw, expectedSize: expectedSize, entryName: entryName, fileName: fileName)
+        }
+    }
+
+    static func inflateRawDeflate(_ compressed: UnsafeRawBufferPointer, expectedSize: Int, entryName: String, fileName: String) throws -> Data {
         guard expectedSize >= 0 else {
             throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) claims an implausible expanded size")
         }
@@ -296,44 +306,42 @@ struct ZipArchive: Sendable {
         // COMPRESSION_ZLIB in Apple's Compression framework is the raw
         // DEFLATE format (RFC 1951, `deflateInit2(..., -15, ...)` in zlib
         // terms) — precisely ZIP method 8's payload.
-        try compressed.withUnsafeBufferPointer { src in
-            guard let srcBase = src.baseAddress else {
-                throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) is truncated")
+        guard let srcBase = compressed.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+            throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) is truncated")
+        }
+        var chunk = [UInt8](repeating: 0, count: inflateChunkSize)
+        try chunk.withUnsafeMutableBufferPointer { dst in
+            guard let dstBase = dst.baseAddress else {
+                throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) could not be inflated")
             }
-            var chunk = [UInt8](repeating: 0, count: inflateChunkSize)
-            try chunk.withUnsafeMutableBufferPointer { dst in
-                guard let dstBase = dst.baseAddress else {
+            stream.src_ptr = srcBase
+            stream.src_size = compressed.count
+            stream.dst_ptr = dstBase
+            stream.dst_size = dst.count
+            while true {
+                let srcBefore = stream.src_size
+                let dstBefore = stream.dst_size
+                let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let produced = dstBefore - stream.dst_size
+                if produced > 0 {
+                    guard output.count + produced <= expectedSize else {
+                        throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) expands beyond its declared \(expectedSize) bytes")
+                    }
+                    output.append(contentsOf: UnsafeBufferPointer(start: dstBase, count: produced))
+                }
+                if status == COMPRESSION_STATUS_END { break }
+                guard status == COMPRESSION_STATUS_OK else {
                     throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) could not be inflated")
                 }
-                stream.src_ptr = srcBase
-                stream.src_size = src.count
-                stream.dst_ptr = dstBase
-                stream.dst_size = dst.count
-                while true {
-                    let srcBefore = stream.src_size
-                    let dstBefore = stream.dst_size
-                    let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-                    let produced = dstBefore - stream.dst_size
-                    if produced > 0 {
-                        guard output.count + produced <= expectedSize else {
-                            throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) expands beyond its declared \(expectedSize) bytes")
-                        }
-                        output.append(contentsOf: UnsafeBufferPointer(start: dstBase, count: produced))
-                    }
-                    if status == COMPRESSION_STATUS_END { break }
-                    guard status == COMPRESSION_STATUS_OK else {
-                        throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) could not be inflated")
-                    }
-                    // With FINALIZE set, a call that neither consumes
-                    // input nor produces output means the stream ended
-                    // early (truncated/corrupt); bail instead of looping.
-                    if produced == 0, stream.src_size == srcBefore {
-                        throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) is truncated")
-                    }
-                    if stream.dst_size == 0 {
-                        stream.dst_ptr = dstBase
-                        stream.dst_size = dst.count
-                    }
+                // With FINALIZE set, a call that neither consumes
+                // input nor produces output means the stream ended
+                // early (truncated/corrupt); bail instead of looping.
+                if produced == 0, stream.src_size == srcBefore {
+                    throw EpubError.corruptZip(file: fileName, detail: "entry \(entryName) is truncated")
+                }
+                if stream.dst_size == 0 {
+                    stream.dst_ptr = dstBase
+                    stream.dst_size = dst.count
                 }
             }
         }
@@ -343,15 +351,34 @@ struct ZipArchive: Sendable {
         return Data(output)
     }
 
+    /// IEEE CRC-32 lookup table (reflected polynomial 0xEDB88320).
+    private static let crc32Table: [UInt32] = {
+        (0..<256).map { index in
+            var crc = UInt32(index)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB8_8320 : (crc >> 1)
+            }
+            return crc
+        }
+    }()
+
     /// Standard ZIP CRC-32 (IEEE polynomial, reflected).
+    static func crc32(_ data: Data) -> UInt32 {
+        data.withUnsafeBytes { crc32(buffer: $0) }
+    }
+
     static func crc32<S: Sequence>(_ data: S) -> UInt32 where S.Element == UInt8 {
         var crc: UInt32 = 0xFFFF_FFFF
         for byte in data {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                let mask: UInt32 = (crc & 1) != 0 ? 0xEDB8_8320 : 0
-                crc = (crc >> 1) ^ mask
-            }
+            crc = crc32Table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    private static func crc32(buffer: UnsafeRawBufferPointer) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in buffer {
+            crc = crc32Table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
         }
         return crc ^ 0xFFFF_FFFF
     }

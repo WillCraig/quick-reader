@@ -686,6 +686,47 @@ final class EpubKitTests: XCTestCase {
         }
     }
 
+    /// Issue #125: CRC-32 must stay the ZIP/IEEE value after replacing
+    /// the bitwise inner loop, including empty input and a payload whose
+    /// stored checksum no longer matches the inflated bytes.
+    func testZipCRC32KnownVectorsAndMismatch() throws {
+        XCTAssertEqual(ZipArchive.crc32(Data()), 0)
+        XCTAssertEqual(ZipArchive.crc32(Data("123456789".utf8)), 0xCBF4_3926)
+        XCTAssertEqual(ZipArchive.crc32(Data([0x00])), 0xD202_EF8D)
+        XCTAssertEqual(ZipArchive.crc32(Data("The quick brown fox jumps over the lazy dog".utf8)), 0x414F_A339)
+
+        let payload = Data("checksum me".utf8)
+        var zipBytes = [UInt8](makeZip(files: [("crc.txt", payload, false)]))
+        let signature: [UInt8] = [0x50, 0x4B, 0x01, 0x02]
+        var centralIndex: Int?
+        for i in 0...(zipBytes.count - 4) where Array(zipBytes[i..<(i + 4)]) == signature {
+            centralIndex = i
+        }
+        let central = try XCTUnwrap(centralIndex)
+        zipBytes[central + 16] ^= 0xFF
+        let archive = try ZipArchive(data: Data(zipBytes), fileName: "crc-mismatch.zip")
+        XCTAssertThrowsError(try archive.data(forEntryNamed: "crc.txt")) { error in
+            guard let epubError = error as? EpubError,
+                  case .corruptZip(_, let detail) = epubError,
+                  detail.contains("checksum") else {
+                return XCTFail("expected corruptZip checksum error, got \(error)")
+            }
+        }
+    }
+
+    /// Issue #125: a `Data` slice (non-zero `startIndex`) must still
+    /// parse; the reader should index through the slice, not assume 0.
+    func testZipArchiveReadsNonZeroStartIndexSlice() throws {
+        let payload = Data("sliced archive payload".utf8)
+        let zip = makeZip(files: [("slice.txt", payload, true)])
+        var padded = Data([0xDE, 0xAD, 0xBE, 0xEF])
+        padded.append(zip)
+        let slice = padded.dropFirst(4)
+        XCTAssertNotEqual(slice.startIndex, 0)
+        let archive = try ZipArchive(data: slice, fileName: "slice.zip")
+        XCTAssertEqual(try archive.data(forEntryNamed: "slice.txt"), payload)
+    }
+
     // MARK: - Hostile input: zip-bomb guard (issue #85)
 
     /// A central directory claiming an inflated size over the absolute
