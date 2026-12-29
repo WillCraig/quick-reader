@@ -112,6 +112,11 @@ public struct SearchInBookView: View {
     @State private var chapters: [[Token]] = []
     @State private var index: FullTextIndex?
     @State private var isLoading = true
+    /// Cached ranked hits for `hitsForQuery` (#121). Body reads this
+    /// instead of rebuilding snippets on every evaluation.
+    @State private var hits: [SearchInBookHit] = []
+    @State private var hitsForQuery: String?
+    @State private var searchScheduler = DebouncedSearchScheduler<[SearchInBookHit]>()
 
     public init(
         chapterTitles: [String],
@@ -145,11 +150,6 @@ public struct SearchInBookView: View {
         chapters.contains { !$0.isEmpty }
     }
 
-    private var hits: [SearchInBookHit] {
-        SearchInBookHit.make(index: index, chapters: chapters,
-                             chapterTitles: chapterTitles, query: query)
-    }
-
     /// Honest unavailable states (SPEC §7.2 / §12): nil means searchable.
     static func unavailableMessage(isPdfPageMode: Bool, hasSearchableText: Bool) -> String? {
         if isPdfPageMode {
@@ -168,6 +168,7 @@ public struct SearchInBookView: View {
                     TextField("Search in book", text: $query)
                         .textFieldStyle(.roundedBorder)
                         .submitLabel(.search)
+                        .onSubmit { scheduleHitSearch(query, immediate: true) }
                     if !query.isEmpty {
                         Button("Clear") { query = "" }
                             .font(.subheadline)
@@ -194,12 +195,17 @@ public struct SearchInBookView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if hits.isEmpty {
-                    ContentUnavailableView {
-                        Label("No matches", systemImage: "text.magnifyingglass")
-                    } description: {
-                        Text("Nothing in this book matches “\(query)”.")
+                    if hitsForQuery == query {
+                        ContentUnavailableView {
+                            Label("No matches", systemImage: "text.magnifyingglass")
+                        } description: {
+                            Text("Nothing in this book matches “\(query)”.")
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        Color.clear
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
                         Section("\(hits.count) result\(hits.count == 1 ? "" : "s")") {
@@ -233,7 +239,38 @@ public struct SearchInBookView: View {
                 }
             }
             .task { await load() }
+            .onChange(of: query) { _, newValue in
+                scheduleHitSearch(newValue)
+            }
+            .onDisappear { searchScheduler.cancel() }
         }
+    }
+
+    /// Debounced ranked search (#121). Empty queries clear immediately;
+    /// identical queries reuse the cached hit list.
+    private func scheduleHitSearch(_ raw: String, immediate: Bool = false) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            searchScheduler.cancel()
+            hits = []
+            hitsForQuery = raw
+            return
+        }
+        guard !isLoading else { return }
+        let indexSnapshot = index
+        let chaptersSnapshot = chapters
+        let titles = chapterTitles
+        searchScheduler.schedule(query: raw, immediate: immediate, perform: {
+            SearchInBookHit.make(
+                index: indexSnapshot,
+                chapters: chaptersSnapshot,
+                chapterTitles: titles,
+                query: raw
+            )
+        }, apply: { newHits in
+            hits = newHits
+            hitsForQuery = raw
+        })
     }
 
     /// Lazy load at presentation time (see file header): chapters, then
@@ -272,6 +309,8 @@ public struct SearchInBookView: View {
         chapters = result.chapters
         index = result.index
         isLoading = false
+        searchScheduler.invalidateCache()
+        scheduleHitSearch(query, immediate: true)
     }
 }
 

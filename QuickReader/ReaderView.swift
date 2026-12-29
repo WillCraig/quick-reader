@@ -123,6 +123,9 @@ struct ReaderView: View {
     @State private var teleStartToken: Int = 0
     @State private var firstVisibleToken: Int = 0
     @State private var searchResults: [BookPosition] = []
+    /// #121: debounce Full Page queries, search off the main actor, and
+    /// drop stale in-flight results when the query changes.
+    @State private var fullPageSearch = DebouncedSearchScheduler<FullPageSearchSnapshot>()
     // #24: search-in-book sheet + lazily loaded persisted index (nil until first search).
     @State private var showsSearchInBook = false
     @State private var showsContents = false
@@ -448,6 +451,7 @@ struct ReaderView: View {
             // below saves the whole context, override values included.
             wpmSaveBox.cancel()
             stripFontSaveBox.cancel()
+            fullPageSearch.cancel()
             pushToReadController.reset()
             _ = statsRecorder.flush(book: book, context: modelContext,
                                     currentWords: wordsThisSession, currentSeconds: playingSeconds,
@@ -653,7 +657,10 @@ struct ReaderView: View {
                     },
                     searchResults: searchResults,
                     onSearch: { query in
-                        searchResults = indexedSearch(query) // #24: persisted index, was LinearSearch
+                        scheduleFullPageSearch(query, immediate: false)
+                    },
+                    onSearchSubmit: { query in
+                        scheduleFullPageSearch(query, immediate: true)
                     },
                     onJumpToPosition: { pos in
                         setPosition(pos); highlightToken = pos.tokenIndex
@@ -918,16 +925,29 @@ struct ReaderView: View {
 
     // MARK: - Indexed search (#24 hook, SPEC §5/§7.1 step 6)
 
-    /// Search via the persisted index — loaded lazily on first use, then
-    /// held for this reader session; pre-#24 imports (no index file)
-    /// build from the in-memory chapters instead. Returns the index's
-    /// exact §4.2 postings; no linear scan.
-    private func indexedSearch(_ query: String) -> [BookPosition] {
-        if let searchIndex { return searchIndex.search(query) }
-        let loaded = BookImporter.loadSearchIndex(tokenCacheFileName: book.tokenCacheFileName)
-            ?? FullTextIndex(tokenChapters: chapters)
-        searchIndex = loaded
-        return loaded.search(query)
+    /// Full Page search (#121): keep the ≥2 character minimum for typed
+    /// queries, search immediately on submit, and run index load + lookup
+    /// off the main actor. Short queries cancel in-flight work so a
+    /// previous ≥2 result cannot land after the field shrinks.
+    private func scheduleFullPageSearch(_ query: String, immediate: Bool) {
+        guard immediate || query.count >= 2 else {
+            fullPageSearch.cancel()
+            return
+        }
+        let loadedIndex = searchIndex
+        let fileName = book.tokenCacheFileName
+        let chapterSnapshot = chapters
+        fullPageSearch.schedule(query: query, immediate: immediate, perform: {
+            let index = loadedIndex
+                ?? BookImporter.loadSearchIndex(tokenCacheFileName: fileName)
+                ?? FullTextIndex(tokenChapters: chapterSnapshot)
+            return FullPageSearchSnapshot(index: index, results: index.search(query))
+        }, apply: { snapshot in
+            if searchIndex == nil {
+                searchIndex = snapshot.index
+            }
+            searchResults = snapshot.results
+        })
     }
 
     // MARK: - Loading
@@ -1683,6 +1703,12 @@ struct PdfPagePane: View {
 private struct PdfPageLoadTaskID: Equatable {
     var pageIndex: Int
     var retryCount: Int
+}
+
+/// Full Page search payload: the lazily loaded index plus postings (#121).
+private struct FullPageSearchSnapshot: Sendable {
+    var index: FullTextIndex
+    var results: [BookPosition]
 }
 
 /// Renders one PDF page off the main actor without `Task.detached`, so
