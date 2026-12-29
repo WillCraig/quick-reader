@@ -1262,3 +1262,76 @@ struct PdfPagePaneLoadPolicyTests {
         #expect(missing != failed)
     }
 }
+
+@Suite("PDF page mode OCR error visibility (#111)")
+struct PdfPageModeLoadErrorPolicyTests {
+    @Test("OCR/load errors in page mode are surfaced to the page pane")
+    func pageModeSurfacesLoadError() {
+        let message = "OCR couldn't finish. Vision failed."
+        #expect(
+            PdfPageModeLoadErrorPolicy.paneMessage(
+                loadError: message,
+                isPdfPageMode: true
+            ) == message
+        )
+    }
+
+    @Test("Page mode does not surface a pane message when there is no load error")
+    func pageModeWithoutErrorHasNoPaneMessage() {
+        #expect(
+            PdfPageModeLoadErrorPolicy.paneMessage(
+                loadError: nil,
+                isPdfPageMode: true
+            ) == nil
+        )
+    }
+
+    @Test("Empty load errors are not shown in the page pane")
+    func emptyLoadErrorIsIgnored() {
+        #expect(
+            PdfPageModeLoadErrorPolicy.paneMessage(
+                loadError: "",
+                isPdfPageMode: true
+            ) == nil
+        )
+    }
+
+    @Test("Non-page-mode books keep using the full-screen load error, not the page pane")
+    func nonPageModeDoesNotUsePaneMessage() {
+        #expect(
+            PdfPageModeLoadErrorPolicy.paneMessage(
+                loadError: "Couldn't open",
+                isPdfPageMode: false
+            ) == nil
+        )
+        #expect(
+            PdfPageModeLoadErrorPolicy.showsFullScreenError(
+                loadError: "Couldn't open",
+                chaptersEmpty: true,
+                isPdfPageMode: false
+            )
+        )
+    }
+
+    @Test("Page mode never replaces scanned pages with the full-screen load error")
+    func pageModeDoesNotUseFullScreenError() {
+        #expect(
+            !PdfPageModeLoadErrorPolicy.showsFullScreenError(
+                loadError: "OCR couldn't finish.",
+                chaptersEmpty: true,
+                isPdfPageMode: true
+            )
+        )
+    }
+
+    @Test("Page-pane render errors stay independent of OCR load errors")
+    func renderFailureMessagesRemainDistinctFromOCR() {
+        let ocr = PdfPageModeLoadErrorPolicy.paneMessage(
+            loadError: "OCR couldn't finish. boom",
+            isPdfPageMode: true
+        )
+        let render = PdfPagePaneLoadPolicy.message(for: .renderFailed)
+        #expect(ocr != nil)
+        #expect(ocr != render)
+    }
+}
