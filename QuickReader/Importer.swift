@@ -50,6 +50,11 @@ public struct TokenCacheFile: Codable, Equatable, Sendable {
     /// One placed chapter image + its bytes (issue #19). `data` is nil
     /// when the EPUB entry was unreadable — Full Page then shows the
     /// alt caption placeholder instead of breaking layout.
+    ///
+    /// #124: `data` stays in memory for Full Page, but new cache JSON
+    /// omits it. Bytes go to sidecar files beside the cache so every
+    /// open does not inflate and decode a base64 payload. Decode still
+    /// accepts the old base64 `data` field so existing books open.
     public struct ImagePlacementData: Codable, Equatable, Sendable {
         public var chapterIndex: Int
         public var tokenIndex: Int
@@ -63,6 +68,27 @@ public struct TokenCacheFile: Codable, Equatable, Sendable {
             self.href = href
             self.altText = altText
             self.data = data
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case chapterIndex, tokenIndex, href, altText, data
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            chapterIndex = try c.decode(Int.self, forKey: .chapterIndex)
+            tokenIndex = try c.decode(Int.self, forKey: .tokenIndex)
+            href = try c.decode(String.self, forKey: .href)
+            altText = try c.decodeIfPresent(String.self, forKey: .altText)
+            data = try c.decodeIfPresent(Data.self, forKey: .data)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(chapterIndex, forKey: .chapterIndex)
+            try c.encode(tokenIndex, forKey: .tokenIndex)
+            try c.encode(href, forKey: .href)
+            try c.encodeIfPresent(altText, forKey: .altText)
         }
     }
 
@@ -276,7 +302,25 @@ public actor BookImporter {
     public init() {}
 
     public static func fileHash(data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        hexString(SHA256.hash(data: data))
+    }
+
+    /// Lowercase hex of a SHA-256 digest in one 64-byte buffer (#124).
+    /// The previous `map { String(format:) }.joined()` path allocated a
+    /// string per digest byte.
+    private static func hexString(_ digest: SHA256.Digest) -> String {
+        let digits: [UInt8] = [
+            0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+            0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+        ]
+        var buffer = [UInt8](repeating: 0, count: SHA256.byteCount * 2)
+        var offset = 0
+        for byte in digest {
+            buffer[offset] = digits[Int(byte >> 4)]
+            buffer[offset + 1] = digits[Int(byte & 0x0f)]
+            offset += 2
+        }
+        return String(decoding: buffer, as: UTF8.self)
     }
 
     /// Legacy local directory (Application Support/QuickReaderBooks).
@@ -598,12 +642,16 @@ public actor BookImporter {
         try? FileManager.default.removeItem(
             at: directory.appendingPathComponent(searchIndexFileName(forTokenCacheFileName: tokenCacheFileName))
         )
+        TokenCacheStore.removeImageSidecars(forTokenCacheFileName: tokenCacheFileName, directory: directory)
     }
 
     public static func removeFiles(sourceFileName: String?, tokenCacheFileName: String?, directory: URL) {
         for name in [sourceFileName, tokenCacheFileName] {
             guard let name, !name.isEmpty else { continue }
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+            if name.lowercased().hasSuffix(".tokens.json") {
+                TokenCacheStore.removeImageSidecars(forTokenCacheFileName: name, directory: directory)
+            }
         }
     }
 
@@ -632,6 +680,14 @@ public actor BookImporter {
                 let effectiveName = UbiquityPlaceholder.realFileName(fromPlaceholderFileName: name) ?? name
                 guard !referencedFileNames.contains(effectiveName) else { continue }
                 let lower = effectiveName.lowercased()
+                if lower.hasSuffix(".tokens.json.images") {
+                    let cacheName = String(effectiveName.dropLast(".images".count))
+                    guard !referencedFileNames.contains(cacheName) else { continue }
+                    if (try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))) != nil {
+                        removed.insert(effectiveName)
+                    }
+                    continue
+                }
                 guard lower.hasSuffix(".epub") || lower.hasSuffix(".pdf")
                     || lower.hasSuffix(".txt") || lower.hasSuffix(".md")
                     || lower.hasSuffix(".markdown") || lower.hasSuffix(".html")
@@ -639,6 +695,9 @@ public actor BookImporter {
                     || lower.hasSuffix(".searchindex.json") else { continue }
                 if (try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))) != nil {
                     removed.insert(effectiveName)
+                }
+                if lower.hasSuffix(".tokens.json") {
+                    TokenCacheStore.removeImageSidecars(forTokenCacheFileName: effectiveName, directory: directory)
                 }
             }
         }
@@ -728,8 +787,7 @@ public actor BookImporter {
     }
 
     private func writeCache(_ cache: TokenCacheFile, name: String, directory: URL) throws {
-        let data = try JSONEncoder().encode(cache)
-        try data.write(to: directory.appendingPathComponent(name), options: [.atomic])
+        try TokenCacheStore.write(cache, fileName: name, directory: directory)
     }
 
     // MARK: - Persisted full-text index (#24, SPEC §7.1 step 6, §5, §9)
@@ -788,11 +846,29 @@ public actor BookImporter {
 /// `BookFileStore.cacheDirectory` (the legacy local container), never the
 /// ubiquity container, so a cache read/miss can never depend on iCloud.
 public enum TokenCacheStore {
+    /// Sidecar directory for one cache file: `"id.tokens.json"` →
+    /// `"id.tokens.json.images"`. Image bytes live here (#124) so the
+    /// hot JSON path stays free of base64 payloads.
+    public static func imageSidecarDirectoryName(forTokenCacheFileName name: String) -> String {
+        name + ".images"
+    }
+
     public static func load(fileName: String?, directory: URL? = nil) -> TokenCacheFile? {
         guard let fileName else { return nil }
-        let url = (directory ?? BookImporter.cacheDirectory()).appendingPathComponent(fileName)
+        let dir = directory ?? BookImporter.cacheDirectory()
+        let url = dir.appendingPathComponent(fileName)
         guard let data = try? Data(contentsOf: url) else { return nil }
-        if let decoded = try? JSONDecoder().decode(TokenCacheFile.self, from: data) { return decoded }
+        if var decoded = try? JSONDecoder().decode(TokenCacheFile.self, from: data) {
+            let hadEmbeddedImages = decoded.imagePlacements.contains { $0.data != nil }
+            if hadEmbeddedImages {
+                // Decode-once: keep serving the old base64 bytes, then
+                // rewrite into sidecar files so later opens skip JSON.
+                try? write(decoded, fileName: fileName, directory: dir)
+            } else {
+                hydrateImageSidecars(&decoded, fileName: fileName, directory: dir)
+            }
+            return decoded
+        }
         // Legacy plain [[Token]] caches.
         if let chapters = try? JSONDecoder().decode([[Token]].self, from: data) {
             return TokenCacheFile(chapters: chapters, chapterTitles: chapters.enumerated().map { "Chapter \($0.offset + 1)" })
@@ -801,8 +877,51 @@ public enum TokenCacheStore {
     }
 
     public static func save(_ cache: TokenCacheFile, fileName: String, directory: URL? = nil) {
-        guard let data = try? JSONEncoder().encode(cache) else { return }
-        try? data.write(to: (directory ?? BookImporter.cacheDirectory()).appendingPathComponent(fileName), options: [.atomic])
+        try? write(cache, fileName: fileName, directory: directory ?? BookImporter.cacheDirectory())
+    }
+
+    static func write(_ cache: TokenCacheFile, fileName: String, directory: URL) throws {
+        try writeImageSidecars(cache.imagePlacements, fileName: fileName, directory: directory)
+        let data = try JSONEncoder().encode(cache)
+        try data.write(to: directory.appendingPathComponent(fileName), options: [.atomic])
+    }
+
+    static func removeImageSidecars(forTokenCacheFileName fileName: String, directory: URL) {
+        try? FileManager.default.removeItem(at: sidecarDirectory(forTokenCacheFileName: fileName, in: directory))
+    }
+
+    private static func sidecarDirectory(forTokenCacheFileName fileName: String, in directory: URL) -> URL {
+        directory.appendingPathComponent(imageSidecarDirectoryName(forTokenCacheFileName: fileName), isDirectory: true)
+    }
+
+    private static func writeImageSidecars(
+        _ placements: [TokenCacheFile.ImagePlacementData],
+        fileName: String,
+        directory: URL
+    ) throws {
+        let sidecarDir = sidecarDirectory(forTokenCacheFileName: fileName, in: directory)
+        try? FileManager.default.removeItem(at: sidecarDir)
+        let images = placements.enumerated().compactMap { index, placement -> (Int, Data)? in
+            guard let data = placement.data else { return nil }
+            return (index, data)
+        }
+        guard !images.isEmpty else { return }
+        try FileManager.default.createDirectory(at: sidecarDir, withIntermediateDirectories: true)
+        for (index, data) in images {
+            try data.write(to: sidecarDir.appendingPathComponent(String(index)), options: [.atomic])
+        }
+    }
+
+    private static func hydrateImageSidecars(
+        _ cache: inout TokenCacheFile,
+        fileName: String,
+        directory: URL
+    ) {
+        let sidecarDir = sidecarDirectory(forTokenCacheFileName: fileName, in: directory)
+        for index in cache.imagePlacements.indices where cache.imagePlacements[index].data == nil {
+            let url = sidecarDir.appendingPathComponent(String(index))
+            cache.imagePlacements[index].data = try? Data(contentsOf: url)
+        }
     }
 
     private static func store(for book: Book) -> BookFileStore {
