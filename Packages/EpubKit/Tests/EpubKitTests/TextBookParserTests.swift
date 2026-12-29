@@ -211,6 +211,65 @@ final class TextBookParserTests: XCTestCase {
         XCTAssertTrue(tokens.map(\.text).contains("now."))
     }
 
+    // MARK: - HTML title capture and colspan bounds (#255/#256)
+
+    func testHTMLSkippedSVGTitleDoesNotPolluteBookTitle() throws {
+        let withHeadTitle = """
+        <html><head><title>Book</title></head><body>
+        <svg><title>Icon</title></svg>
+        <h1>Heading</h1><p>Body words arrive here.</p>
+        </body></html>
+        """
+        let book = try TextBookParser.parse(
+            data: Data(withHeadTitle.utf8), format: .html, fileName: "titled.html")
+        XCTAssertEqual(book.metadata.title, "Book")
+        XCTAssertTrue(book.chapters.flatMap(\.tokens).map(\.text).contains("Body"))
+
+        let withoutHeadTitle = """
+        <html><body>
+        <svg><title>Icon</title></svg>
+        <h1>Heading</h1><p>Body words arrive here.</p>
+        </body></html>
+        """
+        let fallback = try TextBookParser.parse(
+            data: Data(withoutHeadTitle.utf8), format: .html, fileName: "svg-title.html")
+        XCTAssertEqual(fallback.metadata.title, "Heading")
+        XCTAssertTrue(fallback.chapters.flatMap(\.tokens).map(\.text).contains("Body"))
+    }
+
+    func testHTMLUnclosedTitleEndsAtHeadClose() throws {
+        let html = """
+        <html><head><title>Book</head><body><p>Body words arrive here.</p></body></html>
+        """
+        let book = try TextBookParser.parse(
+            data: Data(html.utf8), format: .html, fileName: "unclosed-title.html")
+        XCTAssertEqual(book.metadata.title, "Book")
+        let words = book.chapters.flatMap(\.tokens).map(\.text)
+        XCTAssertEqual(words, ["Body", "words", "arrive", "here."])
+
+        let unclosedHead = """
+        <html><head><title>Book<body><p>Body words arrive here.</p></body></html>
+        """
+        let second = try TextBookParser.parse(
+            data: Data(unclosedHead.utf8), format: .html, fileName: "unclosed-head.html")
+        XCTAssertEqual(second.metadata.title, "Book")
+        XCTAssertEqual(second.chapters.flatMap(\.tokens).map(\.text),
+                       ["Body", "words", "arrive", "here."])
+    }
+
+    func testHTMLAbsurdColspanIsClamped() throws {
+        let html = """
+        <html><body><p>Before table.</p>
+        <table><tr><td colspan="1000000000">cell</td><td>next</td></tr></table>
+        <p>After table.</p></body></html>
+        """
+        let book = try TextBookParser.parse(
+            data: Data(html.utf8), format: .html, fileName: "colspan.html")
+        let row = try XCTUnwrap(book.tableRefs.first?.rows.first)
+        XCTAssertEqual(row.count, HTMLTextParser.maximumExpandedColumns + 1)
+        XCTAssertTrue(book.chapters.flatMap(\.tokens).map(\.text).contains("After"))
+    }
+
     // MARK: - HTML: Vinge-style hard breaks (SPEC §13 #3)
 
     func testHTMLHardBreaksHeadingsTableAndEntities() throws {

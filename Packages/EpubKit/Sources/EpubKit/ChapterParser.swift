@@ -715,7 +715,12 @@ final class ChapterWalker {
             case "tr":
                 var row: [String] = []
                 for cell in child.elementChildren where cell.name == "td" || cell.name == "th" {
-                    let span = max(1, Int(cell.attribute("colspan") ?? "") ?? 1)
+                    // #255: clamp absurd colspan values so a tiny malformed
+                    // chapter cannot hang or OOM the importer.
+                    let span = min(
+                        max(1, Int(cell.attribute("colspan") ?? "") ?? 1),
+                        HTMLTextParser.maximumExpandedColumns
+                    )
                     let text = cell.textContent
                     for _ in 0..<span { row.append(text) }
                 }
