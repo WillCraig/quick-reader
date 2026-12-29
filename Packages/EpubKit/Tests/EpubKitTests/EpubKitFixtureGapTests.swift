@@ -245,6 +245,28 @@ final class EpubKitFixtureGapTests: XCTestCase {
         XCTAssertEqual(book.chapters.map(\.title), ["Toc One", "Toc Two"])
     }
 
+    /// Absurd colspan in an XHTML chapter table is clamped instead of
+    /// expanding a billion cells (#255).
+    func testAbsurdColspanInXHTMLChapterIsClamped() throws {
+        let chapter = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Huge Table</title></head><body>
+        <h1>Huge Table</h1>
+        <p>Before the table.</p>
+        <table><tr><td colspan="1000000000">cell</td><td>second</td></tr></table>
+        <p>After the table.</p>
+        </body></html>
+        """
+        let book = try EpubParser.parse(
+            data: makeTwoChapterEPUB(
+                chapter1: chapter,
+                chapter2: wellFormedChapter(title: "Second", body: "Second chapter words.")),
+            fileName: "colspan.epub")
+        let row = try XCTUnwrap(book.tableRefs.first?.rows.first)
+        XCTAssertEqual(row.count, HTMLTextParser.maximumExpandedColumns + 1)
+        XCTAssertTrue(book.chapters.flatMap(\.tokens).map(\.text).contains("After"))
+    }
+
     // MARK: - Fixture construction
 
     private var malformedChapterXHTML: String {

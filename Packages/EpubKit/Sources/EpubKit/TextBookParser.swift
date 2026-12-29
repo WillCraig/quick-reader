@@ -1750,12 +1750,29 @@ final class HTMLTextParser {
             return
         }
 
-        // <title>: captured for metadata, never tokenised.
+        if capturingTitle {
+            // A well-formed title ends at </title> (handleEndTag). If a
+            // block/head boundary arrives first, end capture so malformed
+            // markup cannot swallow the body (#256), then process the tag.
+            if name == "title" { return }
+            let endsCapture = name == "head" || name == "body"
+                || Self.blockTags.contains(name)
+                || Self.headingTags.contains(name)
+            guard endsCapture else { return }
+            finishTitleCapture()
+        }
+
+        // <title>: captured for metadata, never tokenised. Only the first
+        // document title counts, and titles inside skipped subtrees (e.g.
+        // <svg><title>) must not leak into metadata or swallow the body.
         if name == "title" {
-            if !selfClosing { capturingTitle = true }
+            let allowedScope = skipStack.isEmpty || skipStack == ["head"]
+            if allowedScope, titleTagText.isEmpty, !selfClosing {
+                titleTagText = ""
+                capturingTitle = true
+            }
             return
         }
-        if capturingTitle { return }
 
         if name == "meta" {
             if attributes["name"]?.lowercased() == "author",
@@ -1764,6 +1781,9 @@ final class HTMLTextParser {
             }
             return
         }
+
+        // A body start implicitly closes an unclosed head (#256).
+        if name == "body", skipStack.last == "head" { skipStack.removeLast() }
 
         // Inside a skipped subtree: track nesting until it closes.
         if !skipStack.isEmpty {
@@ -1841,8 +1861,13 @@ final class HTMLTextParser {
 
     private func handleEndTag(_ name: String) {
         if capturingTitle {
-            if name == "title" { finishTitleCapture() }
-            return
+            if name == "title" { finishTitleCapture(); return }
+            let endsCapture = name == "head" || name == "body"
+                || Self.blockTags.contains(name)
+                || Self.headingTags.contains(name)
+            guard endsCapture else { return }
+            finishTitleCapture()
+            // Fall through so </head> still closes its skipped subtree (#256).
         }
         if !skipStack.isEmpty {
             if let position = skipStack.lastIndex(of: name) {
@@ -1916,7 +1941,9 @@ final class HTMLTextParser {
         case "td", "th":
             if state.currentRow == nil { state.currentRow = [] }
             state.cellPieces = []
-            state.cellSpan = max(1, Int(attributes["colspan"] ?? "") ?? 1)
+            // #255: clamp absurd colspan values so a tiny malformed file
+            // cannot hang or OOM the importer.
+            state.cellSpan = min(max(1, Int(attributes["colspan"] ?? "") ?? 1), Self.maximumExpandedColumns)
             if selfClosing { closeCell(&state, pieces: []) }
         default:
             break
@@ -2027,6 +2054,9 @@ final class HTMLTextParser {
         }
         return attributes
     }
+
+    /// Upper bound on one cell's expanded `colspan` (#255).
+    static let maximumExpandedColumns = 100
 
     private static let voidTags: Set<String> = [
         "area", "base", "br", "col", "embed", "hr", "img", "input",
