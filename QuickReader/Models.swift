@@ -255,8 +255,13 @@ public final class BookSettings {
 }
 
 /// Global library/settings record (SPEC §9, §11). Syncs via CloudKit when the
-/// `iCloudEnabled` gate is on (workstream F, see SYNC.md); the Settings UI
-/// skeleton still binds trivial controls to @AppStorage for now.
+/// `iCloudEnabled` gate is on (workstream F, see SYNC.md). Live per-device
+/// reads stay on `@AppStorage` / UserDefaults so launch can read the iCloud
+/// gate before a container exists, and so ReaderView keeps observing the
+/// same keys. This record is the CloudKit mirror: Settings writes it on
+/// every live change, and inbound CloudKit values are copied back into
+/// UserDefaults (#99). CloudKit cannot enforce uniqueness, so `unique(in:)`
+/// collapses extras onto one record.
 @Model
 public final class GlobalSettings {
     public var id: UUID = UUID()
@@ -271,25 +276,229 @@ public final class GlobalSettings {
     public var pauseAtChapterEnd: Bool = false
     public var titleCardDuration: Double = 1.2
     // Reading (§11)
-    // Mirror of @AppStorage defaultReadingMode — live source is @AppStorage; see #99.
+    // Mirror of @AppStorage defaultReadingMode — live source is @AppStorage.
     public var defaultModeRaw: String = "rsvp"
-    // Mirror of @AppStorage paginationMode — live source is @AppStorage; see #99.
+    // Mirror of @AppStorage paginationMode — live source is @AppStorage.
     public var paginationRaw: String = "paginated"
     public var keepScreenAwake: Bool = true
     public var sessionRecap: Bool = true
     // Library (§11)
     public var finishedThreshold: Double = 0.98
-    // Mirror of @AppStorage duplicateBehavior — live source is @AppStorage; see #99.
+    // Mirror of @AppStorage duplicateBehavior — live source is @AppStorage.
     public var duplicateBehaviorRaw: String = "ask"
     public var iCloudEnabled: Bool = false
     // ADDITIVE RUN 2 (§23, settings-pacing branch): JSON mirror of the
     // §4.3 `PacingConfig` so the advanced pacing values ride the synced
     // GlobalSettings record (SPEC §9/§11). Optional = never mirrored yet.
-    // @AppStorage (PacingSettings) remains this device's live source; see
-    // SYNC.md's known limit on inbound record-to-key reconciliation.
+    // @AppStorage (PacingSettings) remains this device's live source.
     public var pacingConfigJSON: String?
 
     public init() {}
+}
+
+// MARK: - Unique GlobalSettings mirror (#99)
+//
+// `@AppStorage` remains the live per-device source. This record is the
+// CloudKit copy. CloudKit cannot use unique constraints, so every read
+// and write goes through `unique(in:)`.
+
+extension GlobalSettings {
+    /// The keys whose live `@AppStorage` values ride this record.
+    /// Appearance, ORP bold/underline, Push-to-Read, and session resume
+    /// keys stay device-local.
+    public static let mirroredDefaultsKeys: [String] = [
+        SettingsKeys.defaultWPM,
+        SettingsKeys.perBookSpeedMemory,
+        SettingsKeys.chunkSize,
+        SettingsKeys.previewTrailLength,
+        SettingsKeys.orpColorHex,
+        SettingsKeys.smartPacing,
+        SettingsKeys.rampIn,
+        SettingsKeys.pauseAtChapterEnd,
+        SettingsKeys.titleCardDuration,
+        SettingsKeys.defaultReadingMode,
+        SettingsKeys.paginationMode,
+        SettingsKeys.keepScreenAwake,
+        SettingsKeys.sessionRecap,
+        SettingsKeys.finishedThreshold,
+        SettingsKeys.duplicateBehavior,
+        SettingsKeys.iCloudEnabled,
+        PacingSettings.length9To12Key,
+        PacingSettings.length13PlusKey,
+        PacingSettings.commaKey,
+        PacingSettings.semicolonColonKey,
+        PacingSettings.sentenceEndKey,
+        PacingSettings.paragraphEndKey,
+        PacingSettings.numberKey,
+        PacingSettings.allCapsKey,
+        PacingSettings.paragraphFirstKey,
+        PacingSettings.urlEmailKey,
+        PacingSettings.paragraphBlankBeatKey,
+    ]
+
+    /// Returns the single `GlobalSettings` record, creating one if needed
+    /// and deleting extras. Winner is the lowest `id.uuidString`; non-default
+    /// fields from extras are merged onto a still-default winner so a
+    /// customized duplicate is not dropped.
+    @MainActor
+    @discardableResult
+    public static func unique(in context: ModelContext) -> GlobalSettings {
+        let records = ((try? context.fetch(FetchDescriptor<GlobalSettings>())) ?? [])
+            .sorted { $0.id.uuidString < $1.id.uuidString }
+        guard let winner = records.first else {
+            let created = GlobalSettings()
+            context.insert(created)
+            context.saveOrLog("create unique GlobalSettings")
+            return created
+        }
+        guard records.count > 1 else { return winner }
+        for extra in records.dropFirst() {
+            mergeNonDefault(from: extra, onto: winner)
+            context.delete(extra)
+        }
+        context.saveOrLog("collapse duplicate GlobalSettings records")
+        return winner
+    }
+
+    /// Two-way reconcile between the unique record and live UserDefaults.
+    /// A never-mirrored default record plus already-stored live keys seeds
+    /// the record from UserDefaults (upgrade / first mirror). Otherwise the
+    /// populated record is copied into UserDefaults so inbound CloudKit
+    /// values become the live settings.
+    @MainActor
+    public static func reconcileLiveSettings(
+        in context: ModelContext,
+        defaults: UserDefaults = .standard
+    ) {
+        let record = unique(in: context)
+        if recordLooksUnpopulated(record) && liveSettingsAreStored(in: defaults) {
+            writeLiveSettings(from: defaults, onto: record)
+            context.saveOrLog("seed GlobalSettings from live settings")
+            return
+        }
+        apply(record, to: defaults)
+    }
+
+    /// Writes the current live UserDefaults values onto the unique record.
+    @MainActor
+    public static func mirrorLiveSettings(
+        from defaults: UserDefaults = .standard,
+        in context: ModelContext
+    ) {
+        let record = unique(in: context)
+        writeLiveSettings(from: defaults, onto: record)
+        context.saveOrLog("mirror live settings to GlobalSettings")
+    }
+
+    /// Copies this record's mirrored fields into UserDefaults.
+    public func applyToLiveSettings(defaults: UserDefaults = .standard) {
+        Self.apply(self, to: defaults)
+    }
+
+    private static func apply(_ record: GlobalSettings, to defaults: UserDefaults) {
+        defaults.set(record.defaultWPM, forKey: SettingsKeys.defaultWPM)
+        defaults.set(record.perBookSpeedMemory, forKey: SettingsKeys.perBookSpeedMemory)
+        defaults.set(record.chunkSize, forKey: SettingsKeys.chunkSize)
+        defaults.set(record.previewTrailLength, forKey: SettingsKeys.previewTrailLength)
+        defaults.set(record.orpColorHex, forKey: SettingsKeys.orpColorHex)
+        defaults.set(record.pauseAtChapterEnd, forKey: SettingsKeys.pauseAtChapterEnd)
+        defaults.set(record.titleCardDuration, forKey: SettingsKeys.titleCardDuration)
+        defaults.set(record.defaultModeRaw, forKey: SettingsKeys.defaultReadingMode)
+        defaults.set(record.paginationRaw, forKey: SettingsKeys.paginationMode)
+        defaults.set(record.keepScreenAwake, forKey: SettingsKeys.keepScreenAwake)
+        defaults.set(record.sessionRecap, forKey: SettingsKeys.sessionRecap)
+        defaults.set(record.finishedThreshold, forKey: SettingsKeys.finishedThreshold)
+        defaults.set(record.duplicateBehaviorRaw, forKey: SettingsKeys.duplicateBehavior)
+        defaults.set(record.iCloudEnabled, forKey: SettingsKeys.iCloudEnabled)
+        if let config = record.mirroredPacingConfig {
+            PacingSettings.saveGlobal(config, defaults: defaults)
+        } else {
+            defaults.set(record.smartPacing, forKey: SettingsKeys.smartPacing)
+            defaults.set(record.rampIn, forKey: SettingsKeys.rampIn)
+        }
+    }
+
+    private static func writeLiveSettings(from defaults: UserDefaults, onto record: GlobalSettings) {
+        record.defaultWPM = storedInt(SettingsKeys.defaultWPM, fallback: SettingsDefaults.defaultWPM, defaults: defaults)
+        record.perBookSpeedMemory = storedBool(SettingsKeys.perBookSpeedMemory, fallback: SettingsDefaults.perBookSpeedMemory, defaults: defaults)
+        record.chunkSize = storedInt(SettingsKeys.chunkSize, fallback: SettingsDefaults.chunkSize, defaults: defaults)
+        record.previewTrailLength = storedInt(SettingsKeys.previewTrailLength, fallback: SettingsDefaults.previewTrailLength, defaults: defaults)
+        record.orpColorHex = defaults.string(forKey: SettingsKeys.orpColorHex) ?? SettingsDefaults.orpColorHex
+        record.pauseAtChapterEnd = storedBool(SettingsKeys.pauseAtChapterEnd, fallback: SettingsDefaults.pauseAtChapterEnd, defaults: defaults)
+        record.titleCardDuration = storedDouble(SettingsKeys.titleCardDuration, fallback: SettingsDefaults.titleCardDuration, defaults: defaults)
+        record.defaultModeRaw = defaults.string(forKey: SettingsKeys.defaultReadingMode) ?? SettingsDefaults.defaultReadingMode
+        record.paginationRaw = defaults.string(forKey: SettingsKeys.paginationMode) ?? SettingsDefaults.paginationMode
+        record.keepScreenAwake = storedBool(SettingsKeys.keepScreenAwake, fallback: SettingsDefaults.keepScreenAwake, defaults: defaults)
+        record.sessionRecap = storedBool(SettingsKeys.sessionRecap, fallback: SettingsDefaults.sessionRecap, defaults: defaults)
+        record.finishedThreshold = storedDouble(SettingsKeys.finishedThreshold, fallback: SettingsDefaults.finishedThreshold, defaults: defaults)
+        record.duplicateBehaviorRaw = defaults.string(forKey: SettingsKeys.duplicateBehavior) ?? SettingsDefaults.duplicateBehavior
+        record.iCloudEnabled = storedBool(SettingsKeys.iCloudEnabled, fallback: SettingsDefaults.iCloudEnabled, defaults: defaults)
+        let pacing = PacingSettings.globalConfig(defaults: defaults)
+        record.smartPacing = pacing.smartPacing
+        record.rampIn = pacing.rampInEnabled
+        record.pacingConfigJSON = PacingSettings.encode(pacing)
+    }
+
+    private static func recordLooksUnpopulated(_ record: GlobalSettings) -> Bool {
+        let blank = GlobalSettings()
+        return record.defaultWPM == blank.defaultWPM
+            && record.perBookSpeedMemory == blank.perBookSpeedMemory
+            && record.chunkSize == blank.chunkSize
+            && record.previewTrailLength == blank.previewTrailLength
+            && record.orpColorHex == blank.orpColorHex
+            && record.smartPacing == blank.smartPacing
+            && record.rampIn == blank.rampIn
+            && record.pauseAtChapterEnd == blank.pauseAtChapterEnd
+            && record.titleCardDuration == blank.titleCardDuration
+            && record.defaultModeRaw == blank.defaultModeRaw
+            && record.paginationRaw == blank.paginationRaw
+            && record.keepScreenAwake == blank.keepScreenAwake
+            && record.sessionRecap == blank.sessionRecap
+            && record.finishedThreshold == blank.finishedThreshold
+            && record.duplicateBehaviorRaw == blank.duplicateBehaviorRaw
+            && record.iCloudEnabled == blank.iCloudEnabled
+            && record.pacingConfigJSON == nil
+    }
+
+    private static func liveSettingsAreStored(in defaults: UserDefaults) -> Bool {
+        mirroredDefaultsKeys.contains { defaults.object(forKey: $0) != nil }
+    }
+
+    private static func mergeNonDefault(from extra: GlobalSettings, onto winner: GlobalSettings) {
+        let blank = GlobalSettings()
+        if winner.defaultWPM == blank.defaultWPM { winner.defaultWPM = extra.defaultWPM }
+        if winner.perBookSpeedMemory == blank.perBookSpeedMemory { winner.perBookSpeedMemory = extra.perBookSpeedMemory }
+        if winner.chunkSize == blank.chunkSize { winner.chunkSize = extra.chunkSize }
+        if winner.previewTrailLength == blank.previewTrailLength { winner.previewTrailLength = extra.previewTrailLength }
+        if winner.orpColorHex == blank.orpColorHex { winner.orpColorHex = extra.orpColorHex }
+        if winner.smartPacing == blank.smartPacing { winner.smartPacing = extra.smartPacing }
+        if winner.rampIn == blank.rampIn { winner.rampIn = extra.rampIn }
+        if winner.pauseAtChapterEnd == blank.pauseAtChapterEnd { winner.pauseAtChapterEnd = extra.pauseAtChapterEnd }
+        if winner.titleCardDuration == blank.titleCardDuration { winner.titleCardDuration = extra.titleCardDuration }
+        if winner.defaultModeRaw == blank.defaultModeRaw { winner.defaultModeRaw = extra.defaultModeRaw }
+        if winner.paginationRaw == blank.paginationRaw { winner.paginationRaw = extra.paginationRaw }
+        if winner.keepScreenAwake == blank.keepScreenAwake { winner.keepScreenAwake = extra.keepScreenAwake }
+        if winner.sessionRecap == blank.sessionRecap { winner.sessionRecap = extra.sessionRecap }
+        if winner.finishedThreshold == blank.finishedThreshold { winner.finishedThreshold = extra.finishedThreshold }
+        if winner.duplicateBehaviorRaw == blank.duplicateBehaviorRaw { winner.duplicateBehaviorRaw = extra.duplicateBehaviorRaw }
+        if winner.iCloudEnabled == blank.iCloudEnabled { winner.iCloudEnabled = extra.iCloudEnabled }
+        if winner.pacingConfigJSON == nil { winner.pacingConfigJSON = extra.pacingConfigJSON }
+    }
+
+    private static func storedBool(_ key: String, fallback: Bool, defaults: UserDefaults) -> Bool {
+        guard let number = defaults.object(forKey: key) as? NSNumber else { return fallback }
+        return number.boolValue
+    }
+
+    private static func storedInt(_ key: String, fallback: Int, defaults: UserDefaults) -> Int {
+        guard let number = defaults.object(forKey: key) as? NSNumber else { return fallback }
+        return number.intValue
+    }
+
+    private static func storedDouble(_ key: String, fallback: Double, defaults: UserDefaults) -> Double {
+        guard let number = defaults.object(forKey: key) as? NSNumber else { return fallback }
+        return number.doubleValue
+    }
 }
 
 @Model

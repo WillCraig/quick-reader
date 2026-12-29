@@ -101,6 +101,189 @@ struct PacingSettingsTests {
         #expect(records.count == 1)
         #expect(records.first?.mirroredPacingConfig == custom)
     }
+
+    @Test("Mirroring collapses duplicate GlobalSettings records to one (#99)")
+    @MainActor
+    func mirrorCollapsesDuplicateGlobalSettings() throws {
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
+        let context = container.mainContext
+        context.insert(GlobalSettings())
+        context.insert(GlobalSettings())
+        try context.save()
+        #expect(try context.fetch(FetchDescriptor<GlobalSettings>()).count == 2)
+
+        var custom = PacingConfig()
+        custom.commaMultiplier = 2.0
+        PacingSettings.mirrorToGlobalSettings(custom, context: context)
+
+        let records = try context.fetch(FetchDescriptor<GlobalSettings>())
+        #expect(records.count == 1)
+        #expect(records.first?.mirroredPacingConfig == custom)
+    }
+}
+
+@Suite("GlobalSettings uniqueness and live-settings reconciliation (#99)")
+struct GlobalSettingsReconciliationTests {
+    private func freshDefaults() throws -> (defaults: UserDefaults, suite: String) {
+        let suite = "qr-global-settings-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        return (defaults, suite)
+    }
+
+    @Test("unique(in:) creates one record and deletes extras")
+    @MainActor
+    func uniqueEnforcesSingleRecord() throws {
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
+        let context = container.mainContext
+
+        _ = GlobalSettings.unique(in: context)
+        #expect(try context.fetch(FetchDescriptor<GlobalSettings>()).count == 1)
+
+        let duplicate = GlobalSettings()
+        duplicate.defaultWPM = 620
+        context.insert(duplicate)
+        try context.save()
+        #expect(try context.fetch(FetchDescriptor<GlobalSettings>()).count == 2)
+
+        let winner = GlobalSettings.unique(in: context)
+        let records = try context.fetch(FetchDescriptor<GlobalSettings>())
+        #expect(records.count == 1)
+        #expect(records.first?.id == winner.id)
+        // The customized duplicate must not be dropped on collapse.
+        #expect(winner.defaultWPM == 620)
+    }
+
+    @Test("Inbound GlobalSettings values land in live UserDefaults")
+    @MainActor
+    func inboundRecordLandsInLiveSettings() throws {
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
+        let context = container.mainContext
+        let (defaults, suite) = try freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var pacing = PacingConfig()
+        pacing.sentenceEndMultiplier = 3.25
+        pacing.paragraphBlankBeatMs = 400
+
+        let record = GlobalSettings()
+        record.defaultWPM = 620
+        record.perBookSpeedMemory = false
+        record.chunkSize = 3
+        record.previewTrailLength = 2
+        record.orpColorHex = "#0A84FF"
+        record.smartPacing = false
+        record.rampIn = false
+        record.pauseAtChapterEnd = true
+        record.titleCardDuration = 2.0
+        record.defaultModeRaw = "teleprompter"
+        record.paginationRaw = "scroll"
+        record.keepScreenAwake = false
+        record.sessionRecap = false
+        record.finishedThreshold = 0.95
+        record.duplicateBehaviorRaw = "replace"
+        record.iCloudEnabled = true
+        record.pacingConfigJSON = PacingSettings.encode(pacing)
+        context.insert(record)
+        try context.save()
+
+        GlobalSettings.reconcileLiveSettings(in: context, defaults: defaults)
+
+        #expect(defaults.object(forKey: SettingsKeys.defaultWPM) as? NSNumber == NSNumber(value: 620))
+        #expect(defaults.object(forKey: SettingsKeys.perBookSpeedMemory) as? NSNumber == NSNumber(value: false))
+        #expect(defaults.object(forKey: SettingsKeys.chunkSize) as? NSNumber == NSNumber(value: 3))
+        #expect(defaults.object(forKey: SettingsKeys.previewTrailLength) as? NSNumber == NSNumber(value: 2))
+        #expect(defaults.string(forKey: SettingsKeys.orpColorHex) == "#0A84FF")
+        #expect(defaults.object(forKey: SettingsKeys.pauseAtChapterEnd) as? NSNumber == NSNumber(value: true))
+        #expect(defaults.object(forKey: SettingsKeys.titleCardDuration) as? NSNumber == NSNumber(value: 2.0))
+        #expect(defaults.string(forKey: SettingsKeys.defaultReadingMode) == "teleprompter")
+        #expect(defaults.string(forKey: SettingsKeys.paginationMode) == "scroll")
+        #expect(defaults.object(forKey: SettingsKeys.keepScreenAwake) as? NSNumber == NSNumber(value: false))
+        #expect(defaults.object(forKey: SettingsKeys.sessionRecap) as? NSNumber == NSNumber(value: false))
+        #expect(defaults.object(forKey: SettingsKeys.finishedThreshold) as? NSNumber == NSNumber(value: 0.95))
+        #expect(defaults.string(forKey: SettingsKeys.duplicateBehavior) == "replace")
+        #expect(defaults.object(forKey: SettingsKeys.iCloudEnabled) as? NSNumber == NSNumber(value: true))
+        #expect(PacingSettings.globalConfig(defaults: defaults) == PacingSettings.sanitized(pacing))
+        #expect(try context.fetch(FetchDescriptor<GlobalSettings>()).count == 1)
+    }
+
+    @Test("A populated remote record wins over empty live defaults")
+    @MainActor
+    func populatedRecordWinsOverUnsetDefaults() throws {
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
+        let context = container.mainContext
+        let (defaults, suite) = try freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let record = GlobalSettings()
+        record.defaultWPM = 510
+        record.defaultModeRaw = "fullPage"
+        context.insert(record)
+        try context.save()
+
+        GlobalSettings.reconcileLiveSettings(in: context, defaults: defaults)
+
+        #expect(defaults.object(forKey: SettingsKeys.defaultWPM) as? NSNumber == NSNumber(value: 510))
+        #expect(defaults.string(forKey: SettingsKeys.defaultReadingMode) == "fullPage")
+        // iCloud default stays off (#100); inbound copies the record, it does not flip the default.
+        #expect(defaults.bool(forKey: SettingsKeys.iCloudEnabled) == false)
+    }
+
+    @Test("Upgrade seeds a never-mirrored record from live UserDefaults")
+    @MainActor
+    func upgradeSeedsUnmirroredRecordFromLiveSettings() throws {
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
+        let context = container.mainContext
+        let (defaults, suite) = try freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set(600, forKey: SettingsKeys.defaultWPM)
+        defaults.set("replace", forKey: SettingsKeys.duplicateBehavior)
+        context.insert(GlobalSettings())
+        try context.save()
+
+        GlobalSettings.reconcileLiveSettings(in: context, defaults: defaults)
+
+        #expect(defaults.object(forKey: SettingsKeys.defaultWPM) as? NSNumber == NSNumber(value: 600))
+        #expect(defaults.string(forKey: SettingsKeys.duplicateBehavior) == "replace")
+        let records = try context.fetch(FetchDescriptor<GlobalSettings>())
+        #expect(records.count == 1)
+        #expect(records.first?.defaultWPM == 600)
+        #expect(records.first?.duplicateBehaviorRaw == "replace")
+    }
+
+    @Test("Outbound mirror writes live settings onto the unique record")
+    @MainActor
+    func outboundMirrorWritesLiveSettings() throws {
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
+        let context = container.mainContext
+        let (defaults, suite) = try freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set(580, forKey: SettingsKeys.defaultWPM)
+        defaults.set(2, forKey: SettingsKeys.chunkSize)
+        defaults.set("fullPage", forKey: SettingsKeys.defaultReadingMode)
+        defaults.set(true, forKey: SettingsKeys.iCloudEnabled)
+        var pacing = PacingConfig()
+        pacing.commaMultiplier = 1.75
+        PacingSettings.saveGlobal(pacing, defaults: defaults)
+
+        GlobalSettings.mirrorLiveSettings(from: defaults, in: context)
+
+        let records = try context.fetch(FetchDescriptor<GlobalSettings>())
+        #expect(records.count == 1)
+        #expect(records.first?.defaultWPM == 580)
+        #expect(records.first?.chunkSize == 2)
+        #expect(records.first?.defaultModeRaw == "fullPage")
+        #expect(records.first?.iCloudEnabled == true)
+        #expect(records.first?.mirroredPacingConfig == PacingSettings.sanitized(pacing))
+    }
 }
 
 @Suite("Per-book override resolution + themes (§10/§11, #29/#35)")

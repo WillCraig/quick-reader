@@ -5,8 +5,9 @@ import UniformTypeIdentifiers
 
 /// Global Settings (SPEC §11), grouped RSVP / Reading / Appearance /
 /// Library / Data. Controls bind to @AppStorage (UserDefaults, the live
-/// per-device source ReaderView reads); the pacing values additionally
-/// mirror onto the synced GlobalSettings record (§9, see PacingSettings).
+/// per-device source ReaderView reads). Matching fields mirror onto the
+/// unique synced GlobalSettings record (§9, see PacingSettings); inbound
+/// CloudKit values are copied back into those keys on appear (#99).
 /// Every setting takes effect live — no restart (§11).
 struct SettingsView: View {
     @Environment(\.modelContext) private var modelContext
@@ -85,44 +86,33 @@ struct SettingsView: View {
         } message: {
             Text(dataAlertMessage)
         }
-        // Toggle edits here (vs. the Advanced sheet's sliders) also mirror
-        // to the synced GlobalSettings record (§9/§23).
-        .onChange(of: smartPacing) { _, _ in syncPacingMirror() }
-        .onChange(of: rampIn) { _, _ in syncPacingMirror() }
-        .onChange(of: iCloudEnabled) { _, _ in syncICloudGateMirror() }
-        .onChange(of: defaultReadingMode) { _, _ in syncReadingPreferencesMirror() }
-        .onChange(of: paginationMode) { _, _ in syncReadingPreferencesMirror() }
-        .onChange(of: duplicateBehavior) { _, _ in syncReadingPreferencesMirror() }
+        // Live @AppStorage edits mirror onto the unique GlobalSettings
+        // record so CloudKit has the same values (#99).
+        .onChange(of: defaultWPM) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: perBookSpeedMemory) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: chunkSize) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: previewTrailLength) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: orpColorHex) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: smartPacing) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: rampIn) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: pauseAtChapterEnd) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: titleCardDuration) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: defaultReadingMode) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: paginationMode) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: keepScreenAwake) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: sessionRecap) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: iCloudEnabled) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: finishedThreshold) { _, _ in syncLiveSettingsMirror() }
+        .onChange(of: duplicateBehavior) { _, _ in syncLiveSettingsMirror() }
         .task {
+            GlobalSettings.reconcileLiveSettings(in: modelContext)
             refreshStorageUsed()
             importedFontNames = ImportedFontStore.availablePostScriptNames()
         }
     }
 
-    private func syncPacingMirror() {
-        PacingSettings.mirrorToGlobalSettings(PacingSettings.globalConfig(), context: modelContext)
-    }
-
-    private func syncICloudGateMirror() {
-        let existing = (try? modelContext.fetch(FetchDescriptor<GlobalSettings>()))?.first
-        let record = existing ?? GlobalSettings()
-        if existing == nil { modelContext.insert(record) }
-        record.iCloudEnabled = iCloudEnabled
-        modelContext.saveOrLog("mirror iCloud gate to GlobalSettings")
-    }
-
-    /// Mirrors the live @AppStorage reading/library preferences onto the
-    /// synced GlobalSettings record (§9), following the iCloud-gate
-    /// pattern above. @AppStorage stays the live per-device source;
-    /// inbound record → key reconciliation is #99.
-    private func syncReadingPreferencesMirror() {
-        let existing = (try? modelContext.fetch(FetchDescriptor<GlobalSettings>()))?.first
-        let record = existing ?? GlobalSettings()
-        if existing == nil { modelContext.insert(record) }
-        record.defaultModeRaw = defaultReadingMode
-        record.paginationRaw = paginationMode
-        record.duplicateBehaviorRaw = duplicateBehavior
-        modelContext.saveOrLog("mirror reading preferences to GlobalSettings")
+    private func syncLiveSettingsMirror() {
+        GlobalSettings.mirrorLiveSettings(in: modelContext)
     }
 
     // MARK: Data helpers (§11 Data, #35)
@@ -591,7 +581,7 @@ struct AdvancedPacingView: View {
 
     private func persist(_ config: PacingConfig) {
         PacingSettings.saveGlobal(config)
-        PacingSettings.mirrorToGlobalSettings(config, context: modelContext)
+        GlobalSettings.mirrorLiveSettings(in: modelContext)
         lastPersisted = config
     }
 }
