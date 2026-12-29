@@ -1234,4 +1234,124 @@ final class PdfIngestionTests: XCTestCase {
         XCTAssertEqual(emptyIndex.search("anything"), [])
         XCTAssertEqual(emptyIndex.rankedSearch("anything"), [])
     }
+
+    // MARK: - Token flush semantics (#123)
+
+    /// Pins the token stream `flushToken` emits: text, original-text
+    /// offsets (#137), paragraph-start flags, last-token paragraph-end
+    /// class, contextual `etc.` (#136), and heading match after
+    /// `ExtractedLine.normalize`. A linear rewrite of the flush must
+    /// keep every one of these values.
+    func testTokenFlushKeepsTextOffsetsParagraphStartsAndHeadings() throws {
+        let data = try makePDF(pages: [[
+            .init(text: "Placeholder page so PDFKit opens a document.", x: 72, y: 700),
+            .init(text: "Second line keeps the page classified as text.", x: 72, y: 680),
+            .init(text: "Third line fills the density gate for this fixture.", x: 72, y: 660),
+        ]])
+        let document = try XCTUnwrap(PDFDocument(data: data))
+        let classification = PdfClassification(
+            path: .reflow,
+            pageCount: 1,
+            averageCharactersPerPage: 120,
+            fractionOfPagesWithText: 1,
+            reason: "test")
+
+        func extracted(_ text: String, y: CGFloat, italic: Bool = false, bold: Bool = false) -> ExtractedLine {
+            ExtractedLine(
+                text: text,
+                bounds: CGRect(x: 72, y: y, width: 400, height: 12),
+                pageRect: CGRect(x: 0, y: 0, width: 612, height: 792),
+                pageIndex: 0,
+                isBold: bold,
+                isItalic: italic,
+                hasReliableBounds: true)
+        }
+
+        // Leading/trailing whitespace on the first line: paragraph start
+        // is the first non-whitespace token, and the last token of the
+        // paragraph is still `.paragraphEnd` after trailing spaces.
+        // Line gap 700→680 stays inside the paragraph; 680→640 breaks.
+        let result = PdfIngestor.buildResult(
+            document: document,
+            classification: classification,
+            orderedPages: [[
+                extracted("  Hello world.  ", y: 700, italic: true),
+                extracted("Next line here.", y: 680),
+                extracted("Fresh paragraph starts.", y: 640, bold: true),
+                extracted("We bought apples, etc. She cooked.", y: 600),
+            ]],
+            isOCR: false,
+            ocrPageConfidences: [])
+
+        XCTAssertEqual(
+            result.tokens.map(\.text),
+            ["Hello", "world.", "Next", "line", "here.",
+             "Fresh", "paragraph", "starts.",
+             "We", "bought", "apples,", "etc.", "She", "cooked."])
+
+        // Paragraph 1 original text: "  Hello world.  \nNext line here."
+        // Hello/world. keep their leading-space offsets; Next starts
+        // after the original newline.
+        XCTAssertEqual(
+            result.tokens.map(\.characterOffset),
+            [2, 8, 17, 22, 27,
+             34, 40, 50,
+             59, 62, 69, 77, 82, 86])
+
+        XCTAssertEqual(
+            result.tokens.map(\.isParagraphStart),
+            [true, false, false, false, false,
+             true, false, false,
+             true, false, false, false, false, false])
+
+        XCTAssertEqual(result.tokens[0].isItalic, true)
+        XCTAssertEqual(result.tokens[1].isItalic, true)
+        XCTAssertEqual(result.tokens[2].isItalic, false)
+        XCTAssertEqual(result.tokens[5].isBold, true)
+        XCTAssertEqual(result.tokens[7].isBold, true)
+        XCTAssertEqual(result.tokens[8].isBold, false)
+
+        XCTAssertEqual(result.tokens[1].punctuationClass, .sentenceEnd)
+        XCTAssertEqual(result.tokens[4].punctuationClass, .paragraphEnd)
+        XCTAssertEqual(result.tokens[7].punctuationClass, .paragraphEnd)
+        XCTAssertEqual(result.tokens[10].punctuationClass, .comma)
+        // Contextual abbreviation: `etc.` before capital `She`.
+        XCTAssertEqual(result.tokens[11].punctuationClass, .sentenceEnd)
+        XCTAssertEqual(result.tokens[13].punctuationClass, .paragraphEnd)
+        XCTAssertTrue(result.tokens.allSatisfy { !$0.isHeading })
+
+        // Heading match uses normalize: extra spaces + case still hit
+        // the outline title "Alpha Opening".
+        let outlined = try XCTUnwrap(PDFDocument(data: makeOutlinedPDF()))
+        let headingResult = PdfIngestor.buildResult(
+            document: outlined,
+            classification: PdfClassification(
+                path: .reflow,
+                pageCount: 4,
+                averageCharactersPerPage: 120,
+                fractionOfPagesWithText: 1,
+                reason: "test"),
+            orderedPages: [
+                [extracted("Preface words stay untitled here today.", y: 700)],
+                [extracted("  ALPHA   OPENING  ", y: 716),
+                 extracted("Alpha chapter body sentence one stands here today.", y: 650)],
+                [extracted("Alpha Detail", y: 716),
+                 extracted("Detail body words continue the handmade story onward.", y: 650)],
+                [extracted("Beta Closing", y: 716),
+                 extracted("Beta closing words finish the handmade book here today.", y: 650)],
+            ],
+            isOCR: false,
+            ocrPageConfidences: [])
+
+        let alphaHeading = headingResult.tokens(inChapter: 1).prefix(2)
+        XCTAssertEqual(Array(alphaHeading).map(\.text), ["ALPHA", "OPENING"])
+        XCTAssertTrue(alphaHeading.allSatisfy(\.isHeading))
+        XCTAssertEqual(alphaHeading.first?.isParagraphStart, true)
+        XCTAssertEqual(
+            headingResult.tokens(inChapter: 1).first { $0.text == "Alpha" }?.isHeading,
+            false)
+        XCTAssertEqual(
+            headingResult.tokens(inChapter: 1).first { $0.text == "Alpha" }?.isParagraphStart,
+            true)
+    }
 }
