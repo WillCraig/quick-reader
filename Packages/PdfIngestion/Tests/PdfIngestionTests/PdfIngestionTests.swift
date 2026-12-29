@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreText
 import EpubKit
 import PDFKit
+import Vision
 @testable import PdfIngestion
 import RsvpEngine
 
@@ -943,36 +944,44 @@ final class PdfIngestionTests: XCTestCase {
         return ctx.makeImage()
     }
 
-    func testOCRRecognizesKnownWord() async throws {
-        guard let image = makeTextImage(text: "Hello OCR world") else {
-            throw XCTSkip("Could not create test image")
+    /// Skip only when this host cannot run Vision at all. A successful
+    /// probe means later OCR throws and assertion failures must fail.
+    func skipUnlessVisionOCRAvailable() throws {
+        guard let image = makeTextImage(text: "Vision probe", width: 400, height: 120) else {
+            throw XCTSkip("Could not create Vision probe image")
         }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
         do {
-            let result = try await PdfIngestor.ocr(pageImage: image)
-            let lowered = result.text.lowercased()
-            XCTAssertTrue(lowered.contains("hello"), "OCR text was: \(result.text)")
-            XCTAssertGreaterThan(result.meanConfidence, 0.5)
+            try handler.perform([request])
         } catch {
-            // Vision can be unavailable/flaky in headless test hosts;
-            // a skip is honest, a silent pass would not be.
             throw XCTSkip("Vision OCR unavailable in this environment: \(error)")
         }
     }
 
+    func testOCRRecognizesKnownWord() async throws {
+        guard let image = makeTextImage(text: "Hello OCR world") else {
+            throw XCTSkip("Could not create test image")
+        }
+        try skipUnlessVisionOCRAvailable()
+        let result = try await PdfIngestor.ocr(pageImage: image)
+        let lowered = result.text.lowercased()
+        XCTAssertTrue(lowered.contains("hello"), "OCR text was: \(result.text)")
+        XCTAssertGreaterThan(result.meanConfidence, 0.5)
+    }
+
     func testMakeReadableOnBlankScannedPDFYieldsOCRBadgedEmptyResult() async throws {
         let data = try makePDF(pages: [[], []])
-        do {
-            let result = try await PdfIngestor.makeReadable(
-                pdf: data, options: PdfOCROptions(renderScale: 2))
-            XCTAssertTrue(result.isOCR)
-            XCTAssertEqual(result.ocrPageConfidences.count, 2)
-            XCTAssertTrue(result.tokens.isEmpty)
-            XCTAssertTrue(
-                result.bookSheetDescription.hasPrefix("OCR"),
-                result.bookSheetDescription)
-        } catch {
-            throw XCTSkip("Vision OCR unavailable in this environment: \(error)")
-        }
+        try skipUnlessVisionOCRAvailable()
+        let result = try await PdfIngestor.makeReadable(
+            pdf: data, options: PdfOCROptions(renderScale: 2))
+        XCTAssertTrue(result.isOCR)
+        XCTAssertEqual(result.ocrPageConfidences.count, 2)
+        XCTAssertTrue(result.tokens.isEmpty)
+        XCTAssertTrue(
+            result.bookSheetDescription.hasPrefix("OCR"),
+            result.bookSheetDescription)
     }
 
     // MARK: - Scanned fixture 5 OCR quality (issue #43, SPEC §13/§17.7)
@@ -1029,13 +1038,9 @@ final class PdfIngestionTests: XCTestCase {
         XCTAssertEqual([png[0], png[1]], [0x89, 0x50], "PNG magic bytes")
 
         // Manual OCR: badged Path-A stream with per-page confidences.
-        let result: PdfReflowResult
-        do {
-            result = try await PdfIngestor.makeReadable(
-                pdf: data, options: PdfOCROptions(renderScale: 3))
-        } catch {
-            throw XCTSkip("Vision OCR unavailable in this environment: \(error)")
-        }
+        try skipUnlessVisionOCRAvailable()
+        let result = try await PdfIngestor.makeReadable(
+            pdf: data, options: PdfOCROptions(renderScale: 3))
         XCTAssertTrue(result.isOCR)
         XCTAssertEqual(result.ocrPageConfidences.count, classification.pageCount)
         XCTAssertTrue(

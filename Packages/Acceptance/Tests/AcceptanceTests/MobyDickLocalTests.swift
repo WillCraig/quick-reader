@@ -45,9 +45,16 @@ final class MobyDickLocalTests: XCTestCase {
             book.chapters.map(\.title).contains { $0.lowercased().contains("license") })
 
         // TOC indices land on the logical chapters.
-        let loomings = book.toc.first { $0.title.contains("Loomings") }
-        XCTAssertNotNil(loomings?.chapterIndex)
-        XCTAssertEqual(book.chapters[loomings!.chapterIndex!].title, loomings!.title)
+        let loomings = try XCTUnwrap(
+            book.toc.first { $0.title.contains("Loomings") },
+            "expected CHAPTER 1. Loomings. in TOC")
+        let chapterIndex = try XCTUnwrap(
+            loomings.chapterIndex,
+            "Loomings TOC entry must carry a chapterIndex")
+        let chapter = try XCTUnwrap(
+            book.chapters.indices.contains(chapterIndex) ? book.chapters[chapterIndex] : nil,
+            "Loomings chapterIndex \(chapterIndex) is outside 0..<\(book.chapters.count)")
+        XCTAssertEqual(chapter.title, loomings.title)
 
         XCTAssertLessThan(elapsed, 20.0, "parse took \(elapsed)s (debug budget guard)")
     }

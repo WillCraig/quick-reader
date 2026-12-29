@@ -6,8 +6,9 @@ import XCTest
 /// measurements of the engine-level work behind "cold launch -> last
 /// word on screen" — explicitly NOT iPad measurements (the device leg
 /// is manual; see ACCEPTANCE.md). The §14 target is <300 ms on device;
-/// here the hard asserts are generous CI guards and the measured values
-/// are printed for the record, labelled as proxies.
+/// the cold-decode hard assert is a documented 2000 ms debug-Mac guard.
+/// The 10k pacing loop has no §14 target, so its timing is printed only
+/// and the test asserts the functional pacing totals.
 final class PerfHarnessTests: XCTestCase {
 
     /// Deterministic stream: chapters 0-7 hold 6,000 tokens each and
@@ -73,9 +74,9 @@ final class PerfHarnessTests: XCTestCase {
         let elapsedMs = Date().timeIntervalSince(start) * 1_000
 
         print("[Acceptance perf] 10000-word pacing loop: "
-            + String(format: "%.2f", elapsedMs) + " ms, total \(totalMs) ms")
+            + String(format: "%.2f", elapsedMs) + " ms, total \(totalMs) ms"
+            + " — timing is informational; no §14 target")
         XCTAssertEqual(totalMs, 2_000_000, accuracy: 1e-6)
         XCTAssertEqual(pacer.sessionIndex, 10_000)
-        XCTAssertLessThan(elapsedMs, 1_000)
     }
 }
