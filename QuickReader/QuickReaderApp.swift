@@ -106,6 +106,19 @@ enum LaunchResumeBook {
 }
 
 enum RootWindowRouting {
+    /// State flags after "Open in Quick Reader" hands us a file. Setting
+    /// `stripShowsLibrary` too makes strip routing mount LibraryView so
+    /// the queued import is visible instead of staying behind the strip
+    /// reader/placeholder (#245).
+    struct FileOpenFlags: Equatable {
+        var returnedToLibrary: Bool
+        var stripShowsLibrary: Bool
+    }
+
+    static func fileOpenFlags() -> FileOpenFlags {
+        FileOpenFlags(returnedToLibrary: true, stripShowsLibrary: true)
+    }
+
     static func destination(
         windowHeight: CGFloat,
         returnedToLibrary: Bool,
@@ -307,7 +320,9 @@ private struct RootView: View {
             // --- End Resume Widget (#17) delimited block ---
             guard ImportRouteURLs.isBookURL(url) else { return }
             pendingIncomingURLs.append(url)
-            returnedToLibrary = true
+            let flags = RootWindowRouting.fileOpenFlags()
+            returnedToLibrary = flags.returnedToLibrary
+            stripShowsLibrary = flags.stripShowsLibrary
         }
         // --- Resume Widget (#17) delimited: expire the one-shot resume
         // request shortly after a tap (ReaderView also consumes its
