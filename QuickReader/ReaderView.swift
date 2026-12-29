@@ -108,6 +108,8 @@ struct ReaderView: View {
     @State private var loadError: String?
 
     @State private var position: BookPosition
+    /// Path B scanned-PDF page (#237). Restored on open; page turns persist it.
+    @State private var pdfPageIndex = 0
     @State private var mode: ReaderMode
     @State private var isPlaying = false
     @State private var pushToReadController = PushToReadController()
@@ -181,6 +183,10 @@ struct ReaderView: View {
         _resumePositionOverride = State(initialValue: resumePosition)
         // --- End Resume Widget (#17) delimited block ---
         _position = State(initialValue: resumePosition ?? book.bookPosition)
+        _pdfPageIndex = State(initialValue: PdfPagePositionPolicy.clamped(
+            pageIndex: book.position?.pdfPageIndex ?? PdfPagePositionPolicy.defaultPageIndex,
+            pageCount: book.pdfPageCount
+        ))
         // §11 default mode applies until a "last mode" exists; after any
         // session the §3 resume rule (last mode) takes precedence — once.
         let storedMode = UserDefaults.standard.string(forKey: SettingsKeys.lastReaderMode)
@@ -388,22 +394,33 @@ struct ReaderView: View {
                 }
                 .frame(maxHeight: .infinity)
             } else if book.isPdfPageMode {
-                PdfPagePane(
-                    book: book,
-                    isMakingReadable: $isMakingReadable,
-                    ocrError: PdfPageModeLoadErrorPolicy.paneMessage(
-                        loadError: loadError,
-                        isPdfPageMode: book.isPdfPageMode
-                    )
-                ) {
-                    Task { await makeReadable() }
-                }
-                .frame(maxHeight: .infinity)
+                pdfPageModePane
             } else if !loaded {
                 ProgressView("Opening book…").frame(maxHeight: .infinity)
             } else {
                 readerLoadedPane(isStripShape: isStripShape)
             }
+        }
+    }
+
+    /// Path B pane waits until `loadBook` restores the saved page (#237).
+    @ViewBuilder
+    private var pdfPageModePane: some View {
+        if loaded {
+            PdfPagePane(
+                book: book,
+                pageIndex: $pdfPageIndex,
+                isMakingReadable: $isMakingReadable,
+                ocrError: PdfPageModeLoadErrorPolicy.paneMessage(
+                    loadError: loadError,
+                    isPdfPageMode: book.isPdfPageMode
+                )
+            ) {
+                Task { await makeReadable() }
+            }
+            .frame(maxHeight: .infinity)
+        } else {
+            ProgressView("Opening book…").frame(maxHeight: .infinity)
         }
     }
 
@@ -530,6 +547,9 @@ struct ReaderView: View {
                     // sync while the reader was inactive (#113).
                     applyLivePacingRefresh()
                 }
+            }
+            .onChange(of: pdfPageIndex) { _, _ in
+                persistPdfPageIfNeeded()
             }
     }
 
@@ -1039,6 +1059,10 @@ struct ReaderView: View {
         returnedToLibrary = false
         pacer = SessionPacer(wpm: effectiveInitialWPM, config: pacingConfig)
         if book.isPdfPageMode {
+            pdfPageIndex = PdfPagePositionStore.restoredPageIndex(
+                book: book,
+                fileStore: positionFileWriter.store
+            )
             loaded = true
             return
         }
@@ -1473,12 +1497,33 @@ struct ReaderView: View {
 
     // MARK: - Persistence (§4.6, §9)
 
+    private func persistPdfPageIfNeeded() {
+        guard book.isPdfPageMode, loaded else { return }
+        try? PdfPagePositionStore.save(
+            book: book,
+            pageIndex: pdfPageIndex,
+            context: modelContext,
+            fileStore: positionFileWriter.store,
+            sessionSeconds: playingSeconds
+        )
+        lastBookID = book.id.uuidString
+    }
+
     private func savePosition() {
         guard loaded || !chapters.isEmpty else { return }
+        if book.isPdfPageMode {
+            persistPdfPageIfNeeded()
+        }
         let record = book.position ?? PositionRecord(chapterIndex: 0, tokenIndex: 0)
         if book.position == nil { book.position = record }
         record.chapterIndex = position.chapterIndex
         record.tokenIndex = position.tokenIndex
+        if book.isPdfPageMode {
+            record.pdfPageIndex = PdfPagePositionPolicy.clamped(
+                pageIndex: pdfPageIndex,
+                pageCount: book.pdfPageCount
+            )
+        }
         record.updatedAt = Date()
         record.lastSessionSeconds = playingSeconds
         book.lastReadAt = Date()
@@ -1549,7 +1594,13 @@ struct ReaderView: View {
         positionFileWriter.schedule(
             bookID: book.id,
             position: position,
-            sessionSeconds: playingSeconds
+            sessionSeconds: playingSeconds,
+            pdfPageIndex: book.isPdfPageMode
+                ? PdfPagePositionPolicy.clamped(
+                    pageIndex: pdfPageIndex,
+                    pageCount: book.pdfPageCount
+                )
+                : nil
         )
         if flush { positionFileWriter.flush() }
     }
@@ -1642,13 +1693,13 @@ enum PdfPageModeLoadErrorPolicy {
 
 struct PdfPagePane: View {
     let book: Book
+    @Binding var pageIndex: Int
     @Binding var isMakingReadable: Bool
     /// ReaderView `loadError` from a failed Make readable / OCR pass (#111).
     /// Distinct from this pane's own page-render `loadError` (#110).
     var ocrError: String? = nil
     var onMakeReadable: () -> Void
 
-    @State private var pageIndex = 0
     @State private var pageImage: UIImage?
     @State private var loadError: String?
     @State private var loadRequestID = 0

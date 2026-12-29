@@ -199,7 +199,10 @@ reason `nearerWinsFurtherNewerButSessionUnder30Seconds` for (c′), pinned by
 `PositionFileStore` (`QuickReader/Sync/PositionFileStore.swift`, Foundation
 only) writes one tiny JSON per book
 (`position-<bookID>.json` in Application Support/QuickReader/Positions):
-`bookID, chapterIndex, tokenIndex, updatedAt, sessionSeconds`.
+`bookID, chapterIndex, tokenIndex, updatedAt, sessionSeconds`, plus an
+optional `pdfPageIndex` for Path B scanned PDFs (#237). `(chapterIndex,
+tokenIndex)` stays the OCR/text resume cursor; the page is not stored in
+`tokenIndex`.
 
 - **Atomic:** write a unique temp file in the same directory → `fdatasync`
   (`FileHandle.synchronize()`) → rename over the destination
@@ -232,6 +235,12 @@ the F brief:
    `Collection.books`. Callers use `?? []` — minimal fixes landed in
    `BookSheetView` (4 lines) and one line of the existing smoke test.
    Workstream E: expect `book.chapters` etc. to be optional arrays.
+3. **`PositionRecord.pdfPageIndex`** (#237): additive `Int` defaulting to
+   `0`. SwiftData lightweight-migrates existing stores; CloudKit treats
+   the new defaulted field as additive. Path B restore reads this field
+   (and the crash-safe file's optional `pdfPageIndex`) and clamps to
+   `Book.pdfPageCount`. Text/OCR resume still uses `(chapterIndex,
+   tokenIndex)`.
 
 `@Attribute(.externalStorage)` on `Book.coverData` was **kept**: large
 binaries are what external storage is for, and covers are regenerable from
