@@ -530,6 +530,96 @@ struct FullPageBlockTests {
         let range = try #require(content.characterRange(ofToken: 5))
         #expect(content.tokenIndex(forCharacterOffset: range.lowerBound) == 5)
     }
+
+    private func kindName(_ block: ContentBlock) -> String {
+        switch block.kind {
+        case .heading: return "heading"
+        case .paragraph: return "paragraph"
+        case .verse: return "verse"
+        case .image: return "image"
+        case .table: return "table"
+        }
+    }
+
+    @Test("Image and table markers inside a verse range still appear (#119)")
+    func insertionsInsideVerseRange() throws {
+        // Tokens 0-1 prose, 2-6 verse, 7-8 prose. Image at 4 and table at
+        // 5 sit strictly inside the verse token span, which the builder
+        // consumes in one jump.
+        let chapter = (0..<9).map { token("w\($0)", $0, paragraphStart: $0 == 0 || $0 == 7) }
+        let image = TokenCacheFile.ImagePlacementData(
+            chapterIndex: 0, tokenIndex: 4, href: "inside.png", altText: "Inside verse", data: nil)
+        let table = TokenCacheFile.TableMarker(
+            chapterIndex: 0, tokenIndex: 5, rows: [["V"]], caption: "Inside")
+        let verse = TokenCacheFile.VerseBlockData(
+            chapterIndex: 0, startTokenIndex: 2, kind: "verse",
+            lines: [.init(start: 2, end: 4), .init(start: 4, end: 6)])
+        let blocks = FullPageContent.build(
+            chapterTokens: chapter, footnotes: [], tableMarkers: [table], chapterIndex: 0,
+            imagePlacements: [image], verseBlocks: [verse]).blocks
+        let kinds = blocks.map(kindName)
+
+        #expect(kinds.contains("image"), "image inside verse range was dropped: \(kinds)")
+        #expect(kinds.contains("table"), "table inside verse range was dropped: \(kinds)")
+        let imageIdx = try #require(kinds.firstIndex(of: "image"))
+        let tableIdx = try #require(kinds.firstIndex(of: "table"))
+        let verseIdx = try #require(kinds.firstIndex(of: "verse"))
+        #expect(blocks[imageIdx].tokenRange == 4..<4)
+        #expect(blocks[tableIdx].tokenRange == 5..<5)
+        // Verse stays one block; interior insertions attach after it and
+        // before the following prose, in token order.
+        #expect(verseIdx < imageIdx)
+        #expect(imageIdx < tableIdx)
+        let trailingParagraph = try #require(blocks.lastIndex { kindName($0) == "paragraph" && $0.tokenRange.lowerBound >= 6 })
+        #expect(tableIdx < trailingParagraph)
+    }
+
+    @Test("Code-block interior insertions still appear, including at chapter end (#119)")
+    func insertionsInsideCodeAtChapterEnd() throws {
+        let chapter = (0..<5).map { token("c\($0)", $0, paragraphStart: $0 == 0) }
+        let image = TokenCacheFile.ImagePlacementData(
+            chapterIndex: 0, tokenIndex: 3, href: "code.png", altText: "Inside code", data: nil)
+        let verse = TokenCacheFile.VerseBlockData(
+            chapterIndex: 0, startTokenIndex: 1, kind: "code",
+            lines: [.init(start: 1, end: 3), .init(start: 3, end: 5)])
+        let blocks = FullPageContent.build(
+            chapterTokens: chapter, footnotes: [], tableMarkers: [], chapterIndex: 0,
+            imagePlacements: [image], verseBlocks: [verse]).blocks
+        let kinds = blocks.map(kindName)
+        #expect(kinds.contains("image"), "image inside trailing code block was dropped: \(kinds)")
+        #expect(kinds.contains("verse"))
+        let imageIdx = try #require(kinds.firstIndex(of: "image"))
+        if case .image(let placement) = blocks[imageIdx].kind {
+            #expect(placement.href == "code.png")
+        } else {
+            Issue.record("expected image block")
+        }
+    }
+
+    @Test("Insertions stay in token order across prose, verse, and chapter end (#119)")
+    func insertionOrder() throws {
+        let chapter = (0..<8).map { token("w\($0)", $0, paragraphStart: $0 == 0 || $0 == 6) }
+        let images = [
+            TokenCacheFile.ImagePlacementData(chapterIndex: 0, tokenIndex: 1, href: "a.png", altText: "A", data: nil),
+            TokenCacheFile.ImagePlacementData(chapterIndex: 0, tokenIndex: 4, href: "b.png", altText: "B", data: nil),
+            TokenCacheFile.ImagePlacementData(chapterIndex: 0, tokenIndex: 8, href: "c.png", altText: "C", data: nil),
+        ]
+        let verse = TokenCacheFile.VerseBlockData(
+            chapterIndex: 0, startTokenIndex: 2, kind: "verse",
+            lines: [.init(start: 2, end: 4), .init(start: 4, end: 6)])
+        let blocks = FullPageContent.build(
+            chapterTokens: chapter, footnotes: [], tableMarkers: [], chapterIndex: 0,
+            imagePlacements: images, verseBlocks: [verse]).blocks
+        let hrefs = blocks.compactMap { block -> String? in
+            if case .image(let placement) = block.kind { return placement.href }
+            return nil
+        }
+        #expect(hrefs == ["a.png", "b.png", "c.png"])
+        let kinds = blocks.map(kindName)
+        let a = try #require(kinds.firstIndex(of: "image"))
+        let verseIdx = try #require(kinds.firstIndex(of: "verse"))
+        #expect(a < verseIdx)
+    }
 }
 
 @Suite("True pagination: greedy pages + fragmentation (§5, #18)")

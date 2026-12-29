@@ -117,6 +117,10 @@ public enum ContentBlockBuilder {
             insertions[min(max(table.tokenIndex, 0), count), default: []].append(.table(table))
         }
         let insertionIndices = Set(insertions.keys)
+        // Sorted once; flush walks a cursor so each key is visited in
+        // order without re-sorting on every block boundary (#119).
+        let sortedInsertionKeys = insertionIndices.sorted()
+        var nextInsertion = 0
 
         // Validated verse blocks by start token (lines clamped/dropped).
         var verseByStart: [Int: TokenCacheFile.VerseBlockData] = [:]
@@ -136,11 +140,13 @@ public enum ContentBlockBuilder {
 
         var blocks: [ContentBlock] = []
         func flushInsertions(upTo index: Int) {
-            for key in insertionIndices.sorted() where key <= index {
+            while nextInsertion < sortedInsertionKeys.count,
+                  sortedInsertionKeys[nextInsertion] <= index {
+                let key = sortedInsertionKeys[nextInsertion]
                 for kind in insertions[key, default: []] {
                     blocks.append(ContentBlock(kind: kind, tokenRange: key..<key))
                 }
-                insertions[key] = []
+                nextInsertion += 1
             }
         }
 
@@ -150,6 +156,10 @@ public enum ContentBlockBuilder {
             if let verse = verseByStart[i], let end = verseEndByStart[i] {
                 let lines = verse.lines.map { Array(tokens[$0.start..<$0.end]) }
                 blocks.append(ContentBlock(kind: .verse(kind: verse.kind, lines: lines), tokenRange: i..<end))
+                // Verse consumes [i, end) in one jump, so interior keys
+                // are never visited as `i`. Attach those insertions to
+                // the verse by emitting them immediately after it (#119).
+                flushInsertions(upTo: end - 1)
                 i = end
                 continue
             }
