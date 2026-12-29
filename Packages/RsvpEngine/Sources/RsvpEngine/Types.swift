@@ -11,7 +11,12 @@ public enum PunctuationClass: String, Codable, Sendable, CaseIterable {
 }
 
 public struct Token: Codable, Equatable, Sendable {
-    public var text: String
+    public var text: String {
+        didSet {
+            guard text != oldValue else { return }
+            refreshDerivedFlags()
+        }
+    }
     public var chapterIndex: Int
     public var tokenIndex: Int
     /// Offset in `Character` (grapheme-cluster) units from the start of the
@@ -22,6 +27,13 @@ public struct Token: Codable, Equatable, Sendable {
     public var isItalic: Bool
     public var isBold: Bool
     public var punctuationClass: PunctuationClass
+
+    /// Cached at creation (and whenever `text` changes) so pacing can read
+    /// the flags every frame without re-scanning `text` (#126). Not part of
+    /// the Codable contract.
+    private var cachedIsNumberToken: Bool
+    private var cachedIsURLOrEmail: Bool
+    private var cachedIsAllCaps: Bool
 
     public init(
         text: String,
@@ -43,6 +55,9 @@ public struct Token: Codable, Equatable, Sendable {
         self.isItalic = isItalic
         self.isBold = isBold
         self.punctuationClass = punctuationClass
+        self.cachedIsNumberToken = TokenTextClassifier.isNumberToken(text)
+        self.cachedIsURLOrEmail = TokenTextClassifier.isURLOrEmail(text)
+        self.cachedIsAllCaps = TokenTextClassifier.isAllCaps(text)
     }
 
     /// Number of letters/digits in `text` — punctuation (commas, dashes,
@@ -52,14 +67,55 @@ public struct Token: Codable, Equatable, Sendable {
     }
 
     /// Derived by pattern from `text` (no stored field beyond the contract).
-    public var isNumberToken: Bool { TokenTextClassifier.isNumberToken(text) }
+    public var isNumberToken: Bool { cachedIsNumberToken }
 
     /// Derived by pattern from `text` (no stored field beyond the contract).
-    public var isURLOrEmail: Bool { TokenTextClassifier.isURLOrEmail(text) }
+    public var isURLOrEmail: Bool { cachedIsURLOrEmail }
 
     /// True when the token contains 3+ letters and every letter is uppercase
     /// (SPEC §4.3 "All-caps / acronym (3+ caps)").
-    public var isAllCaps: Bool { TokenTextClassifier.isAllCaps(text) }
+    public var isAllCaps: Bool { cachedIsAllCaps }
+
+    private mutating func refreshDerivedFlags() {
+        cachedIsNumberToken = TokenTextClassifier.isNumberToken(text)
+        cachedIsURLOrEmail = TokenTextClassifier.isURLOrEmail(text)
+        cachedIsAllCaps = TokenTextClassifier.isAllCaps(text)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case text, chapterIndex, tokenIndex, characterOffset
+        case isParagraphStart, isHeading, isItalic, isBold, punctuationClass
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let text = try c.decode(String.self, forKey: .text)
+        self.text = text
+        chapterIndex = try c.decode(Int.self, forKey: .chapterIndex)
+        tokenIndex = try c.decode(Int.self, forKey: .tokenIndex)
+        characterOffset = try c.decode(Int.self, forKey: .characterOffset)
+        isParagraphStart = try c.decode(Bool.self, forKey: .isParagraphStart)
+        isHeading = try c.decode(Bool.self, forKey: .isHeading)
+        isItalic = try c.decode(Bool.self, forKey: .isItalic)
+        isBold = try c.decode(Bool.self, forKey: .isBold)
+        punctuationClass = try c.decode(PunctuationClass.self, forKey: .punctuationClass)
+        cachedIsNumberToken = TokenTextClassifier.isNumberToken(text)
+        cachedIsURLOrEmail = TokenTextClassifier.isURLOrEmail(text)
+        cachedIsAllCaps = TokenTextClassifier.isAllCaps(text)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(text, forKey: .text)
+        try c.encode(chapterIndex, forKey: .chapterIndex)
+        try c.encode(tokenIndex, forKey: .tokenIndex)
+        try c.encode(characterOffset, forKey: .characterOffset)
+        try c.encode(isParagraphStart, forKey: .isParagraphStart)
+        try c.encode(isHeading, forKey: .isHeading)
+        try c.encode(isItalic, forKey: .isItalic)
+        try c.encode(isBold, forKey: .isBold)
+        try c.encode(punctuationClass, forKey: .punctuationClass)
+    }
 }
 
 public struct FootnoteRef: Codable, Equatable, Sendable {
