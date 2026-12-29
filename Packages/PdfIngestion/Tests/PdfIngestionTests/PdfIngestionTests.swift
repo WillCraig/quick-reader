@@ -275,6 +275,43 @@ final class PdfIngestionTests: XCTestCase {
         assertSubsequence(["Rightside", "first", "Rightside", "second", "Rightside", "third"], in: words)
     }
 
+    func testTwoColumnMidPageSpanningHeadingStaysInVerticalOrder() throws {
+        let left: [DrawnLine] = [
+            .init(text: "Alpha left first line.", x: 72, y: 720),
+            .init(text: "Bravo left second line.", x: 72, y: 690),
+            .init(text: "Charlie left third line.", x: 72, y: 650),
+            .init(text: "Delta left fourth line.", x: 72, y: 620),
+        ]
+        let right: [DrawnLine] = [
+            .init(text: "Echo right first line.", x: 340, y: 720),
+            .init(text: "Foxtrot right second line.", x: 340, y: 690),
+            .init(text: "Golf right third line.", x: 340, y: 650),
+            .init(text: "Hotel right fourth line.", x: 340, y: 620),
+        ]
+        let spanning = DrawnLine(
+            text: "Wide Middle Spanning Heading Across Both Columns Entire Page",
+            x: 72, y: 670, size: 16
+        )
+        var interleaved: [DrawnLine] = []
+        for index in 0..<4 {
+            interleaved.append(right[index])
+            interleaved.append(left[index])
+            if index == 1 { interleaved.append(spanning) }
+        }
+        let data = try makePDF(pages: [interleaved])
+        let result = try PdfIngestor.reflow(pdf: data)
+        let words = result.tokens.map(\.text)
+        let heading = try XCTUnwrap(words.firstIndex(of: "Wide"), "\(words)")
+        let upperRight = try XCTUnwrap(words.firstIndex(of: "Foxtrot"), "\(words)")
+        let lowerLeft = try XCTUnwrap(words.firstIndex(of: "Charlie"), "\(words)")
+        let lowerRight = try XCTUnwrap(words.firstIndex(of: "Hotel"), "\(words)")
+        // The spanning heading sits between the rows above and below it,
+        // not after the entire left+right columns (#254).
+        XCTAssertGreaterThan(heading, upperRight, "\(words)")
+        XCTAssertLessThan(heading, lowerLeft, "\(words)")
+        XCTAssertLessThan(heading, lowerRight, "\(words)")
+    }
+
     // MARK: - Scanned / Path B
 
     func testBlankPDFClassifiesAsScannedPageMode() throws {

@@ -137,8 +137,10 @@ enum PdfLineExtractor {
 
     /// Lines sorted top-to-bottom; when a wide mid-page gutter exists,
     /// left column first, then right (SPEC §7.2 "columns detected and read
-    /// in order"). Spanning lines (titles etc.) go before the columns if
-    /// they sit above both columns, after them if below.
+    /// in order"). Spanning lines (titles, headings, captions) split the
+    /// page into vertical bands; within each band the left column reads
+    /// before the right column, and spanning lines keep their vertical
+    /// position between bands (#254).
     ///
     /// Simplified gutter heuristic (documented in README): merge the
     /// x-intervals of non-spanning lines (< 62% page width); a gap between
@@ -165,10 +167,27 @@ enum PdfLineExtractor {
         let right = columnLines.filter { $0.centerX >= gutter.midX }.sorted(by: yDesc)
         guard !left.isEmpty, !right.isEmpty else { return lines.sorted(by: yDesc) }
 
-        let columnTop = max(left.first?.maxY ?? 0, right.first?.maxY ?? 0)
-        let topSpanning = spanning.filter { $0.maxY >= columnTop - 1 }.sorted(by: yDesc)
-        let bottomSpanning = spanning.filter { $0.maxY < columnTop - 1 }.sorted(by: yDesc)
-        return topSpanning + left + right + bottomSpanning
+        // Interleave spanning lines with the column bands by vertical
+        // position (#254): lines above a spanning line read left then
+        // right, then the spanning line, then the next band below it.
+        let spanningSorted = spanning.sorted(by: yDesc)
+        var remainingLeft = left
+        var remainingRight = right
+        var ordered: [ExtractedLine] = []
+        ordered.reserveCapacity(lines.count)
+        for separator in spanningSorted {
+            let threshold = separator.centerY
+            let leftBand = remainingLeft.filter { $0.centerY > threshold }
+            let rightBand = remainingRight.filter { $0.centerY > threshold }
+            ordered.append(contentsOf: leftBand)
+            ordered.append(contentsOf: rightBand)
+            remainingLeft.removeAll { $0.centerY > threshold }
+            remainingRight.removeAll { $0.centerY > threshold }
+            ordered.append(separator)
+        }
+        ordered.append(contentsOf: remainingLeft)
+        ordered.append(contentsOf: remainingRight)
+        return ordered
     }
 
     static func detectGutter(in lines: [ExtractedLine]) -> CGRect? {
