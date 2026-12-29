@@ -59,6 +59,19 @@ struct RootWindowRoutingTests {
         #expect(destination == .stripReader)
     }
 
+    @Test("Opening a file in the strip routes to Library so the import is visible (#245)")
+    func stripFileOpenShowsLibrary() {
+        let flags = RootWindowRouting.fileOpenFlags()
+        let destination = RootWindowRouting.destination(
+            windowHeight: stripHeight,
+            returnedToLibrary: flags.returnedToLibrary,
+            stripShowsLibrary: flags.stripShowsLibrary,
+            hasLastBook: true,
+            lastBookIsPdfPageMode: false
+        )
+        #expect(destination == .library)
+    }
+
     @Test("Back to Library from the strip placeholder shows Library")
     func stripBackToLibraryShowsLibrary() {
         let destination = RootWindowRouting.destination(
