@@ -136,14 +136,13 @@ struct ReaderView: View {
     // Session counters live in a reference box, NOT @State: mutating
     // them on every word advance used to invalidate the entire
     // ReaderView body (top bar, mode pane, controls) at playback rate.
-    // They are only read at save/pause/recap boundaries.
-    private final class SessionCounters {
-        var words = 0
-        var playingSeconds: Double = 0
-        var playingSecondsAtLastPeriodicSave: Double = 0
-    }
-    @State private var counters = SessionCounters()
+    // They are only read at save/pause/recap boundaries. RSVP and
+    // Teleprompter share this box (#114).
+    @State private var counters = ReaderSessionCounters()
     private var playingSeconds: Double { counters.playingSeconds }
+    /// Teleprompter owns its own play/pause; this mirrors it so pause
+    /// flushes stats and the 5 s save runs during teleprompter playback (#114).
+    @State private var teleprompterPlaying = false
     /// #117: pending debounced persists for the speed slider/stepper and
     /// pinch font-size ticks. Held in a reference box (like the session
     /// counters) so scheduling a save never invalidates the view body.
@@ -461,6 +460,9 @@ struct ReaderView: View {
                 pushToReadController.reset()
                 wasPlayingBeforeResize = false // #112: no auto-resume after backgrounding
                 if isPlaying { isPlaying = false }
+                // Teleprompter pauses itself on background; clear the mirror
+                // so this save flushes even if the child handler runs later.
+                teleprompterPlaying = false
                 savePosition()
             } else {
                 // Settings may have changed in another scene or via inbound
@@ -502,7 +504,13 @@ struct ReaderView: View {
                     setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: firstVisibleToken))
                 }
             }
-            if new == .teleprompter { teleStartToken = position.tokenIndex }
+            if new == .teleprompter {
+                teleStartToken = position.tokenIndex
+                // RSVP isPlaying must not stay true under Teleprompter:
+                // savePosition only flushes stats when playback is paused.
+                if isPlaying { isPlaying = false }
+            }
+            if old == .teleprompter { teleprompterPlaying = false }
         }
         .onChange(of: showsPeek) { _, peek in
             if peek { wasPlayingBeforeResize = false; isPlaying = false } // #112
@@ -528,7 +536,7 @@ struct ReaderView: View {
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
-                if isPlaying { savePosition() }
+                if isPlaying || teleprompterPlaying { savePosition() }
             }
         }
         .alert("Session recap", isPresented: $showsRecap) {
@@ -665,7 +673,25 @@ struct ReaderView: View {
                     pacingConfig: pacingConfig,
                     // #107: stable book/cache id for the teleprompter's
                     // cheap rebuild signature (changes on rebuild/OCR).
-                    signatureHint: "\(book.id.uuidString)|\(book.tokenCacheFileName ?? "")"
+                    signatureHint: "\(book.id.uuidString)|\(book.tokenCacheFileName ?? "")",
+                    onPlaybackConsumed: { words, seconds in
+                        counters.recordPlayback(words: words, seconds: seconds)
+                        if PositionRestorePolicy.shouldSavePeriodic(
+                            elapsedSinceLastSave: counters.playingSeconds - counters.playingSecondsAtLastPeriodicSave
+                        ) {
+                            counters.playingSecondsAtLastPeriodicSave = counters.playingSeconds
+                            persistPositionToFile(flush: false)
+                        }
+                    },
+                    onPlayingChange: { playing in
+                        teleprompterPlaying = playing
+                        UIApplication.shared.isIdleTimerDisabled = playing && keepScreenAwake
+                        if playing {
+                            statsRecorder.beginSegmentIfNeeded(position: position, at: Date())
+                        } else {
+                            savePosition()
+                        }
+                    }
                 )
                 .id("tele-\(position.chapterIndex)-\(teleStartToken)")
             }
@@ -1148,15 +1174,13 @@ struct ReaderView: View {
         // past the last line exits the block) instead of one word.
         if verseStepEnabled {
             if let next = VerseLineStepper.nextLineStart(after: position.tokenIndex, chapterIndex: position.chapterIndex, in: verseBlocks) {
-                counters.words += max(1, next - position.tokenIndex)
-                counters.playingSeconds += usedDuration
+                counters.recordPlayback(words: max(1, next - position.tokenIndex), seconds: usedDuration)
                 setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: next))
                 return
             }
             if let block = VerseLineStepper.verseBlock(containing: position.tokenIndex, chapterIndex: position.chapterIndex, in: verseBlocks),
                let last = block.lines.last, last.end > position.tokenIndex {
-                counters.words += last.end - position.tokenIndex
-                counters.playingSeconds += usedDuration
+                counters.recordPlayback(words: last.end - position.tokenIndex, seconds: usedDuration)
                 setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: last.end))
                 return
             }
@@ -1179,8 +1203,7 @@ struct ReaderView: View {
         }
         // Actual tokens advanced (a partial chunk at chapter/book end moves
         // fewer than `chunkSize`); never credit words never shown.
-        counters.words += advanced
-        counters.playingSeconds += usedDuration
+        counters.recordPlayback(words: advanced, seconds: usedDuration)
         setPosition(cursor.position)
         // §4.6/§9 periodic save: schedule a batched crash-safe file write
         // every ~5 s of playback so a crash mid-playback loses at most the
@@ -1374,10 +1397,11 @@ struct ReaderView: View {
                 ? .finished : .currentlyReading
         }
         // [stats #32] Record a ReadingSession at real session ends. The 5 s
-        // batched save above only runs while playing, so the !isPlaying
-        // guard keeps this to pause/background/finish boundaries; repeat
-        // calls are no-ops (recorder baselines already advanced).
-        if !isPlaying {
+        // batched save above only runs while playing, so the paused guard
+        // keeps this to pause/background/finish boundaries; repeat calls
+        // are no-ops (recorder baselines already advanced). Teleprompter
+        // playback is tracked separately from RSVP `isPlaying` (#114).
+        if !isPlaying && !teleprompterPlaying {
             _ = statsRecorder.flush(book: book, context: modelContext,
                                     currentWords: wordsThisSession, currentSeconds: playingSeconds,
                                     endPosition: position)
@@ -1415,7 +1439,7 @@ struct ReaderView: View {
             progressFraction: book.progressFraction,
             modeRaw: mode.rawValue
         ), to: ResumeSnapshotStore.sharedDefaults())
-        if !isPlaying { WidgetCenter.shared.reloadAllTimelines() }
+        if !isPlaying && !teleprompterPlaying { WidgetCenter.shared.reloadAllTimelines() }
         // --- End Resume Widget delimited block (#17) ---
     }
 

@@ -450,3 +450,58 @@ struct TeleprompterPlaybackTests {
         #expect(playback.advance(bySeconds: 0.1) == 22)
     }
 }
+
+@Suite("Teleprompter playback session consumption (#114)")
+struct TeleprompterSessionConsumptionTests {
+    /// Metronome, no ramp: every token exactly 0.1s at 600wpm.
+    private var metronome: PacingConfig { PacingConfig(smartPacing: false, rampInEnabled: false) }
+
+    private func playback(count: Int = 40, start: Int = 0, wpm: Int = 600) -> TeleprompterPlayback {
+        TeleprompterPlayback(
+            tokens: makeTokens(count: count),
+            startTokenIndex: start,
+            pacer: TeleprompterPacer(wpm: wpm, config: metronome)
+        )
+    }
+
+    @Test("Advance credits consumed words and playing seconds")
+    func advanceCreditsWordsAndSeconds() {
+        var player = playback(start: 0)
+        #expect(player.consumedWords == 0)
+        #expect(player.consumedSeconds == 0)
+        #expect(player.advance(bySeconds: 0.05) == nil) // mid-token: time only
+        #expect(player.consumedWords == 0)
+        #expect(abs(player.consumedSeconds - 0.05) < 1e-9)
+        #expect(player.advance(bySeconds: 0.05) == 1) // token 0 consumed
+        #expect(player.consumedWords == 1)
+        #expect(abs(player.consumedSeconds - 0.10) < 1e-9)
+        // One tick can cross several tokens; credit every word left behind.
+        #expect(player.advance(bySeconds: 0.35) == 4)
+        #expect(player.consumedWords == 4)
+        #expect(abs(player.consumedSeconds - 0.45) < 1e-9)
+    }
+
+    @Test("Seek/scrub does not credit skipped words or seconds")
+    func seekDoesNotCreditConsumption() {
+        var player = playback(start: 0)
+        _ = player.advance(bySeconds: 0.1)
+        #expect(player.consumedWords == 1)
+        player.seek(to: 20)
+        #expect(player.currentTokenIndex == 20)
+        #expect(player.consumedWords == 1)
+        #expect(abs(player.consumedSeconds - 0.1) < 1e-9)
+        #expect(player.advance(bySeconds: 0.1) == 21)
+        #expect(player.consumedWords == 2)
+    }
+
+    @Test("End-of-chapter dwell still counts playing time")
+    func endOfChapterCountsSeconds() {
+        var player = playback(count: 3, start: 2)
+        _ = player.advance(bySeconds: 0.1) // last token elapses
+        #expect(player.isAtEnd)
+        #expect(player.consumedWords == 0) // last token never left behind, same as RSVP
+        #expect(abs(player.consumedSeconds - 0.1) < 1e-9)
+        #expect(player.advance(bySeconds: 1) == nil)
+        #expect(abs(player.consumedSeconds - 0.1) < 1e-9)
+    }
+}

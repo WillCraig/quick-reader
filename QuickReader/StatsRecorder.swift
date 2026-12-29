@@ -7,8 +7,22 @@ import SwiftData
 // wpm trend — "No streaks, no badges, no nagging." Recording is fed deltas
 // of ReaderView's existing playback counters (playingSeconds /
 // wordsThisSession) at the existing pause/background/disappear boundaries
-// (§4.6) — no parallel timer. Aggregation below is pure over value
-// snapshots so it unit-tests with fixed dates (ReadingStatsTests).
+// (§4.6) — no parallel timer. RSVP `advanceFrame` and Teleprompter
+// playback both advance those counters (#114). Aggregation below is pure
+// over value snapshots so it unit-tests with fixed dates (ReadingStatsTests).
+
+/// Shared playback counters for RSVP and Teleprompter (#114). A reference
+/// type so per-word mutation does not invalidate ReaderView's body.
+final class ReaderSessionCounters {
+    var words = 0
+    var playingSeconds: Double = 0
+    var playingSecondsAtLastPeriodicSave: Double = 0
+
+    func recordPlayback(words: Int, seconds: Double) {
+        if words > 0 { self.words += words }
+        if seconds > 0 { playingSeconds += seconds }
+    }
+}
 
 // MARK: - Value snapshot (decoupled from SwiftData for testability)
 
@@ -205,9 +219,10 @@ public enum ReadingStatsAggregator {
 // MARK: - Recorder (fed by ReaderView's existing counters, §4.6/§9)
 
 /// Converts ReaderView playback-counter deltas into `ReadingSession`
-/// records at session boundaries. State is just the last-recorded counter
-/// baselines plus the current segment's start (position/date at play-press),
-/// so repeat flushes (pause + background + disappear can co-fire) record
+/// records at session boundaries. RSVP and Teleprompter share the same
+/// counters (#114). State is just the last-recorded counter baselines
+/// plus the current segment's start (position/date at play-press), so
+/// repeat flushes (pause + background + disappear can co-fire) record
 /// nothing extra, and the 5 s batched save never creates partial sessions.
 public struct StatsRecorder {
     /// Bursts shorter than this are accidental taps, not reading sessions.
