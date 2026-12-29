@@ -17,9 +17,10 @@ swift test                              # this package only (21 tests)
     `[RsvpEngine.Token]` chapters (per-chapter, headings excluded;
     out-of-range yields nil). Acceptance helper, not Peek UI.
   - `FixtureManifest.swift` — typed decoding of `fixtures/manifest.json`.
-- `fixtures/manifest.json` — all six §13 fixtures (source, license basis,
-  expected chapters/word range, known sentence, budgets, generated flags).
-  `ManifestTests` pins generated entries to the generators.
+- `fixtures/manifest.json` — all six §13 fixtures (closed `source`/`status`
+  vocabularies, license basis, expected chapters/word range, known sentence,
+  budgets, `generatedNotCommitted`). `ManifestTests` pins generated entries
+  to the generators and rejects malformed ranges at decode.
 - `FixturesLocal/` — gitignored drop zone for locally fetched real books
   (Mill). Contains only a `.gitignore`; real bytes never enter git.
 - `Tests/AcceptanceTests/` — suites per spec area (EPUB novel, Turing-like
