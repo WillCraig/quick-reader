@@ -21,10 +21,9 @@ scripts/run_all_tests.sh            # all suites, teed logs, PASS/FAIL summary
 
 - `swift test` for `Packages/RsvpEngine`, `Packages/EpubKit`,
   `Packages/PdfIngestion`, `Packages/Acceptance`, then `xcodebuild test`
-  for the app (`QuickReaderTests`) on an iPhone simulator — "iPhone 17"
-  when installed, otherwise the first available iPhone simulator with a
-  loud warning (this Mac has no simulator literally named *iPhone 17*;
-  the verification run fell back to *iPhone 18 Pro*). Override with
+  for the app (`QuickReaderTests`) on an iPhone simulator — the standard
+  `Will Standard iPhone 17 Pro Max` when installed, otherwise the first
+  available iPhone simulator with a loud warning. Override with
   `SIM_NAME=...`; `SKIP_APP=1` runs packages only; `REGENERATE_PROJECT=1`
   runs `xcodegen generate` first.
 - Logs land in `.build/acceptance-logs/run-<random>/` (via `mktemp -d`, gitignored).

@@ -5,9 +5,9 @@
 #                    Packages/PdfIngestion, Packages/Acceptance
 #   2. xcodebuild test — QuickReader app (QuickReaderTests and
 #                    QuickReaderWidgetTests) on an iPhone simulator:
-#                    "iPhone 17" when installed, otherwise the first
-#                    available iPhone simulator (loudly announced;
-#                    override with SIM_NAME=...).
+#                    "Will Standard iPhone 17 Pro Max" when installed,
+#                    otherwise the first available iPhone simulator
+#                    (loudly announced; override with SIM_NAME=...).
 #
 # Each suite tees to a log under .build/acceptance-logs/ (gitignored).
 # The summary prints PASS/FAIL + test counts per suite and the script
@@ -229,16 +229,16 @@ done
 if [ "${SKIP_APP:-}" = "1" ]; then
   echo "SKIP_APP=1: skipping the xcodebuild app suite."
 else
-  SIM_NAME="${SIM_NAME:-iPhone 17}"
+  SIM_NAME="${SIM_NAME:-Will Standard iPhone 17 Pro Max}"
   AVAILABLE="$(xcrun simctl list devices available 2>/dev/null || true)"
   # Fixed-string match (issue #158): SIM_NAME must not be read as a regex.
   if ! printf '%s\n' "$AVAILABLE" | "$GREP" -Fq -- "$SIM_NAME ("; then
     FALLBACK="$(printf '%s\n' "$AVAILABLE" \
-      | sed -n 's/^[[:space:]]*\(iPhone[^()]*\) ([0-9A-Fa-f-]*) .*/\1/p' \
+      | sed -n 's/^[[:space:]]*\([^()]*iPhone[^()]*\) ([0-9A-Fa-f-]*) .*/\1/p' \
       | head -1 | sed 's/[[:space:]]*$//')"
     if [ -n "$FALLBACK" ]; then
       echo "WARNING: simulator '$SIM_NAME' is not installed on this Mac;"
-      echo "         falling back to '$FALLBACK'. Install iPhone 17 or set SIM_NAME."
+      echo "         falling back to '$FALLBACK'. Install Will Standard iPhone 17 Pro Max or set SIM_NAME."
       SIM_NAME="$FALLBACK"
     else
       echo "WARNING: no iPhone simulator available; app suite will fail."
