@@ -578,6 +578,7 @@ struct ModelContainerFactoryTests {
         let suite = "qr-sync-state-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
         EffectiveSyncState.record(
             plan: SyncContainerPlan(kind: .cloudKitWithLocalFallback),
             effectiveKind: .localOnly,

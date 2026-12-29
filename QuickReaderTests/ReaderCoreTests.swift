@@ -1346,16 +1346,17 @@ struct PdfPageModeLoadErrorPolicyTests {
 
 @Suite("Reader pacing cache refresh (#113)")
 struct ReaderPacingCacheRefreshTests {
-    private func freshDefaults() throws -> UserDefaults {
+    private func freshDefaults() throws -> (defaults: UserDefaults, suite: String) {
         let suite = "qr-reader-pacing-cache-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defaults.removePersistentDomain(forName: suite)
-        return defaults
+        return (defaults, suite)
     }
 
     @Test("A cached snapshot stays stale after a global Advanced Pacing save until refresh")
     func staleUntilRefreshAfterGlobalSave() throws {
-        let defaults = try freshDefaults()
+        let (defaults, suite) = try freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
         var cache = ReaderPacingCache()
         cache.refresh(perBookJSON: nil, defaults: defaults)
         let before = cache.config
@@ -1375,7 +1376,8 @@ struct ReaderPacingCacheRefreshTests {
 
     @Test("Refresh picks up a per-book pacing override saved while the reader is open")
     func refreshPicksUpPerBookOverride() throws {
-        let defaults = try freshDefaults()
+        let (defaults, suite) = try freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
         var cache = ReaderPacingCache()
         cache.refresh(perBookJSON: nil, defaults: defaults)
         let global = cache.config
@@ -1396,7 +1398,8 @@ struct ReaderPacingCacheRefreshTests {
 
     @Test("Refresh falls back to the global config after the per-book override is cleared")
     func refreshFallsBackWhenOverrideCleared() throws {
-        let defaults = try freshDefaults()
+        let (defaults, suite) = try freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
         var global = PacingConfig()
         global.sentenceEndMultiplier = 2.75
         PacingSettings.saveGlobal(global, defaults: defaults)
@@ -1416,7 +1419,8 @@ struct ReaderPacingCacheRefreshTests {
 
     @Test("Resolved config prefers per-book JSON over later global Advanced Pacing edits")
     func perBookOverrideWinsOverGlobalEdits() throws {
-        let defaults = try freshDefaults()
+        let (defaults, suite) = try freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
         var perBook = PacingConfig()
         perBook.commaMultiplier = 2.8
         let json = try #require(PacingSettings.encode(perBook))
