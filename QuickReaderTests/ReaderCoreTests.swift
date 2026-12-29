@@ -912,6 +912,25 @@ struct FullPageLandingTests {
         #expect(jumped == 0)
     }
 
+    @Test("Opening directly in Full Page lands on the restored token when no highlight is set (#244)")
+    func initialRestoredToken() {
+        #expect(FullPagePaginationLanding.initialToken(highlightToken: nil, initialToken: 500) == 500)
+        #expect(FullPagePaginationLanding.initialToken(highlightToken: 42, initialToken: 500) == 42)
+        #expect(FullPagePaginationLanding.initialToken(highlightToken: nil, initialToken: nil) == 0)
+        #expect(FullPagePaginationLanding.initialToken(highlightToken: nil, initialToken: -3) == 0)
+
+        var landing = FullPagePaginationLanding()
+        let token = FullPagePaginationLanding.initialToken(highlightToken: nil, initialToken: 500)
+        landing.applyHighlight(token)
+        // Parent highlight is still nil on direct Full Page open and must
+        // not erase the restored landing token before first pagination.
+        landing.syncParentHighlight(nil)
+        #expect(landing.tokenAfterPagination(chapterIndex: 0) == 500)
+        // A real Contents jump supplies highlight 0, which must win.
+        landing.syncParentHighlight(0)
+        #expect(landing.tokenAfterPagination(chapterIndex: 1) == 0)
+    }
+
     @Test("Same-chapter landing falls back through highlight then target")
     func sameChapterFallbacks() {
         var landing = FullPagePaginationLanding()
@@ -930,6 +949,72 @@ struct FullPageLandingTests {
         landing.targetToken = 7
         let targetFallback = landing.tokenAfterPagination(chapterIndex: 0)
         #expect(targetFallback == 7)
+    }
+}
+
+@Suite("Reader progress commit and Teleprompter navigation (#246/#247)")
+struct ReaderProgressSyncTests {
+    @Test("Full Page save commits the visible token over the stale entry token")
+    func fullPageCommitsVisibleToken() {
+        let entry = BookPosition(chapterIndex: 2, tokenIndex: 10)
+        let saved = ReaderPositionCommitPolicy.positionToSave(
+            position: entry,
+            mode: .fullPage,
+            fullPageVisibleToken: 42
+        )
+        #expect(saved == BookPosition(chapterIndex: 2, tokenIndex: 42))
+        #expect(ReaderPositionCommitPolicy.positionToSave(
+            position: entry, mode: .fullPage, fullPageVisibleToken: -1
+        ) == BookPosition(chapterIndex: 2, tokenIndex: 0))
+    }
+
+    @Test("RSVP and Teleprompter save their live position unchanged")
+    func otherModesKeepPosition() {
+        let live = BookPosition(chapterIndex: 1, tokenIndex: 30)
+        #expect(ReaderPositionCommitPolicy.positionToSave(
+            position: live, mode: .rsvp, fullPageVisibleToken: 99
+        ) == live)
+        #expect(ReaderPositionCommitPolicy.positionToSave(
+            position: live, mode: .teleprompter, fullPageVisibleToken: 99
+        ) == live)
+    }
+
+    @Test("External Teleprompter jumps restart the view at the target token (#247)")
+    func teleprompterExternalJumpRestarts() {
+        var session = TeleprompterSessionState()
+        let initialViewID = session.viewID
+        session.open(at: BookPosition(chapterIndex: 0, tokenIndex: 20))
+        #expect(session.startToken == 20)
+        #expect(session.viewID == initialViewID + 1)
+
+        let openViewID = session.viewID
+        // Same-chapter Contents pick back to token 0 must still recreate
+        // the view even though startToken moves from 20 to 0.
+        session.jumpExternally(to: BookPosition(chapterIndex: 0, tokenIndex: 0))
+        #expect(session.startToken == 0)
+        #expect(session.viewID == openViewID + 1)
+
+        // A chapter jump lands at chapter start instead of clamping the
+        // previous chapter's token index into the new chapter.
+        session.jumpExternally(to: BookPosition(chapterIndex: 1, tokenIndex: 0))
+        let chapterOneTokens = [Token(text: "a", chapterIndex: 1, tokenIndex: 0),
+                                Token(text: "b", chapterIndex: 1, tokenIndex: 1)]
+        let playback = TeleprompterPlayback(
+            tokens: chapterOneTokens,
+            startTokenIndex: session.startToken,
+            pacer: TeleprompterPacer(wpm: 300)
+        )
+        #expect(playback.currentTokenIndex == 0)
+    }
+
+    @Test("Restored token adopt does not recreate an existing Teleprompter view")
+    func adoptRestoredTokenKeepsViewID() {
+        var session = TeleprompterSessionState()
+        session.open(at: BookPosition(chapterIndex: 0, tokenIndex: 10))
+        let viewID = session.viewID
+        session.adoptRestoredToken(25)
+        #expect(session.startToken == 25)
+        #expect(session.viewID == viewID)
     }
 }
 

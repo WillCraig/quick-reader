@@ -640,6 +640,51 @@ public enum PdfPagePaneLoadPolicy {
     }
 }
 
+// MARK: - Reader position sync (#244/#246/#247)
+
+/// Resolve the position persisted on leave/background/mode change.
+/// Full Page reports its visible token through `onPositionChange`, which
+/// only updates `firstVisibleToken` until a mode switch; saving must
+/// commit that token over the stale shared position (#246).
+enum ReaderPositionCommitPolicy {
+    static func positionToSave(
+        position: BookPosition,
+        mode: ReaderMode,
+        fullPageVisibleToken: Int
+    ) -> BookPosition {
+        guard mode == .fullPage else { return position }
+        return BookPosition(
+            chapterIndex: position.chapterIndex,
+            tokenIndex: max(0, fullPageVisibleToken)
+        )
+    }
+}
+
+/// Teleprompter view identity/start token across explicit navigation
+/// (#247). Per-word reports update `position` without touching this, so
+/// the mounted view stays alive; Contents/search/keyboard jumps bump
+/// `viewID` and restart the new chapter at its target token.
+public struct TeleprompterSessionState: Equatable, Sendable {
+    public private(set) var startToken: Int = 0
+    public private(set) var viewID: Int = 0
+
+    public init() {}
+
+    public mutating func open(at position: BookPosition) {
+        startToken = max(0, position.tokenIndex)
+        viewID &+= 1
+    }
+
+    public mutating func adoptRestoredToken(_ token: Int) {
+        startToken = max(0, token)
+    }
+
+    public mutating func jumpExternally(to position: BookPosition) {
+        startToken = max(0, position.tokenIndex)
+        viewID &+= 1
+    }
+}
+
 // MARK: - PDF Path B page position (#237)
 
 /// Clamp and restore the last viewed scanned-PDF page. Page index is

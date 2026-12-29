@@ -505,9 +505,11 @@ struct TeleprompterView: View {
             isPlaying = true
         }
         .onDisappear {
-            // Exact current playhead token — never the stale entry token.
-            reportPosition(token: currentTokenIndex)
-            // Flush even if already paused: mode switch / leave reader (#114).
+            // Do not report position here (#247): an external chapter/token
+            // jump replaces this view via `.id`, and reporting this view's
+            // old chapter/token would overwrite the new target. Per-token
+            // and scrub reports already keep the shared position current.
+            // Still flush even if already paused: mode switch / leave reader (#114).
             isPlaying = false
             onPlayingChange(false)
         }

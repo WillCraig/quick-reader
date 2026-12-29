@@ -122,7 +122,7 @@ struct ReaderView: View {
     @State private var showsControls = true
     @State private var speedFlash: String?
     @State private var highlightToken: Int?
-    @State private var teleStartToken: Int = 0
+    @State private var teleSession = TeleprompterSessionState()
     @State private var firstVisibleToken: Int = 0
     @State private var searchResults: [BookPosition] = []
     /// #121: debounce Full Page queries, search off the main actor, and
@@ -594,7 +594,18 @@ struct ReaderView: View {
                     }
                 }
                 if new == .teleprompter {
-                    teleStartToken = position.tokenIndex
+                    if old == .fullPage {
+                        // #246: Full Page's live token is not in `position`
+                        // yet; commit it before Teleprompter starts there.
+                        setPosition(ReaderPositionCommitPolicy.positionToSave(
+                            position: position,
+                            mode: .fullPage,
+                            fullPageVisibleToken: firstVisibleToken
+                        ), fromTeleprompter: true)
+                    }
+                    // #247: fresh Teleprompter identity at the committed
+                    // token (including a chapter change into Teleprompter).
+                    teleSession.open(at: position)
                     // RSVP isPlaying must not stay true under Teleprompter:
                     // savePosition only flushes stats when playback is paused.
                     if isPlaying { isPlaying = false }
@@ -744,6 +755,7 @@ struct ReaderView: View {
                     textColorHex: ThemePalette.palette(for: effectivePageTheme).textHex,
                     isPaginated: paginationMode == "paginated",
                     highlightToken: highlightToken,
+                    initialToken: position.tokenIndex,
                     onPositionChange: { token in firstVisibleToken = token },
                     onJumpToRSVP: { token in
                         setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: token))
@@ -769,10 +781,15 @@ struct ReaderView: View {
                 TeleprompterView(
                     tokens: currentChapterTokens,
                     chapterIndex: position.chapterIndex,
-                    startTokenIndex: teleStartToken,
+                    startTokenIndex: teleSession.startToken,
                     wpm: pacer.wpm,
                     fontSize: CGFloat(effectivePageFontSize) + 4,
-                    onPositionApprox: { pos in setPosition(pos) },
+                    onPositionApprox: { pos in
+                        // #247: ignore any in-flight report from a replaced
+                        // view whose chapter is no longer the reader's.
+                        guard pos.chapterIndex == position.chapterIndex else { return }
+                        setPosition(pos, fromTeleprompter: true)
+                    },
                     // #106: same effective config RSVP uses (advanced
                     // multipliers + per-book override), not toggle-only.
                     pacingConfig: pacingConfig,
@@ -785,7 +802,7 @@ struct ReaderView: View {
                             elapsedSinceLastSave: counters.playingSeconds - counters.playingSecondsAtLastPeriodicSave
                         ) {
                             counters.playingSecondsAtLastPeriodicSave = counters.playingSeconds
-                            persistPositionToFile(flush: false)
+                            persistPositionToFile(position, flush: false)
                         }
                     },
                     onPlayingChange: { playing in
@@ -798,7 +815,7 @@ struct ReaderView: View {
                         }
                     }
                 )
-                .id("tele-\(position.chapterIndex)-\(teleStartToken)")
+                .id("tele-\(position.chapterIndex)-\(teleSession.viewID)")
             }
         }
     }
@@ -1190,7 +1207,7 @@ struct ReaderView: View {
         let normalized = cursorAt(position).position
         position = normalized
         firstVisibleToken = normalized.tokenIndex
-        teleStartToken = normalized.tokenIndex
+        teleSession.adoptRestoredToken(normalized.tokenIndex)
         pacer = SessionPacer(wpm: pacer.wpm == 0 ? effectiveInitialWPM : pacer.wpm, config: pacingConfig)
         frameDuration = computeDuration(at: normalized)
     }
@@ -1271,7 +1288,7 @@ struct ReaderView: View {
         return max(0.02, durationMs / 1000.0)
     }
 
-    private func setPosition(_ newPosition: BookPosition) {
+    private func setPosition(_ newPosition: BookPosition, fromTeleprompter: Bool = false) {
         guard !chapters.isEmpty else { position = newPosition; return }
         // #20 remainder: any explicit move cancels a pending chapter-end
         // table dwell (`advanceFrame` clears it itself before setPosition).
@@ -1280,6 +1297,12 @@ struct ReaderView: View {
         let old = position
         position = normalized
         firstVisibleToken = normalized.tokenIndex
+        if mode == .teleprompter && !fromTeleprompter {
+            // #247: Contents/search/keyboard navigation restarts the
+            // Teleprompter view at the new token instead of clamping the
+            // previous view's token into the new chapter.
+            teleSession.jumpExternally(to: normalized)
+        }
         if normalized != old {
             let chapterChanged = normalized.chapterIndex != old.chapterIndex
             showsTitleCard = chapterChanged && normalized.tokenIndex == 0
@@ -1338,7 +1361,7 @@ struct ReaderView: View {
             elapsedSinceLastSave: counters.playingSeconds - counters.playingSecondsAtLastPeriodicSave
         ) {
             counters.playingSecondsAtLastPeriodicSave = counters.playingSeconds
-            persistPositionToFile(flush: false)
+            persistPositionToFile(position, flush: false)
         }
         if cursor.position.chapterIndex != oldChapter, pauseAtChapterEnd {
             isPlaying = false
@@ -1518,10 +1541,18 @@ struct ReaderView: View {
         if book.isPdfPageMode {
             persistPdfPageIfNeeded()
         }
+        // #246: Full Page keeps its live token in `firstVisibleToken`;
+        // commit it for this save so leave/background records the page
+        // the reader is actually on.
+        let savedPosition = ReaderPositionCommitPolicy.positionToSave(
+            position: position,
+            mode: mode,
+            fullPageVisibleToken: firstVisibleToken
+        )
         let record = book.position ?? PositionRecord(chapterIndex: 0, tokenIndex: 0)
         if book.position == nil { book.position = record }
-        record.chapterIndex = position.chapterIndex
-        record.tokenIndex = position.tokenIndex
+        record.chapterIndex = savedPosition.chapterIndex
+        record.tokenIndex = savedPosition.tokenIndex
         if book.isPdfPageMode {
             record.pdfPageIndex = PdfPagePositionPolicy.clamped(
                 pageIndex: pdfPageIndex,
@@ -1534,8 +1565,8 @@ struct ReaderView: View {
         if book.progressFraction < 1 {
             let total = chapters.reduce(0) { $0 + $1.count }
             if total > 0 {
-                var read = position.tokenIndex
-                for i in 0..<position.chapterIndex where chapters.indices.contains(i) { read += chapters[i].count }
+                var read = savedPosition.tokenIndex
+                for i in 0..<savedPosition.chapterIndex where chapters.indices.contains(i) { read += chapters[i].count }
                 book.progressFraction = min(1, Double(read) / Double(total))
             }
             // §11 auto-mark Finished at the threshold (default ≥98%),
@@ -1551,13 +1582,13 @@ struct ReaderView: View {
         if !isPlaying && !teleprompterPlaying {
             _ = statsRecorder.flush(book: book, context: modelContext,
                                     currentWords: wordsThisSession, currentSeconds: playingSeconds,
-                                    endPosition: position)
+                                    endPosition: savedPosition)
         }
         modelContext.saveOrLog("save reading position")
         // §9/§4.6: every save (pause, disappear, background, finish —
         // plus the periodic task above) also writes the crash-safe local
         // position file, flushed immediately so no batch window loses it.
-        persistPositionToFile(flush: true)
+        persistPositionToFile(savedPosition, flush: true)
         lastBookID = book.id.uuidString
         lastReaderMode = mode.rawValue
         // NOTE: returnedToLibrary is deliberately NOT reset here.
@@ -1570,18 +1601,18 @@ struct ReaderView: View {
         // reads. Best-effort (SwiftData + position file above remain
         // the truth); timeline reload only at pause/background ends —
         // periodic mid-playback saves update the snapshot silently. ---
-        let widgetChapterTitle = chapterTitles.indices.contains(position.chapterIndex)
-            ? chapterTitles[position.chapterIndex] : nil
-        let widgetCurrentWord = chapters.indices.contains(position.chapterIndex)
-            && chapters[position.chapterIndex].indices.contains(position.tokenIndex)
-            ? chapters[position.chapterIndex][position.tokenIndex].text : nil
+        let widgetChapterTitle = chapterTitles.indices.contains(savedPosition.chapterIndex)
+            ? chapterTitles[savedPosition.chapterIndex] : nil
+        let widgetCurrentWord = chapters.indices.contains(savedPosition.chapterIndex)
+            && chapters[savedPosition.chapterIndex].indices.contains(savedPosition.tokenIndex)
+            ? chapters[savedPosition.chapterIndex][savedPosition.tokenIndex].text : nil
         _ = ResumeSnapshotStore.save(ResumeSnapshot(
             bookID: book.id,
             bookTitle: book.title,
             author: book.author,
-            chapterIndex: position.chapterIndex,
+            chapterIndex: savedPosition.chapterIndex,
             chapterTitle: widgetChapterTitle,
-            tokenIndex: position.tokenIndex,
+            tokenIndex: savedPosition.tokenIndex,
             currentWord: widgetCurrentWord,
             progressFraction: book.progressFraction,
             modeRaw: mode.rawValue
@@ -1594,10 +1625,10 @@ struct ReaderView: View {
     /// writer. `flush: true` on the pause/background path (SPEC §9 "on
     /// every pause"); `flush: false` for the periodic mid-playback path,
     /// where the writer's batch window coalesces the write.
-    private func persistPositionToFile(flush: Bool) {
+    private func persistPositionToFile(_ persistedPosition: BookPosition, flush: Bool) {
         positionFileWriter.schedule(
             bookID: book.id,
-            position: position,
+            position: persistedPosition,
             sessionSeconds: playingSeconds,
             pdfPageIndex: book.isPdfPageMode
                 ? PdfPagePositionPolicy.clamped(
