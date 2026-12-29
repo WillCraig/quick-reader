@@ -780,6 +780,14 @@ struct FullPagePaginationLanding: Equatable, Sendable {
     var anchorToken: Int?
     var targetToken: Int?
 
+    /// Token to land on at first appearance (#244): an explicit
+    /// highlight/search target wins, otherwise the restored reading
+    /// position (`highlightToken` is nil when opening directly in Full
+    /// Page), otherwise chapter start.
+    static func initialToken(highlightToken: Int?, initialToken: Int?) -> Int {
+        max(0, highlightToken ?? initialToken ?? 0)
+    }
+
     /// Parent `highlightToken` changed (RSVP jump, TOC, or search).
     mutating func applyHighlight(_ token: Int?) {
         highlightToken = token
@@ -787,6 +795,14 @@ struct FullPagePaginationLanding: Equatable, Sendable {
         if let token {
             anchorToken = token
         }
+    }
+
+    /// Sync the parent's highlight before re-pagination. A parent that
+    /// opened directly in Full Page still has `nil` here (#244); keep
+    /// the restored initial landing token in that case.
+    mutating func syncParentHighlight(_ token: Int?) {
+        guard let token else { return }
+        highlightToken = token
     }
 
     /// Page turns update the visible-word anchor only; highlight stays put.
@@ -830,6 +846,9 @@ struct FullPageReaderView: View {
     @State private var showsBrightness = false
     var isPaginated: Bool
     var highlightToken: Int?
+    /// Saved/restored token for the first landing when `highlightToken`
+    /// is nil (opening directly in Full Page, #244).
+    var initialToken: Int? = nil
     var onPositionChange: (Int) -> Void // tokenIndex within chapter
     var onJumpToRSVP: (Int) -> Void
     var onSelectChapter: (Int) -> Void
@@ -983,8 +1002,12 @@ struct FullPageReaderView: View {
             if let enlargedImage { imageZoomView(enlargedImage) }
         }
         .onAppear {
-            paginationLanding.applyHighlight(highlightToken)
-            firstVisibleToken = highlightToken ?? 0
+            let token = FullPagePaginationLanding.initialToken(
+                highlightToken: highlightToken,
+                initialToken: initialToken
+            )
+            paginationLanding.applyHighlight(token)
+            firstVisibleToken = token
         }
     }
 
@@ -1022,7 +1045,7 @@ struct FullPageReaderView: View {
     /// After re-pagination, land on the chapter jump target when the
     /// chapter changed; otherwise keep the current page anchor (§5/#236).
     private func landAfterPagination(blocks: [ContentBlock], pages: [Range<Int>]) {
-        paginationLanding.highlightToken = highlightToken
+        paginationLanding.syncParentHighlight(highlightToken)
         let chapterChanged = paginationLanding.landedChapterIndex != chapterIndex
         let token = paginationLanding.tokenAfterPagination(chapterIndex: chapterIndex)
         if chapterChanged {
@@ -1105,6 +1128,13 @@ struct FullPageReaderView: View {
         .onChange(of: chapterIndex) { _, _ in
             // Chapter reuse can leave highlightToken unchanged (#236).
             scrollToToken(highlightToken ?? 0, proxy: proxy)
+        }
+        .onAppear {
+            // Scroll mode has no page-landing pass, so land once here (#244).
+            scrollToToken(FullPagePaginationLanding.initialToken(
+                highlightToken: highlightToken,
+                initialToken: initialToken
+            ), proxy: proxy)
         }
     }
 
