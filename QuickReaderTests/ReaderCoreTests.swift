@@ -288,6 +288,48 @@ struct SentencePeekTests {
         #expect(last.current.tokenRange == 6..<7)
         #expect(SentencePeekModel.peek(in: [], around: 0) == nil)
     }
+
+    @Test("Heading tokens belong to no sentence and heading positions resolve forward (#253)")
+    func headingsExcluded() throws {
+        let chapter = [
+            Token(text: "Chapter", tokenIndex: 0, isParagraphStart: true, isHeading: true),
+            Token(text: "One", tokenIndex: 1, isHeading: true),
+            token("Alpha", 2, paragraphStart: true),
+            token("beta.", 3, .sentenceEnd),
+            Token(text: "Section", tokenIndex: 4, isHeading: true),
+            token("Gamma", 5, paragraphStart: true),
+            token("delta!", 6, .sentenceEnd),
+        ]
+        let sentences = SentencePeekModel.sentences(in: chapter)
+        #expect(sentences.count == 2)
+        #expect(sentences[0].text == "Alpha beta.")
+        #expect(sentences[0].tokenRange == 2..<4)
+        #expect(sentences[1].text == "Gamma delta!")
+        #expect(sentences[1].tokenRange == 5..<7)
+
+        let atStart = try #require(SentencePeekModel.peek(in: chapter, around: 0))
+        #expect(atStart.current.text == "Alpha beta.")
+        #expect(atStart.currentTokenIndex == 2)
+        #expect(atStart.previous == nil)
+
+        let atMidHeading = try #require(SentencePeekModel.peek(in: chapter, around: 4))
+        #expect(atMidHeading.current.text == "Gamma delta!")
+        #expect(atMidHeading.previous?.text == "Alpha beta.")
+        #expect(atMidHeading.currentTokenIndex == 5)
+    }
+
+    @Test("Paragraph-start token starts a new sentence without a prior terminator (#253)")
+    func paragraphStartSplits() {
+        let chapter = [
+            token("One", 0, paragraphStart: true),
+            token("two", 1),
+            token("Three", 2, paragraphStart: true),
+            token("four", 3, .sentenceEnd),
+        ]
+        let sentences = SentencePeekModel.sentences(in: chapter)
+        #expect(sentences.map(\.text) == ["One two", "Three four"])
+        #expect(sentences.map(\.tokenRange) == [0..<2, 2..<4])
+    }
 }
 
 @Suite("Position sync: character offset <-> token (§5)")
@@ -326,6 +368,22 @@ struct PositionSyncTests {
     func paragraphBreak() {
         let built = ChapterTextBuilder.build(tokens: tokens)
         #expect(built.text.contains("brown.\n\nNew"))
+    }
+
+    @Test("Multi-word heading uses spaces internally and breaks before body (#252)")
+    func headingSpacing() {
+        let tokens = [
+            Token(text: "Chapter", tokenIndex: 0, isParagraphStart: true, isHeading: true),
+            Token(text: "One", tokenIndex: 1, isHeading: true),
+            token("Alpha", 2, paragraphStart: true),
+            token("beta.", 3, .sentenceEnd),
+        ]
+        let built = ChapterTextBuilder.build(tokens: tokens)
+        #expect(built.text == "Chapter One\n\nAlpha beta.")
+        #expect(ChapterTextBuilder.characterOffset(ofToken: 1, in: built) == 8)
+        #expect(ChapterTextBuilder.tokenIndex(
+            forCharacterOffset: built.ranges[1].lowerBound, in: built
+        ) == 1)
     }
 
     @Test("Footnote dagger shifts following ranges but token lookup still syncs")
