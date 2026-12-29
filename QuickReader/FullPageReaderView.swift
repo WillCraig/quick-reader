@@ -791,6 +791,8 @@ struct FullPageReaderView: View {
     var onSelectChapter: (Int) -> Void
     var searchResults: [BookPosition]
     var onSearch: (String) -> Void
+    /// Submit searches immediately; typed queries go through `onSearch`.
+    var onSearchSubmit: (String) -> Void = { _ in }
     var onJumpToPosition: (BookPosition) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion // [a11y #36] §12
 
@@ -1164,9 +1166,11 @@ struct FullPageReaderView: View {
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("Search in book") // [a11y #36]
                     .accessibilityHint("Type at least two characters; results appear below")
-                    .onSubmit { onSearch(searchText) }
+                    .onSubmit { onSearchSubmit(searchText) }
                     .onChange(of: searchText) { _, v in
-                        if v.count >= 2 { onSearch(v) }
+                        // Always report the query so a drop below two
+                        // characters can cancel an in-flight search (#121).
+                        onSearch(v)
                     }
                 if !searchText.isEmpty {
                     Text("\(searchResults.count) result\(searchResults.count == 1 ? "" : "s")")
