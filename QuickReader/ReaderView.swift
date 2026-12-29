@@ -300,7 +300,11 @@ struct ReaderView: View {
         ZStack(alignment: .top) {
         NavigationStack {
         VStack(spacing: 0) {
-            if let loadError, chapters.isEmpty, !book.isPdfPageMode {
+            if PdfPageModeLoadErrorPolicy.showsFullScreenError(
+                loadError: loadError,
+                chaptersEmpty: chapters.isEmpty,
+                isPdfPageMode: book.isPdfPageMode
+            ), let loadError {
                 ContentUnavailableView {
                     Label("Couldn't open this book", systemImage: "book.closed")
                 } description: {
@@ -310,7 +314,14 @@ struct ReaderView: View {
                 }
                 .frame(maxHeight: .infinity)
             } else if book.isPdfPageMode {
-                PdfPagePane(book: book, isMakingReadable: $isMakingReadable) {
+                PdfPagePane(
+                    book: book,
+                    isMakingReadable: $isMakingReadable,
+                    ocrError: PdfPageModeLoadErrorPolicy.paneMessage(
+                        loadError: loadError,
+                        isPdfPageMode: book.isPdfPageMode
+                    )
+                ) {
                     Task { await makeReadable() }
                 }
                 .frame(maxHeight: .infinity)
@@ -1010,6 +1021,7 @@ struct ReaderView: View {
 
     private func makeReadable() async {
         guard let source = book.sourceFileName else { return }
+        loadError = nil
         isMakingReadable = true
         defer { isMakingReadable = false }
         do {
@@ -1430,11 +1442,38 @@ struct ReaderView: View {
     }
 }
 
+// MARK: - PDF page-mode load/OCR error visibility (#111)
+
+/// PDF page mode skips ReaderView's full-screen load-error view so the
+/// scanned pages stay on screen. OCR failures still set `loadError`,
+/// so the page pane must surface that message separately from the
+/// page-render error (#110).
+enum PdfPageModeLoadErrorPolicy {
+    /// Message to show in the page pane while scanned pages stay usable.
+    /// Nil when the book is not in page mode or there is no load/OCR error.
+    static func paneMessage(loadError: String?, isPdfPageMode: Bool) -> String? {
+        guard isPdfPageMode, let loadError, !loadError.isEmpty else { return nil }
+        return loadError
+    }
+
+    /// Full-screen "Couldn't open this book" is only for non-page-mode books.
+    static func showsFullScreenError(
+        loadError: String?,
+        chaptersEmpty: Bool,
+        isPdfPageMode: Bool
+    ) -> Bool {
+        loadError != nil && chaptersEmpty && !isPdfPageMode
+    }
+}
+
 // MARK: - PDF Path B pane (§7.2: page view + manual OCR)
 
 struct PdfPagePane: View {
     let book: Book
     @Binding var isMakingReadable: Bool
+    /// ReaderView `loadError` from a failed Make readable / OCR pass (#111).
+    /// Distinct from this pane's own page-render `loadError` (#110).
+    var ocrError: String? = nil
     var onMakeReadable: () -> Void
 
     @State private var pageIndex = 0
@@ -1478,6 +1517,14 @@ struct PdfPagePane: View {
             }
             if let description = book.ingestionDescription {
                 Text(description).font(.caption).foregroundStyle(.secondary)
+            }
+            if let ocrError {
+                Label(ocrError, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                    .accessibilityLabel(ocrError)
             }
             Button {
                 onMakeReadable()
