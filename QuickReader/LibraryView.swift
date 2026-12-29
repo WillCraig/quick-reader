@@ -522,14 +522,22 @@ struct LibraryView: View {
     /// cancelled prompt can't resurrect files after cleanup.
     @MainActor
     private func insertAndScheduleIndex(_ prepared: PreparedBook, replacing existing: Book? = nil) -> Book {
-        let book = BookInserter.insert(prepared, into: modelContext, replacing: existing)
+        // #238: a same-file replace of an OCR'd scan must keep the OCR
+        // stream so the deferred search index is built from real text.
+        let ready: PreparedBook
+        if let existing {
+            ready = BookInserter.preparedPreservingOCRIfSameFile(prepared, replacing: existing)
+        } else {
+            ready = prepared
+        }
+        let book = BookInserter.insert(ready, into: modelContext, replacing: existing)
         // #93: BookInserter already logs a failed save; surface it here
         // too (still-unsaved changes = the save did not persist), so the
         // user learns the import may not survive a relaunch.
         if modelContext.hasChanges {
-            saveErrorMessage = "“\(prepared.title)” was imported, but your library changes couldn't be saved. It may disappear — please try importing again."
+            saveErrorMessage = "“\(ready.title)” was imported, but your library changes couldn't be saved. It may disappear — please try importing again."
         }
-        BookImporter.scheduleSearchIndexPersist(for: prepared)
+        BookImporter.scheduleSearchIndexPersist(for: ready)
         return book
     }
 

@@ -974,20 +974,47 @@ public enum TokenCacheStore {
 /// `BookDeleter`); re-pointing first empties the old book's
 /// relationships, so the cascade has nothing left to delete.
 ///
-/// Known gap (#98, documented): device-local state keyed by the old
-/// book's UUID — the crash-safe position file, the verse-step choice,
-/// the local-only registry entry, `lastBookID`, and the resume-widget
-/// snapshot — is NOT migrated, because the replacement is a new
-/// `Book` with a fresh UUID. The mapped SwiftData position above is
-/// the resume truth and survives; the file/defaults entries are
-/// orphaned conveniences the reader recreates for the new id on next
-/// use. Migrating them needs file/defaults seams on this inserter.
+/// Device-local state keyed by the old book's UUID: `lastBookID` and
+/// the resume-widget snapshot are rewritten onto the replacement
+/// (#238) so launch/widget resume still names a live book. The
+/// crash-safe position file, verse-step choice, and local-only
+/// registry stay with the old UUID; the mapped SwiftData position
+/// is the resume truth. After a successful save, superseded source
+/// and cache files from the replaced book are removed.
+///
+/// Scanned PDFs (#238): `prepare` always re-ingests Path B as page
+/// mode with an empty stream. When the existing book is already OCR'd
+/// and the replacement file hash matches, the OCR cache is copied
+/// onto the new book so readable text and annotation positions
+/// survive. A different scan stays honest page mode; annotations
+/// keep their original indices instead of collapsing to `(0,0)`.
 @MainActor
 public enum BookInserter {
     @discardableResult
-    public static func insert(_ prepared: PreparedBook, into context: ModelContext, replacing existing: Book? = nil) -> Book {
+    public static func insert(
+        _ prepared: PreparedBook,
+        into context: ModelContext,
+        replacing existing: Book? = nil,
+        directory: URL? = nil,
+        defaults: UserDefaults = .standard,
+        resumeDefaults: UserDefaults? = ResumeSnapshotStore.sharedDefaults()
+    ) -> Book {
+        var prepared = prepared
+        var replacedBookID: UUID?
+        var replacedSourceFileName: String?
+        var replacedTokenCacheFileName: String?
+        if let existing {
+            replacedBookID = existing.id
+            replacedSourceFileName = existing.sourceFileName
+            replacedTokenCacheFileName = existing.tokenCacheFileName
+            prepared = Self.preparedPreservingOCRIfSameFile(
+                prepared, replacing: existing, directory: directory
+            )
+        }
+
         let newChapters: [(title: String, tokenCount: Int)] =
             prepared.chapters.map { ($0.title, $0.tokens.count) }
+        let newStreamIsEmpty = newChapters.isEmpty || prepared.wordCount == 0
 
         // Capture the old stream shape + position before anything is
         // deleted (post-delete relationship reads are unsafe, #95).
@@ -1006,6 +1033,10 @@ public enum BookInserter {
                     newChapters: newChapters,
                     newWordCount: prepared.wordCount
                 )
+            } else if newStreamIsEmpty {
+                // Page-mode replacement has no token stream. Keep the
+                // previous indices rather than collapsing to (0,0).
+                mappedPosition = existing.bookPosition
             }
         }
 
@@ -1045,6 +1076,7 @@ public enum BookInserter {
                 // Keep the §9 conflict metadata with the mapped place.
                 position.updatedAt = existingPosition.updatedAt
                 position.lastSessionSeconds = existingPosition.lastSessionSeconds
+                position.pdfPageIndex = existingPosition.pdfPageIndex
             }
             book.position = position
             if let existing, prepared.wordCount > 0, let mappedPosition {
@@ -1058,6 +1090,22 @@ public enum BookInserter {
             } else if let existing {
                 book.progressFraction = existing.progressFraction
             }
+        } else if let existing {
+            // Honest page mode still keeps the previous place so a later
+            // OCR pass (or a same-file restore) has a defined position.
+            book.progressFraction = existing.progressFraction
+            if let mappedPosition {
+                let position = PositionRecord(
+                    chapterIndex: mappedPosition.chapterIndex,
+                    tokenIndex: mappedPosition.tokenIndex
+                )
+                if let existingPosition = existing.position {
+                    position.updatedAt = existingPosition.updatedAt
+                    position.lastSessionSeconds = existingPosition.lastSessionSeconds
+                    position.pdfPageIndex = existingPosition.pdfPageIndex
+                }
+                book.position = position
+            }
         }
         context.insert(book)
 
@@ -1069,8 +1117,115 @@ public enum BookInserter {
             )
             context.delete(existing)
         }
-        context.saveOrLog("insert imported book")
+        let saved = context.saveOrLog("insert imported book")
+        if saved, let replacedBookID {
+            Self.cleanupSupersededReplaceFiles(
+                oldSourceFileName: replacedSourceFileName,
+                oldTokenCacheFileName: replacedTokenCacheFileName,
+                newSourceFileName: prepared.sourceFileName,
+                newTokenCacheFileName: prepared.tokenCacheFileName,
+                directory: directory
+            )
+            Self.rewriteResumePointers(
+                from: replacedBookID,
+                to: book,
+                defaults: defaults,
+                resumeDefaults: resumeDefaults
+            )
+        }
         return book
+    }
+
+    /// When replacing an OCR'd scanned PDF with the same file bytes,
+    /// `prepare` still returns Path B page mode. Copy the existing OCR
+    /// cache onto the replacement so readable text is not thrown away.
+    static func preparedPreservingOCRIfSameFile(
+        _ prepared: PreparedBook,
+        replacing existing: Book,
+        directory: URL? = nil
+    ) -> PreparedBook {
+        guard existing.isOCR, !existing.isPdfPageMode else { return prepared }
+        guard prepared.isPdfPageMode || prepared.chapters.isEmpty else { return prepared }
+        guard let existingHash = existing.fileHash, !existingHash.isEmpty,
+              existingHash == prepared.fileHash else { return prepared }
+        guard let cacheName = existing.tokenCacheFileName,
+              let cache = TokenCacheStore.load(fileName: cacheName, directory: directory),
+              cache.chapters.contains(where: { !$0.isEmpty }) else { return prepared }
+
+        let cacheDirectory = directory ?? BookImporter.cacheDirectory()
+        do {
+            try TokenCacheStore.write(cache, fileName: prepared.tokenCacheFileName, directory: cacheDirectory)
+        } catch {
+            return prepared
+        }
+
+        var restored = prepared
+        restored.isOCR = true
+        restored.isPdfPageMode = false
+        restored.pdfPageCount = prepared.pdfPageCount > 0 ? prepared.pdfPageCount : existing.pdfPageCount
+        restored.ingestionDescription = existing.ingestionDescription ?? prepared.ingestionDescription
+        restored.chapters = cache.chapters.enumerated().map { index, tokens in
+            let title = cache.chapterTitles.indices.contains(index)
+                ? cache.chapterTitles[index]
+                : "Chapter \(index + 1)"
+            return PreparedChapter(title: title, tokens: tokens)
+        }
+        restored.footnotes = cache.footnotes
+        restored.tableRefs = cache.tableRefs
+        restored.imagePlacements = cache.imagePlacements
+        restored.verseBlocks = cache.verseBlocks
+        return restored
+    }
+
+    /// Removes the replaced book's source + cache after the new record
+    /// has saved. Never deletes the replacement's own files.
+    private static func cleanupSupersededReplaceFiles(
+        oldSourceFileName: String?,
+        oldTokenCacheFileName: String?,
+        newSourceFileName: String,
+        newTokenCacheFileName: String,
+        directory: URL?
+    ) {
+        if oldSourceFileName != newSourceFileName {
+            if let directory {
+                BookImporter.removeFiles(
+                    sourceFileName: oldSourceFileName, tokenCacheFileName: nil, directory: directory
+                )
+            } else {
+                BookImporter.removeSourceFile(
+                    named: oldSourceFileName, store: BookFileStore.makeDefault()
+                )
+            }
+        }
+        if oldTokenCacheFileName != newTokenCacheFileName {
+            let cacheDirectory = directory ?? BookImporter.cacheDirectory()
+            BookImporter.removeTokenCacheFiles(
+                tokenCacheFileName: oldTokenCacheFileName, directory: cacheDirectory
+            )
+        }
+    }
+
+    /// Points last-book and widget resume at the replacement UUID when
+    /// they still named the deleted book.
+    private static func rewriteResumePointers(
+        from oldBookID: UUID,
+        to book: Book,
+        defaults: UserDefaults,
+        resumeDefaults: UserDefaults?
+    ) {
+        if defaults.string(forKey: SettingsKeys.lastBookID) == oldBookID.uuidString {
+            defaults.set(book.id.uuidString, forKey: SettingsKeys.lastBookID)
+        }
+        guard var snapshot = ResumeSnapshotStore.load(from: resumeDefaults),
+              snapshot.bookID == oldBookID else { return }
+        snapshot.bookID = book.id
+        snapshot.bookTitle = book.title
+        snapshot.author = book.author
+        snapshot.chapterIndex = book.bookPosition.chapterIndex
+        snapshot.tokenIndex = book.bookPosition.tokenIndex
+        snapshot.progressFraction = book.progressFraction
+        snapshot.updatedAt = Date()
+        _ = ResumeSnapshotStore.save(snapshot, to: resumeDefaults)
     }
 
     /// Re-points the old book's highlights, bookmarks, reading
@@ -1088,7 +1243,13 @@ public enum BookInserter {
         newWordCount: Int
     ) {
         func map(_ chapterIndex: Int, _ tokenIndex: Int) -> BookPosition {
-            mappedPosition(
+            // Empty replacement stream (honest page mode): keep the
+            // original indices. `mappedPosition` would otherwise return
+            // (0,0) and silently destroy every highlight and bookmark.
+            if newChapters.isEmpty || newWordCount == 0 {
+                return BookPosition(chapterIndex: chapterIndex, tokenIndex: tokenIndex)
+            }
+            return mappedPosition(
                 from: BookPosition(chapterIndex: chapterIndex, tokenIndex: tokenIndex),
                 oldChapters: oldChapters, oldWordCount: oldWordCount,
                 oldChapterCount: oldChapters.count,
