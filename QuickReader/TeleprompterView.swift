@@ -22,7 +22,7 @@ import UIKit
 // paragraph blank beat and scrolls continuously between token anchors
 // instead of dwelling word-by-word. There is no private timer formula.
 //
-// ReaderView contract (unchanged, ReaderView.swift not edited here):
+// ReaderView contract:
 //   - `startTokenIndex` is the shared position.tokenIndex captured when
 //     entering teleprompter mode (teleStartToken); the view is `.id`-keyed
 //     by chapter+start, so entry recreates it anchored on that exact token.
@@ -31,8 +31,10 @@ import UIKit
 //     approximate, despite the legacy name kept for call-site compatibility.
 //     `onPositionChange` is an optional preferred alias for future wiring.
 //   - `wpm` is ReaderView's pacer.wpm (already snapped, live via its
-//     controls). Smart-pacing/ramp toggles are read from the same
-//     @AppStorage keys ReaderView uses unless `pacingConfig` is injected.
+//     controls). ReaderView injects its cached effective `PacingConfig`
+//     (advanced multipliers + per-book override). If `pacingConfig` is
+//     omitted, Smart-pacing/ramp toggles are read from the same
+//     @AppStorage keys ReaderView uses.
 
 // MARK: - Pure sync logic (§4.2/§6)
 
@@ -214,6 +216,20 @@ enum TeleprompterGlyphLayout {
 }
 
 // MARK: - Pacing (§4.3 SessionPacer, minus blank beat per §6)
+
+/// Resolves the config Teleprompter actually runs with. ReaderView injects
+/// the same effective config RSVP uses (global multipliers, or the book's
+/// pacing JSON when set). Nil keeps the toggle-only fallback for call sites
+/// that do not inject.
+public enum TeleprompterPacing {
+    public static func resolvedConfig(
+        injected: PacingConfig?,
+        smartPacing: Bool,
+        rampInEnabled: Bool
+    ) -> PacingConfig {
+        injected ?? PacingConfig(smartPacing: smartPacing, rampInEnabled: rampInEnabled)
+    }
+}
 
 /// Teleprompter timing on top of the shared SessionPacer: identical wpm
 /// snapping, ramp-in/resume ramp, and smart-pacing multipliers (§4.3), but
@@ -398,9 +414,10 @@ struct TeleprompterView: View {
     /// Shared-position callback (now exact; legacy name kept for the
     /// ReaderView call site). ReaderView normalizes via RsvpCursor.
     var onPositionApprox: (BookPosition) -> Void
-    /// Optional injected pacing config; nil reads the same @AppStorage
-    /// smartPacing/rampIn keys ReaderView uses. Additive, defaulted so the
-    /// existing ReaderView call site compiles unchanged.
+    /// Effective §4.3 config from ReaderView (advanced multipliers and
+    /// per-book override). Nil reads the same @AppStorage smartPacing/rampIn
+    /// keys ReaderView uses. Additive, defaulted so omitted call sites
+    /// still compile.
     var pacingConfig: PacingConfig? = nil
     /// Optional preferred exact-position callback; when set it supersedes
     /// `onPositionApprox`. Additive/defaulted for call-site compatibility.
@@ -419,7 +436,11 @@ struct TeleprompterView: View {
     @State private var currentTokenIndex = 0
 
     private var effectiveConfig: PacingConfig {
-        pacingConfig ?? PacingConfig(smartPacing: smartPacing, rampInEnabled: rampIn)
+        TeleprompterPacing.resolvedConfig(
+            injected: pacingConfig,
+            smartPacing: smartPacing,
+            rampInEnabled: rampIn
+        )
     }
 
     private func reportPosition(token: Int) {

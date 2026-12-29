@@ -599,6 +599,9 @@ struct ReaderView: View {
                     wpm: pacer.wpm,
                     fontSize: CGFloat(effectivePageFontSize) + 4,
                     onPositionApprox: { pos in setPosition(pos) },
+                    // #106: same effective config RSVP uses (advanced
+                    // multipliers + per-book override), not toggle-only.
+                    pacingConfig: pacingConfig,
                     // #107: stable book/cache id for the teleprompter's
                     // cheap rebuild signature (changes on rebuild/OCR).
                     signatureHint: "\(book.id.uuidString)|\(book.tokenCacheFileName ?? "")"
