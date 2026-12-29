@@ -1020,3 +1020,42 @@ struct ReaderMissingSourcePolicyTests {
         #endif
     }
 }
+
+@Suite("PDF page pane stale render results (#110)")
+struct PdfPagePaneLoadPolicyTests {
+    @Test("A finished render applies only when it still matches the current request")
+    func matchingUncancelledRequestApplies() {
+        #expect(
+            PdfPagePaneLoadPolicy.shouldApplyResult(
+                requestID: 3, currentRequestID: 3, isCancelled: false
+            )
+        )
+    }
+
+    @Test("A render for an older request is ignored after the page or retry changes")
+    func staleRequestIsIgnored() {
+        #expect(
+            !PdfPagePaneLoadPolicy.shouldApplyResult(
+                requestID: 2, currentRequestID: 3, isCancelled: false
+            )
+        )
+    }
+
+    @Test("A cancelled render is ignored even if its request id still matches")
+    func cancelledRequestIsIgnored() {
+        #expect(
+            !PdfPagePaneLoadPolicy.shouldApplyResult(
+                requestID: 4, currentRequestID: 4, isCancelled: true
+            )
+        )
+    }
+
+    @Test("Missing source and render failure surface distinct retryable messages")
+    func failureMessagesArePresentAndDistinct() {
+        let missing = PdfPagePaneLoadPolicy.message(for: .missingSource)
+        let failed = PdfPagePaneLoadPolicy.message(for: .renderFailed)
+        #expect(!missing.isEmpty)
+        #expect(!failed.isEmpty)
+        #expect(missing != failed)
+    }
+}

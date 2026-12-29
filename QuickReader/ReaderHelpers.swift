@@ -604,3 +604,37 @@ public enum ReaderMissingSourcePolicy {
         return allowsDemoStream ? .synthesizeDemo : .reportMissingFile
     }
 }
+
+// MARK: - PDF page pane load gating (#110)
+
+/// Decides whether a finished PDF page render still belongs on screen,
+/// and supplies the retryable error copy when a page cannot be shown.
+public enum PdfPagePaneLoadPolicy {
+    public enum Failure: Equatable, Sendable {
+        /// `TokenCacheStore.sourceURL` returned nil (no stored file name).
+        case missingSource
+        /// The PDF bytes could not be read or the page could not be rasterized.
+        case renderFailed
+    }
+
+    /// Apply a completed render only when it still matches the in-flight
+    /// request. `.task(id:)` cancellation does not stop work that already
+    /// hopped off the main actor, so a late result must be dropped after
+    /// the user pages or retries.
+    public static func shouldApplyResult(
+        requestID: Int,
+        currentRequestID: Int,
+        isCancelled: Bool
+    ) -> Bool {
+        !isCancelled && requestID == currentRequestID
+    }
+
+    public static func message(for failure: Failure) -> String {
+        switch failure {
+        case .missingSource:
+            return "This PDF's file isn't on this device yet — it may still be syncing from iCloud."
+        case .renderFailed:
+            return "This page couldn't be rendered."
+        }
+    }
+}
