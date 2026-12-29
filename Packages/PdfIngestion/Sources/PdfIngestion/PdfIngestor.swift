@@ -5,9 +5,11 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
-/// PDF ingestion entry points (SPEC §7.2). Stateless; every call opens
-/// its own `PDFDocument` from the supplied bytes/URL, so one call's
-/// document is never shared across threads.
+/// PDF ingestion entry points (SPEC §7.2). The one-shot APIs stay
+/// stateless: every call opens its own `PDFDocument` from the supplied
+/// bytes/URL, so one call's document is never shared across threads.
+/// Sequential page display should use `PdfPageRenderSession`, which
+/// opens the document once and serializes renders on its actor (#122).
 public enum PdfIngestor {
 
     // MARK: - Document opening
@@ -253,6 +255,8 @@ public enum PdfIngestor {
 
     /// Renders one page to a `CGImage` at `scale`× (points → pixels).
     /// White background, media box. For the Full Page reader (SPEC §5/§7.2).
+    /// One-shot wrapper: opens the PDF, renders, and discards the document.
+    /// Sequential page display should reuse a `PdfPageRenderSession`.
     public static func renderPage(pdf: Data, pageIndex: Int, scale: CGFloat = 2) throws -> CGImage {
         try renderPage(document: openDocument(data: pdf), pageIndex: pageIndex, scale: scale)
     }
@@ -261,7 +265,8 @@ public enum PdfIngestor {
         try renderPage(document: openDocument(url: pdf), pageIndex: pageIndex, scale: scale)
     }
 
-    /// PNG/JPEG bytes for one rendered page.
+    /// PNG/JPEG bytes for one rendered page. One-shot wrapper around
+    /// `renderPage(pdf:pageIndex:scale:)`.
     public static func renderPageData(
         pdf: Data,
         pageIndex: Int,

@@ -1555,6 +1555,9 @@ struct PdfPagePane: View {
     @State private var loadError: String?
     @State private var loadRequestID = 0
     @State private var retryCount = 0
+    /// One opened PDF for sequential page display of this book (#122).
+    @State private var renderSession: PdfPageRenderSession?
+    @State private var renderSessionSourceURL: URL?
 
     var body: some View {
         VStack(spacing: 12) {
@@ -1632,16 +1635,40 @@ struct PdfPagePane: View {
             loadError = PdfPagePaneLoadPolicy.message(for: .missingSource)
             return
         }
-        // PdfIngestion renders synchronously; hop off the main actor in a
-        // structured async call so `.task(id:)` cancellation is visible
-        // when the result comes back (#110).
-        let image = await renderPdfPageOffMain(url: url, pageIndex: idx)
+        // Open once per source file, then reuse that session while paging
+        // (#122). Actor isolation keeps PDFKit off the main actor and
+        // serializes overlapping renders (#110 cancellation still applies).
+        let session: PdfPageRenderSession
+        do {
+            session = try await pageRenderSession(for: url)
+        } catch {
+            guard shouldApply(requestID) else { return }
+            loadError = PdfPagePaneLoadPolicy.message(for: .renderFailed)
+            return
+        }
+        guard shouldApply(requestID) else { return }
+        let image = await renderPdfPageOffMain(session: session, pageIndex: idx)
         guard shouldApply(requestID) else { return }
         if let image {
             pageImage = image
         } else {
             loadError = PdfPagePaneLoadPolicy.message(for: .renderFailed)
         }
+    }
+
+    /// Returns the cached session for `url`, opening the PDF only when
+    /// this pane has not already opened that source.
+    private func pageRenderSession(for url: URL) async throws -> PdfPageRenderSession {
+        if let renderSession, renderSessionSourceURL == url {
+            return renderSession
+        }
+        let opened = try await PdfPageRenderSession(pdf: url)
+        if let renderSession, renderSessionSourceURL == url {
+            return renderSession
+        }
+        renderSession = opened
+        renderSessionSourceURL = url
+        return opened
     }
 
     private func shouldApply(_ requestID: Int) -> Bool {
@@ -1660,8 +1687,11 @@ private struct PdfPageLoadTaskID: Equatable {
 
 /// Renders one PDF page off the main actor without `Task.detached`, so
 /// the caller's cancellation still applies when the raster returns.
-nonisolated private func renderPdfPageOffMain(url: URL, pageIndex: Int) async -> UIImage? {
-    guard let data = try? Data(contentsOf: url) else { return nil }
-    guard let cg = try? PdfIngestor.renderPage(pdf: data, pageIndex: pageIndex, scale: 2) else { return nil }
+/// The session actor serializes PDFKit access for this document (#122).
+nonisolated private func renderPdfPageOffMain(
+    session: PdfPageRenderSession,
+    pageIndex: Int
+) async -> UIImage? {
+    guard let cg = try? await session.renderPage(pageIndex: pageIndex, scale: 2) else { return nil }
     return UIImage(cgImage: cg)
 }
