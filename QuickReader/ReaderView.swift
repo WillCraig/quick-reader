@@ -326,6 +326,13 @@ struct ReaderView: View {
 
     var body: some View {
         GeometryReader { resizeProxy in
+            readerRoot(size: resizeProxy.size)
+        }
+    }
+
+    /// Strip-shape layout, navigation, and the progress line. Split from
+    /// `body` so the compiler type-checks each piece on its own.
+    private func readerRoot(size: CGSize) -> some View {
         // Strip shape (§2): a ~90-260pt tall window gets NO nav bar and
         // a transport-only capsule — the word is the whole interface.
         // Everywhere else the system nav bar (Library / chapter /
@@ -334,13 +341,38 @@ struct ReaderView: View {
         // away entirely (conditional toolbar = no bar, no reserved
         // height), which also gives Full Page a NavigationStack to
         // render its toolbar in on every presentation path.
-        let isStripShape = resizeProxy.size.height < StripLayout.maxHeight
-        let chromeVisible = !isStripShape && (mode == .fullPage || showsControls || !isPlaying)
-        let chromeTextColor: Color = mode == .fullPage
+        ZStack(alignment: .top) {
+            NavigationStack {
+                readerPresented(size: size)
+            }
+            readingProgressBar
+        }
+    }
+
+    private func readerIsStripShape(for size: CGSize) -> Bool {
+        size.height < StripLayout.maxHeight
+    }
+
+    private func chromeVisible(isStripShape: Bool) -> Bool {
+        !isStripShape && (mode == .fullPage || showsControls || !isPlaying)
+    }
+
+    private var chromeTextColor: Color {
+        mode == .fullPage
             ? Color(uiColor: uiColor(hex: ThemePalette.palette(for: effectivePageTheme).textHex, fallback: .label))
             : Color(uiColor: uiColor(hex: ThemePalette.palette(for: effectiveStripTheme).textHex, fallback: .white))
-        ZStack(alignment: .top) {
-        NavigationStack {
+    }
+
+    private var currentChapterTitle: String {
+        chapterTitles.indices.contains(position.chapterIndex)
+            ? chapterTitles[position.chapterIndex]
+            : "Chapter \(position.chapterIndex + 1)"
+    }
+
+    /// Load error / PDF page pane / spinner / mode pane. Split from the
+    /// modifier chain so the compiler type-checks each piece on its own.
+    @ViewBuilder
+    private func readerColumn(isStripShape: Bool) -> some View {
         VStack(spacing: 0) {
             if PdfPageModeLoadErrorPolicy.showsFullScreenError(
                 loadError: loadError,
@@ -370,239 +402,285 @@ struct ReaderView: View {
             } else if !loaded {
                 ProgressView("Opening book…").frame(maxHeight: .infinity)
             } else {
-                modePane
-                    .frame(maxHeight: .infinity)
-                    .overlay(alignment: .bottom) {
-                        if mode != .fullPage, showsControls || !isPlaying {
-                            readerChrome(isStripShape: isStripShape)
-                        }
-                    }
-                    .overlay(alignment: .top) {
-                        if let speedFlash {
-                            Text(speedFlash)
-                                .font(.headline.weight(.semibold))
-                                .padding(.horizontal, 14).padding(.vertical, 8)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .padding(.top, 10)
-                                .transition(.opacity)
-                        }
-                    }
+                readerLoadedPane(isStripShape: isStripShape)
             }
         }
-        .background(Color(uiColor: .systemBackground))
-        .toolbar {
-            if chromeVisible {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        savePosition(); returnedToLibrary = true; dismiss()
-                    } label: {
-                        Label("Library", systemImage: "chevron.left")
+    }
+
+    private func readerLoadedPane(isStripShape: Bool) -> some View {
+        modePane
+            .frame(maxHeight: .infinity)
+            .overlay(alignment: .bottom) {
+                if mode != .fullPage, showsControls || !isPlaying {
+                    readerChrome(isStripShape: isStripShape)
+                }
+            }
+            .overlay(alignment: .top) {
+                if let speedFlash {
+                    Text(speedFlash)
+                        .font(.headline.weight(.semibold))
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.top, 10)
+                        .transition(.opacity)
+                }
+            }
+    }
+
+    @ToolbarContentBuilder
+    private func readerToolbar(isStripShape: Bool) -> some ToolbarContent {
+        if chromeVisible(isStripShape: isStripShape) {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    savePosition(); returnedToLibrary = true; dismiss()
+                } label: {
+                    Label("Library", systemImage: "chevron.left")
+                        .foregroundStyle(chromeTextColor)
+                }
+                .accessibilityHint("Back to your books") // [a11y #36]
+            }
+            ToolbarItem(placement: .principal) {
+                Text(currentChapterTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(chromeTextColor)
+                    .lineLimit(1)
+            }
+            if mode != .fullPage {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { showsContents = true } label: {
+                        Label("Contents", systemImage: "list.bullet")
                             .foregroundStyle(chromeTextColor)
                     }
-                    .accessibilityHint("Back to your books") // [a11y #36]
-                }
-                ToolbarItem(placement: .principal) {
-                    Text(chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "Chapter \(position.chapterIndex + 1)")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(chromeTextColor)
-                        .lineLimit(1)
-                }
-                if mode != .fullPage {
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        Button { showsContents = true } label: {
-                            Label("Contents", systemImage: "list.bullet")
-                                .foregroundStyle(chromeTextColor)
-                        }
-                        .accessibilityHint("Open the chapter list")
-                        Button { showsSearchInBook = true } label: {
-                            Label("Search", systemImage: "magnifyingglass")
-                                .foregroundStyle(chromeTextColor)
-                        }
-                        .accessibilityHint("Search this book's text")
+                    .accessibilityHint("Open the chapter list")
+                    Button { showsSearchInBook = true } label: {
+                        Label("Search", systemImage: "magnifyingglass")
+                            .foregroundStyle(chromeTextColor)
                     }
+                    .accessibilityHint("Search this book's text")
                 }
             }
         }
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
-        .toolbarBackgroundVisibility(chromeVisible ? .visible : .hidden, for: .navigationBar)
-        // §2/§4.6: resize pauses playback; resume once the size settles.
-        .onChange(of: resizeProxy.size) { old, new in
-            guard old != .zero, old != new else { return }
-            if isPlaying { wasPlayingBeforeResize = true; isPlaying = false }
-            resizeSettleCounter += 1
-        }
-        .task(id: resizeSettleCounter) {
-            guard resizeSettleCounter > 0 else { return }
-            try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled else { return }
-            guard wasPlayingBeforeResize else { return }
-            wasPlayingBeforeResize = false
-            // #112: resume only the resize pause itself. A play/pause (or
-            // peek) during the settle window clears the flag at its call
-            // site, and !isPlaying keeps a user-started playback from
-            // being double-started here.
-            if !isPlaying, !showsPeek { isPlaying = true }
-        }
-        .task { await loadBook() }
-        .onDisappear {
-            // [stats #32] Flush even mid-play (isPlaying may still be true here).
-            // Pending debounced speed/font saves are moot: savePosition()
-            // below saves the whole context, override values included.
-            wpmSaveBox.cancel()
-            stripFontSaveBox.cancel()
-            fullPageSearch.cancel()
-            pushToReadController.reset()
-            _ = statsRecorder.flush(book: book, context: modelContext,
-                                    currentWords: wordsThisSession, currentSeconds: playingSeconds,
-                                    endPosition: position)
-            savePosition()
-            UIApplication.shared.isIdleTimerDisabled = false
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
+    }
+
+    private func readerChromeSurface(size: CGSize) -> some View {
+        let isStripShape = readerIsStripShape(for: size)
+        return readerColumn(isStripShape: isStripShape)
+            .background(Color(uiColor: .systemBackground))
+            .toolbar {
+                readerToolbar(isStripShape: isStripShape)
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+            .toolbarBackgroundVisibility(
+                chromeVisible(isStripShape: isStripShape) ? .visible : .hidden,
+                for: .navigationBar
+            )
+    }
+
+    private func readerResizeHandling(size: CGSize) -> some View {
+        readerChromeSurface(size: size)
+            // §2/§4.6: resize pauses playback; resume once the size settles.
+            .onChange(of: size) { old, new in
+                guard old != .zero, old != new else { return }
+                if isPlaying { wasPlayingBeforeResize = true; isPlaying = false }
+                resizeSettleCounter += 1
+            }
+            .task(id: resizeSettleCounter) {
+                guard resizeSettleCounter > 0 else { return }
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled else { return }
+                guard wasPlayingBeforeResize else { return }
+                wasPlayingBeforeResize = false
+                // #112: resume only the resize pause itself. A play/pause (or
+                // peek) during the settle window clears the flag at its call
+                // site, and !isPlaying keeps a user-started playback from
+                // being double-started here.
+                if !isPlaying, !showsPeek { isPlaying = true }
+            }
+    }
+
+    private func readerSessionLifecycle(size: CGSize) -> some View {
+        readerResizeHandling(size: size)
+            .task { await loadBook() }
+            .onDisappear {
+                // [stats #32] Flush even mid-play (isPlaying may still be true here).
+                // Pending debounced speed/font saves are moot: savePosition()
+                // below saves the whole context, override values included.
+                wpmSaveBox.cancel()
+                stripFontSaveBox.cancel()
+                fullPageSearch.cancel()
                 pushToReadController.reset()
-                wasPlayingBeforeResize = false // #112: no auto-resume after backgrounding
-                if isPlaying { isPlaying = false }
-                // Teleprompter pauses itself on background; clear the mirror
-                // so this save flushes even if the child handler runs later.
-                teleprompterPlaying = false
+                _ = statsRecorder.flush(book: book, context: modelContext,
+                                        currentWords: wordsThisSession, currentSeconds: playingSeconds,
+                                        endPosition: position)
                 savePosition()
-            } else {
-                // Settings may have changed in another scene or via inbound
-                // sync while the reader was inactive (#113).
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active {
+                    pushToReadController.reset()
+                    wasPlayingBeforeResize = false // #112: no auto-resume after backgrounding
+                    if isPlaying { isPlaying = false }
+                    // Teleprompter pauses itself on background; clear the mirror
+                    // so this save flushes even if the child handler runs later.
+                    teleprompterPlaying = false
+                    savePosition()
+                } else {
+                    // Settings may have changed in another scene or via inbound
+                    // sync while the reader was inactive (#113).
+                    applyLivePacingRefresh()
+                }
+            }
+    }
+
+    private func readerPlaybackObservers(size: CGSize) -> some View {
+        readerSessionLifecycle(size: size)
+            .onChange(of: isPlaying) { _, playing in
+                if !playing { pushToReadController.reset() }
+                UIApplication.shared.isIdleTimerDisabled = playing && keepScreenAwake
+                if playing {
+                    // [stats #32] Open a stats segment at the resume position.
+                    statsRecorder.beginSegmentIfNeeded(position: position, at: Date())
+                    scheduleControlsAutoHide()
+                }
+                else { showsControls = true; savePosition() }
+            }
+            .onChange(of: pushToRead) { _, _ in pushToReadController.reset() }
+            // §11 live effect: pacing edits re-time the current frame immediately.
+            .onChange(of: smartPacing) { _, _ in applyLivePacingRefresh() }
+            .onChange(of: rampIn) { _, _ in applyLivePacingRefresh() }
+            .onChange(of: book.settings?.pacingConfigJSON) { _, _ in applyLivePacingRefresh() }
+            .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
                 applyLivePacingRefresh()
             }
-        }
-        .onChange(of: isPlaying) { _, playing in
-            if !playing { pushToReadController.reset() }
-            UIApplication.shared.isIdleTimerDisabled = playing && keepScreenAwake
-            if playing {
-                // [stats #32] Open a stats segment at the resume position.
-                statsRecorder.beginSegmentIfNeeded(position: position, at: Date())
-                scheduleControlsAutoHide()
-            }
-            else { showsControls = true; savePosition() }
-        }
-        .onChange(of: pushToRead) { _, _ in pushToReadController.reset() }
-        // §11 live effect: pacing edits re-time the current frame immediately.
-        .onChange(of: smartPacing) { _, _ in applyLivePacingRefresh() }
-        .onChange(of: rampIn) { _, _ in applyLivePacingRefresh() }
-        .onChange(of: book.settings?.pacingConfigJSON) { _, _ in applyLivePacingRefresh() }
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-            applyLivePacingRefresh()
-        }
-        .onChange(of: mode) { old, new in
-            if pushToReadController.isHolding {
-                pushToReadController.reset()
-                wasPlayingBeforeResize = false // #112
-                if isPlaying { isPlaying = false }
-            }
-            lastReaderMode = new.rawValue
-            if new == .fullPage && old == .rsvp {
-                highlightToken = position.tokenIndex
-            }
-            if new == .rsvp && old == .fullPage {
-                // §5 sync: RSVP resumes at the Full Page visible word approx.
-                if firstVisibleToken != position.tokenIndex {
-                    setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: firstVisibleToken))
+    }
+
+    private func readerModeObservers(size: CGSize) -> some View {
+        readerPlaybackObservers(size: size)
+            .onChange(of: mode) { old, new in
+                if pushToReadController.isHolding {
+                    pushToReadController.reset()
+                    wasPlayingBeforeResize = false // #112
+                    if isPlaying { isPlaying = false }
                 }
-            }
-            if new == .teleprompter {
-                teleStartToken = position.tokenIndex
-                // RSVP isPlaying must not stay true under Teleprompter:
-                // savePosition only flushes stats when playback is paused.
-                if isPlaying { isPlaying = false }
-            }
-            if old == .teleprompter { teleprompterPlaying = false }
-        }
-        .onChange(of: showsPeek) { _, peek in
-            if peek { wasPlayingBeforeResize = false; isPlaying = false } // #112
-        }
-        .onChange(of: position) { _, newPosition in
-            // §5/#21: first entry into a verse/code block asks once per
-            // book how RSVP should step through preserved lines.
-            guard verseChoiceStored == nil, !verseBlocks.isEmpty,
-                  VerseLineStepper.verseBlock(containing: newPosition.tokenIndex, chapterIndex: newPosition.chapterIndex, in: verseBlocks) != nil
-            else { return }
-            wasPlayingBeforeResize = false; isPlaying = false // #112
-            showsVerseChoice = true
-        }
-        .alert("Poetry or code detected", isPresented: $showsVerseChoice) {
-            Button("Step line by line") { storeVerseChoice("line") }
-            Button("Read as words") { storeVerseChoice("words") }
-        } message: {
-            Text("This book has verse or code with preserved line breaks. RSVP can step one line at a time instead of reflowing it into prose words. Your choice is remembered for this book.")
-        }
-        .focusable()
-        .onKeyPress(phases: [.down, .repeat, .up]) { press in handleKey(press) }
-        // §4.6 batched saves every 5s while playing.
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
-                if isPlaying || teleprompterPlaying { savePosition() }
-            }
-        }
-        .alert("Session recap", isPresented: $showsRecap) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(recapText)
-        }
-        .sheet(isPresented: compactPeekBinding) {
-            if let peekModel {
-                NavigationStack {
-                    SentencePeekView(model: peekModel, chapterIndex: position.chapterIndex) { pos in
-                        setPosition(pos); showsPeek = false
-                    } onResume: { showsPeek = false }
-                    .navigationTitle("Sentence Peek")
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Resume") { showsPeek = false } } }
+                lastReaderMode = new.rawValue
+                if new == .fullPage && old == .rsvp {
+                    highlightToken = position.tokenIndex
                 }
-                .presentationDetents([.medium, .large])
+                if new == .rsvp && old == .fullPage {
+                    // §5 sync: RSVP resumes at the Full Page visible word approx.
+                    if firstVisibleToken != position.tokenIndex {
+                        setPosition(BookPosition(chapterIndex: position.chapterIndex, tokenIndex: firstVisibleToken))
+                    }
+                }
+                if new == .teleprompter {
+                    teleStartToken = position.tokenIndex
+                    // RSVP isPlaying must not stay true under Teleprompter:
+                    // savePosition only flushes stats when playback is paused.
+                    if isPlaying { isPlaying = false }
+                }
+                if old == .teleprompter { teleprompterPlaying = false }
             }
-        }
-        // #24 hook: search-in-book sheet over the persisted index. A tap
-        // sets the shared §4.2 position, so it jumps in RSVP and Full
-        // Page alike; highlighting applies when Full Page is showing.
-        .sheet(isPresented: $showsSearchInBook) {
-            SearchInBookView(
-                chapterTitles: chapterTitles,
-                tokenCacheFileName: book.tokenCacheFileName,
-                isPdfPageMode: book.isPdfPageMode,
-                preloadedChapters: chapters.isEmpty ? nil : chapters
-            ) { pos in
+            .onChange(of: showsPeek) { _, peek in
+                if peek { wasPlayingBeforeResize = false; isPlaying = false } // #112
+            }
+            .onChange(of: position) { _, newPosition in
+                // §5/#21: first entry into a verse/code block asks once per
+                // book how RSVP should step through preserved lines.
+                guard verseChoiceStored == nil, !verseBlocks.isEmpty,
+                      VerseLineStepper.verseBlock(containing: newPosition.tokenIndex, chapterIndex: newPosition.chapterIndex, in: verseBlocks) != nil
+                else { return }
                 wasPlayingBeforeResize = false; isPlaying = false // #112
-                setPosition(pos)
-                highlightToken = pos.tokenIndex
+                showsVerseChoice = true
             }
-        }
-        .sheet(isPresented: $showsContents) {
-            ReaderContentsView(
-                chapterTitles: chapterTitles.isEmpty ? chapters.indices.map { "Chapter \($0 + 1)" } : chapterTitles,
-                chapterWordCounts: chapters.map(\.count),
-                currentChapter: position.chapterIndex,
-                currentToken: position.tokenIndex,
-                wpm: pacer.wpm,
-                onSelectChapter: { index in
-                    showsContents = false
-                    setPosition(BookPosition(chapterIndex: index, tokenIndex: 0))
-                },
-                onShowBookSettings: {
-                    showsContents = false
-                    showsBookSettings = true
-                })
-        }
-        .sheet(isPresented: $showsBookSettings) {
-            NavigationStack {
-                PerBookSettingsView(book: book)
+            .alert("Poetry or code detected", isPresented: $showsVerseChoice) {
+                Button("Step line by line") { storeVerseChoice("line") }
+                Button("Read as words") { storeVerseChoice("words") }
+            } message: {
+                Text("This book has verse or code with preserved line breaks. RSVP can step one line at a time instead of reflowing it into prose words. Your choice is remembered for this book.")
             }
-        }
-        .onChange(of: showsBookSettings) { _, showing in
-            if !showing { applyLivePacingRefresh() }
-        }
-        } // NavigationStack
-        readingProgressBar
-        } // ZStack
-        }
+    }
+
+    private func readerKeyboard(size: CGSize) -> some View {
+        readerModeObservers(size: size)
+            .focusable()
+            .onKeyPress(phases: [.down, .repeat, .up]) { press in handleKey(press) }
+    }
+
+    /// §4.6 batched saves every 5s while playing. Isolated so the save
+    /// loop is not type-checked as part of the rest of the reader tree.
+    private func readerSaveLoop(size: CGSize) -> some View {
+        readerKeyboard(size: size)
+            .task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(5))
+                    if isPlaying || teleprompterPlaying { savePosition() }
+                }
+            }
+    }
+
+    private func readerPresentations(size: CGSize) -> some View {
+        readerSaveLoop(size: size)
+            .alert("Session recap", isPresented: $showsRecap) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(recapText)
+            }
+            .sheet(isPresented: compactPeekBinding) {
+                if let peekModel {
+                    NavigationStack {
+                        SentencePeekView(model: peekModel, chapterIndex: position.chapterIndex) { pos in
+                            setPosition(pos); showsPeek = false
+                        } onResume: { showsPeek = false }
+                        .navigationTitle("Sentence Peek")
+                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Resume") { showsPeek = false } } }
+                    }
+                    .presentationDetents([.medium, .large])
+                }
+            }
+            // #24 hook: search-in-book sheet over the persisted index. A tap
+            // sets the shared §4.2 position, so it jumps in RSVP and Full
+            // Page alike; highlighting applies when Full Page is showing.
+            .sheet(isPresented: $showsSearchInBook) {
+                SearchInBookView(
+                    chapterTitles: chapterTitles,
+                    tokenCacheFileName: book.tokenCacheFileName,
+                    isPdfPageMode: book.isPdfPageMode,
+                    preloadedChapters: chapters.isEmpty ? nil : chapters
+                ) { pos in
+                    wasPlayingBeforeResize = false; isPlaying = false // #112
+                    setPosition(pos)
+                    highlightToken = pos.tokenIndex
+                }
+            }
+            .sheet(isPresented: $showsContents) {
+                ReaderContentsView(
+                    chapterTitles: chapterTitles.isEmpty ? chapters.indices.map { "Chapter \($0 + 1)" } : chapterTitles,
+                    chapterWordCounts: chapters.map(\.count),
+                    currentChapter: position.chapterIndex,
+                    currentToken: position.tokenIndex,
+                    wpm: pacer.wpm,
+                    onSelectChapter: { index in
+                        showsContents = false
+                        setPosition(BookPosition(chapterIndex: index, tokenIndex: 0))
+                    },
+                    onShowBookSettings: {
+                        showsContents = false
+                        showsBookSettings = true
+                    })
+            }
+            .sheet(isPresented: $showsBookSettings) {
+                NavigationStack {
+                    PerBookSettingsView(book: book)
+                }
+            }
+            .onChange(of: showsBookSettings) { _, showing in
+                if !showing { applyLivePacingRefresh() }
+            }
+    }
+
+    private func readerPresented(size: CGSize) -> some View {
+        readerPresentations(size: size)
     }
 
     private var compactPeekBinding: Binding<Bool> {
