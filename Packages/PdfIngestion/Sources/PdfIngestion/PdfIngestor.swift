@@ -520,6 +520,14 @@ public enum PdfIngestor {
                     chapterSourceLength = paragraphBase + originalLength
 
                     let titleKey = boundary.title.map(ExtractedLine.normalize) ?? ""
+                    // Split joined text on whitespace, tracking char offsets.
+                    // Work on the Character array so each flush is O(1) in
+                    // the paragraph prefix (#123): `String.index(_:offsetBy:)`
+                    // walks from `startIndex` on every token.
+                    let chars = Array(joined)
+                    let firstNonWhitespaceIndex = chars.firstIndex(where: { !$0.isWhitespace })
+                    let lastNonWhitespaceIndex = chars.lastIndex(where: { !$0.isWhitespace })
+                    let normalizedSourceLines = paragraph.map { ExtractedLine.normalize($0.text) }
                     var tokenRangeStart: Int? = nil
                     var tokenText = ""
                     func flushToken(endCharIndex: Int) {
@@ -527,17 +535,18 @@ public enum PdfIngestor {
                         let sourceLineIndex = start < sourceLinePerCharacter.count
                             ? sourceLinePerCharacter[start] : 0
                         let sourceLine = paragraph[sourceLineIndex]
-                        let isLastTokenOfParagraph = endCharIndex >= joined.count
-                            || joined[joined.index(joined.startIndex, offsetBy: endCharIndex)...].firstIndex(where: { !$0.isWhitespace }) == nil
+                        // Last token: nothing but whitespace remains after it.
+                        let isLastTokenOfParagraph = lastNonWhitespaceIndex.map { endCharIndex > $0 } ?? true
                         // #136: pass the next token so contextual
                         // abbreviations (sentence-final `etc.`) class
                         // like RsvpEngine in the production PDF stream.
                         let nextTokenText: String? = {
-                            guard endCharIndex < joined.count else { return nil }
-                            let suffix = joined[joined.index(joined.startIndex, offsetBy: endCharIndex)...]
-                            let trimmed = suffix.drop(while: { $0.isWhitespace })
-                            guard !trimmed.isEmpty else { return nil }
-                            return String(trimmed.prefix(while: { !$0.isWhitespace }))
+                            var index = endCharIndex
+                            while index < chars.count, chars[index].isWhitespace { index += 1 }
+                            guard index < chars.count else { return nil }
+                            let nextStart = index
+                            while index < chars.count, !chars[index].isWhitespace { index += 1 }
+                            return String(chars[nextStart..<index])
                         }()
                         let token = Token(
                             text: tokenText,
@@ -547,11 +556,9 @@ public enum PdfIngestor {
                             // the original paragraph text (dropped
                             // hyphens/line breaks still count there).
                             characterOffset: paragraphBase + (start < originalOffsetPerCharacter.count ? originalOffsetPerCharacter[start] : start),
-                            isParagraphStart: start == joined.firstIndex(where: { !$0.isWhitespace }).map {
-                                joined.distance(from: joined.startIndex, to: $0)
-                            },
+                            isParagraphStart: start == firstNonWhitespaceIndex,
                             isHeading: !titleKey.isEmpty
-                                && ExtractedLine.normalize(sourceLine.text) == titleKey,
+                                && normalizedSourceLines[sourceLineIndex] == titleKey,
                             isItalic: sourceLine.isItalic,
                             isBold: sourceLine.isBold,
                             punctuationClass: PdfTokenizer.punctuationClass(
@@ -566,8 +573,6 @@ public enum PdfIngestor {
                         tokenRangeStart = nil
                         tokenText = ""
                     }
-                    // Split joined text on whitespace, tracking char offsets.
-                    let chars = Array(joined)
                     for (charIndex, ch) in chars.enumerated() {
                         if ch.isWhitespace {
                             flushToken(endCharIndex: charIndex)
