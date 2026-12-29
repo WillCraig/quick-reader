@@ -734,7 +734,21 @@ public actor BookImporter {
     /// Also opportunistically copies a legacy local-only source into the
     /// iCloud Drive container when policy says it belongs there
     /// (copy-never-delete; see `BookFileStore.migrateSourceIfNeeded`).
-    public func rebuild(sourceFileName: String, directory: URL? = nil) async throws -> PreparedBook {
+    ///
+    /// `previouslyOCR` is the Book record's `isOCR` flag. Token caches
+    /// never sync, and `PdfIngestor.ingest` classifies a scan as page
+    /// mode with no tokens, so an OCR'd book would otherwise rebuild
+    /// into an empty stream (#234). When the book was already made
+    /// readable, this regenerates OCR text from the source. First-time
+    /// OCR stays a user tap; this path only rebuilds text the user
+    /// already asked for. If OCR cannot produce tokens, the page-mode
+    /// parse is returned so callers can restore page view and
+    /// “Make readable”.
+    public func rebuild(
+        sourceFileName: String,
+        directory: URL? = nil,
+        previouslyOCR: Bool = false
+    ) async throws -> PreparedBook {
         let store = Self.resolveBookFileStore(directory: directory)
         let sourceURL = try await Self.downloadedSourceURL(
             sourceFileName: sourceFileName, store: store
@@ -744,11 +758,32 @@ public actor BookImporter {
         do { data = try Data(contentsOf: sourceURL) }
         catch { throw ImporterError.unreadable("“\(sourceFileName)” couldn't be read. \(error.localizedDescription)") }
         let ext = (sourceFileName as NSString).pathExtension.lowercased()
-        let prepared = try Self.parseBook(
+        let cacheName = UUID().uuidString + ".tokens.json"
+        var prepared = try Self.parseBook(
             data: data, ext: ext, fileName: sourceFileName,
             hash: Self.fileHash(data: data), sourceName: sourceFileName,
-            cacheName: UUID().uuidString + ".tokens.json"
+            cacheName: cacheName
         )
+        if previouslyOCR, prepared.format == .pdf, prepared.isPdfPageMode {
+            do {
+                let result = try await PdfIngestor.makeReadable(pdf: data)
+                if !result.tokens.isEmpty {
+                    prepared = Self.prepared(
+                        fromReflow: result,
+                        hash: Self.fileHash(data: data),
+                        sourceName: sourceFileName,
+                        cacheName: cacheName,
+                        fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent
+                    )
+                    prepared.isOCR = true
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Keep the page-mode parse: callers restore page view so
+                // “Make readable” is available again.
+            }
+        }
         try writeCache(prepared.tokenCache(), name: prepared.tokenCacheFileName, directory: store.cacheDirectory)
         return prepared
     }
@@ -1273,6 +1308,40 @@ extension Book {
         }
         wordCount = prepared.wordCount
         chapterCount = prepared.chapters.count
+    }
+
+    /// #234: writes a rebuilt cache onto the Book, including page-mode /
+    /// OCR flags. Settings rebuild and Reader missing-cache recovery both
+    /// call this so a scanned PDF cannot be left as an empty text reader
+    /// with no “Make readable” button.
+    public func applyRebuiltCache(from prepared: PreparedBook) {
+        tokenCacheFileName = prepared.tokenCacheFileName
+        fileHash = prepared.fileHash
+        isOCR = prepared.isOCR
+        isPdfPageMode = prepared.isPdfPageMode
+        pdfPageCount = prepared.pdfPageCount
+        ingestionDescription = prepared.ingestionDescription
+        syncChapterRecords(from: prepared)
+    }
+}
+
+/// Shared Settings rebuild + Reader missing-cache recovery (#234).
+enum BookCacheRebuild {
+    /// Rebuilds the token cache from the stored source and writes the
+    /// result onto `book`. Callers still save the context and delete any
+    /// superseded cache after a successful save.
+    @MainActor
+    static func rebuildAndApply(book: Book, directory: URL? = nil) async throws -> PreparedBook {
+        guard let sourceFileName = book.sourceFileName, !sourceFileName.isEmpty else {
+            throw ImporterError.unreadable("This book has no stored source file.")
+        }
+        let prepared = try await BookImporter().rebuild(
+            sourceFileName: sourceFileName,
+            directory: directory,
+            previouslyOCR: book.isOCR
+        )
+        book.applyRebuiltCache(from: prepared)
+        return prepared
     }
 }
 
