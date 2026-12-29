@@ -159,14 +159,19 @@ public final class PositionRecord {
     public var book: Book?
     public var chapterIndex: Int = 0
     public var tokenIndex: Int = 0
+    /// Path B scanned-PDF page (#237). Additive default 0 so existing
+    /// stores lightweight-migrate; `(chapterIndex, tokenIndex)` stays the
+    /// OCR/text resume cursor and is not overloaded with a page number.
+    public var pdfPageIndex: Int = 0
     public var updatedAt: Date = Date()
     /// Seconds played in the session that wrote this position. The §9 sync
     /// conflict rule ("further wins only if newer and played ≥ 30 s") needs it.
     public var lastSessionSeconds: Double = 0
 
-    public init(chapterIndex: Int = 0, tokenIndex: Int = 0) {
+    public init(chapterIndex: Int = 0, tokenIndex: Int = 0, pdfPageIndex: Int = 0) {
         self.chapterIndex = chapterIndex
         self.tokenIndex = tokenIndex
+        self.pdfPageIndex = pdfPageIndex
     }
 
     public var bookPosition: BookPosition {

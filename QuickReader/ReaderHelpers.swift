@@ -1,6 +1,7 @@
 import CoreText
 import Foundation
 import RsvpEngine
+import SwiftData
 
 // Pure, testable reader helpers (SPEC §4.1 ORP anchor, §4.5 sentence peek,
 // §5 two-way token sync, §7.4 duplicate detection). No UIKit here so the
@@ -636,5 +637,98 @@ public enum PdfPagePaneLoadPolicy {
         case .renderFailed:
             return "This page couldn't be rendered."
         }
+    }
+}
+
+// MARK: - PDF Path B page position (#237)
+
+/// Clamp and restore the last viewed scanned-PDF page. Page index is
+/// 0-based; a never-opened scan restores page 1 (`0`). The text resume
+/// cursor `(chapterIndex, tokenIndex)` is intentionally unused here.
+public enum PdfPagePositionPolicy {
+    public static let defaultPageIndex = 0
+
+    public static func clamped(pageIndex: Int, pageCount: Int) -> Int {
+        guard pageCount > 0 else { return defaultPageIndex }
+        return min(max(pageIndex, 0), pageCount - 1)
+    }
+
+    /// Prefer the newer of the SwiftData page and the crash-safe file.
+    /// A missing page on either side falls back to the other, then page 1.
+    public static func restoredPageIndex(
+        storedPageIndex: Int?,
+        storedUpdatedAt: Date?,
+        file: PersistedPosition?,
+        pageCount: Int,
+        now: Date = Date()
+    ) -> Int {
+        let validFile = file.flatMap { candidate -> PersistedPosition? in
+            candidate.isValid(asOf: now) ? candidate : nil
+        }
+        let filePage = validFile?.pdfPageIndex
+        let chosen: Int
+        switch (validFile, storedUpdatedAt) {
+        case (nil, nil), (nil, _?):
+            chosen = storedPageIndex ?? defaultPageIndex
+        case let (file?, nil):
+            chosen = file.pdfPageIndex ?? storedPageIndex ?? defaultPageIndex
+        case let (file?, storedAt?):
+            if file.updatedAt > storedAt {
+                chosen = filePage ?? storedPageIndex ?? defaultPageIndex
+            } else if storedAt > file.updatedAt {
+                chosen = storedPageIndex ?? filePage ?? defaultPageIndex
+            } else {
+                chosen = filePage ?? storedPageIndex ?? defaultPageIndex
+            }
+        }
+        return clamped(pageIndex: chosen, pageCount: pageCount)
+    }
+}
+
+/// Writes and reads the Path B page through the same SwiftData position
+/// record and crash-safe file the reader already uses for word resume.
+@MainActor
+public enum PdfPagePositionStore {
+    public static func save(
+        book: Book,
+        pageIndex: Int,
+        context: ModelContext,
+        fileStore: PositionFileStore,
+        sessionSeconds: Double = 0,
+        now: Date = Date()
+    ) throws {
+        let clamped = PdfPagePositionPolicy.clamped(
+            pageIndex: pageIndex,
+            pageCount: book.pdfPageCount
+        )
+        let record = book.position ?? PositionRecord(chapterIndex: 0, tokenIndex: 0)
+        if book.position == nil { book.position = record }
+        record.pdfPageIndex = clamped
+        record.updatedAt = now
+        record.lastSessionSeconds = sessionSeconds
+        book.lastReadAt = now
+        context.saveOrLog("save scanned PDF page")
+        try fileStore.save(PersistedPosition(
+            bookID: book.id,
+            chapterIndex: record.chapterIndex,
+            tokenIndex: record.tokenIndex,
+            updatedAt: now,
+            sessionSeconds: sessionSeconds,
+            pdfPageIndex: clamped
+        ))
+    }
+
+    public static func restoredPageIndex(
+        book: Book,
+        fileStore: PositionFileStore,
+        now: Date = Date()
+    ) -> Int {
+        PdfPagePositionPolicy.restoredPageIndex(
+            storedPageIndex: book.position?.pdfPageIndex,
+            storedUpdatedAt: book.position?.updatedAt,
+            file: fileStore.load(bookID: book.id, now: now),
+            pageCount: book.pdfPageCount,
+            now: now
+        )
     }
 }

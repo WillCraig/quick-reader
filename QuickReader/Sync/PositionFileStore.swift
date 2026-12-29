@@ -28,33 +28,40 @@ public struct PersistedPosition: Codable, Equatable, Sendable {
     public var updatedAt: Date
     /// Seconds played in the session that wrote this position.
     public var sessionSeconds: Double
+    /// Path B scanned-PDF page (#237). Optional so files written before
+    /// this field still decode; `nil` means "no page recorded".
+    public var pdfPageIndex: Int?
 
     public init(
         bookID: UUID,
         chapterIndex: Int,
         tokenIndex: Int,
         updatedAt: Date,
-        sessionSeconds: Double
+        sessionSeconds: Double,
+        pdfPageIndex: Int? = nil
     ) {
         self.bookID = bookID
         self.chapterIndex = chapterIndex
         self.tokenIndex = tokenIndex
         self.updatedAt = updatedAt
         self.sessionSeconds = sessionSeconds
+        self.pdfPageIndex = pdfPageIndex
     }
 
     public init(
         bookID: UUID,
         position: BookPosition,
         updatedAt: Date,
-        sessionSeconds: Double
+        sessionSeconds: Double,
+        pdfPageIndex: Int? = nil
     ) {
         self.init(
             bookID: bookID,
             chapterIndex: position.chapterIndex,
             tokenIndex: position.tokenIndex,
             updatedAt: updatedAt,
-            sessionSeconds: sessionSeconds
+            sessionSeconds: sessionSeconds,
+            pdfPageIndex: pdfPageIndex
         )
     }
 
@@ -81,6 +88,7 @@ public struct PersistedPosition: Codable, Equatable, Sendable {
     public func isValid(asOf now: Date) -> Bool {
         chapterIndex >= 0
             && tokenIndex >= 0
+            && (pdfPageIndex.map { $0 >= 0 } ?? true)
             && sessionSeconds.isFinite
             && sessionSeconds >= 0
             && updatedAt <= now.addingTimeInterval(Self.maximumFutureClockSkew)
@@ -114,7 +122,8 @@ public struct PersistedPosition: Codable, Equatable, Sendable {
             chapterIndex: chapter,
             tokenIndex: token,
             updatedAt: updatedAt,
-            sessionSeconds: sessionSeconds
+            sessionSeconds: sessionSeconds,
+            pdfPageIndex: pdfPageIndex
         )
     }
 
@@ -346,13 +355,15 @@ public final class BatchedPositionWriter: @unchecked Sendable {
         bookID: UUID,
         position: BookPosition,
         updatedAt: Date = Date(),
-        sessionSeconds: Double
+        sessionSeconds: Double,
+        pdfPageIndex: Int? = nil
     ) {
         schedule(PersistedPosition(
             bookID: bookID,
             position: position,
             updatedAt: updatedAt,
-            sessionSeconds: sessionSeconds
+            sessionSeconds: sessionSeconds,
+            pdfPageIndex: pdfPageIndex
         ))
     }
 
