@@ -51,6 +51,17 @@
                ReferencedContainer = "container:QuickReader.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "1DD5A6DA0F6DD2D954D861EB"
+               BuildableName = "QuickReaderWidgetTests.xctest"
+               BlueprintName = "QuickReaderWidgetTests"
+               ReferencedContainer = "container:QuickReader.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
       <CommandLineArguments>
       </CommandLineArguments>
