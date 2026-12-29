@@ -466,12 +466,41 @@ public struct BookFileStore: Sendable {
         }
         for name in tokenCacheFileNames {
             urls.insert(cacheURL(forFileName: name))
+            // #124/#248: embedded-image bytes live in a sidecar directory
+            // beside the cache JSON, so count its files too.
+            urls.insert(cacheDirectory.appendingPathComponent(
+                TokenCacheStore.imageSidecarDirectoryName(forTokenCacheFileName: name),
+                isDirectory: true
+            ))
         }
         var total: Int64 = 0
         for url in urls {
-            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                total += Int64(size)
-            }
+            total += bytesUsed(at: url, fileManager: fileManager)
+        }
+        return total
+    }
+
+    /// Bytes for one file, or every regular file under a directory
+    /// (token-cache image sidecars). Missing paths and iCloud
+    /// placeholders (the real URL does not exist yet) count 0.
+    private func bytesUsed(at url: URL, fileManager: FileManager) -> Int64 {
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return 0 }
+        if !isDirectory.boolValue {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return Int64(size)
+        }
+        guard let enumerator = fileManager.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: []
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let child as URL in enumerator {
+            guard let values = try? child.resourceValues(
+                forKeys: [.isRegularFileKey, .fileSizeKey]
+            ), values.isRegularFile == true else { continue }
+            total += Int64(values.fileSize ?? 0)
         }
         return total
     }

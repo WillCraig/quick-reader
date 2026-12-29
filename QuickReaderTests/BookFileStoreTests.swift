@@ -455,12 +455,17 @@ struct BookFileStoreDefaultAndUsageTests {
         _ = try writeFile("b.epub", bytes: 60, in: iCloud)
         _ = try writeFile(".c.epub.icloud", bytes: 12, in: iCloud)
         _ = try writeFile("a.tokens.json", bytes: 40, in: local)
+        let sidecar = local.appendingPathComponent("a.tokens.json.images", isDirectory: true)
+        try FileManager.default.createDirectory(at: sidecar, withIntermediateDirectories: true)
+        _ = try writeFile("0", bytes: 30, in: sidecar)
+        _ = try writeFile("1", bytes: 20, in: sidecar)
         let store = makeStore(local: local, iCloud: iCloud, enabled: true)
         let total = store.diskUsageBytes(
             sourceFileNames: ["a.epub", "b.epub", "c.epub", "missing.epub", "a.epub"],
             tokenCacheFileNames: ["a.tokens.json", "missing.tokens.json"]
         )
-        #expect(total == 200)
+        // 100 + 60 sources, 40 cache, 30 + 20 image sidecar files (#248).
+        #expect(total == 250)
     }
 }
 

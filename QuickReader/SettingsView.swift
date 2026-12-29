@@ -144,19 +144,16 @@ struct SettingsView: View {
     // MARK: Data helpers (§11 Data, #35)
 
     private func refreshStorageUsed() {
-        storageUsedText = Self.byteCountText(Self.storageUsedBytes())
+        storageUsedText = Self.byteCountText(storageUsedBytes())
     }
 
-    /// Total bytes of stored book files + token caches (§9 container dir).
-    private static func storageUsedBytes() -> Int64 {
-        let directory = BookImporter.containerDirectory()
-        guard let contents = try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]
-        ) else { return 0 }
-        return contents.reduce(Int64(0)) { total, url in
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            return total + Int64(size)
-        }
+    /// Total bytes of stored book files + token caches (#248): sources in
+    /// both local and iCloud locations, local caches, and image sidecars.
+    private func storageUsedBytes() -> Int64 {
+        BookFileStore.makeDefault().diskUsageBytes(
+            sourceFileNames: books.compactMap(\.sourceFileName),
+            tokenCacheFileNames: books.compactMap(\.tokenCacheFileName)
+        )
     }
 
     private static func byteCountText(_ bytes: Int64) -> String {
