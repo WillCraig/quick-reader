@@ -766,6 +766,50 @@ private struct BlockTopPreferenceKey: PreferenceKey {
     }
 }
 
+// MARK: - Pagination landing (#236)
+
+/// Paginated Full Page reuses one view across chapter changes, so
+/// `@State` paging anchors survive TOC/search jumps. Landing after
+/// re-pagination must ignore the previous chapter's `anchorToken`
+/// when `highlightToken` did not change (Contents sets 0; a search
+/// hit can repeat the same token index). Same-chapter layout changes
+/// still keep the current page anchor for §5 RSVP sync.
+struct FullPagePaginationLanding: Equatable, Sendable {
+    var landedChapterIndex: Int?
+    var highlightToken: Int?
+    var anchorToken: Int?
+    var targetToken: Int?
+
+    /// Parent `highlightToken` changed (RSVP jump, TOC, or search).
+    mutating func applyHighlight(_ token: Int?) {
+        highlightToken = token
+        targetToken = token
+        if let token {
+            anchorToken = token
+        }
+    }
+
+    /// Page turns update the visible-word anchor only; highlight stays put.
+    mutating func applyPageTurn(firstVisibleToken: Int) {
+        anchorToken = firstVisibleToken
+    }
+
+    /// Token to land on after measuring pages for `chapterIndex`.
+    mutating func tokenAfterPagination(chapterIndex: Int) -> Int {
+        let chapterChanged = landedChapterIndex != chapterIndex
+        let token: Int
+        if chapterChanged {
+            token = highlightToken ?? 0
+            anchorToken = token
+            targetToken = highlightToken
+        } else {
+            token = anchorToken ?? highlightToken ?? targetToken ?? 0
+        }
+        landedChapterIndex = chapterIndex
+        return token
+    }
+}
+
 // MARK: - SwiftUI wrapper with TOC + search + pagination (§5)
 
 struct FullPageReaderView: View {
@@ -801,10 +845,10 @@ struct FullPageReaderView: View {
     @State private var searchText = ""
     @State private var footnoteText: String?
     @State private var firstVisibleToken: Int = 0
-    @State private var targetToken: Int?
-    // Pagination state (§5/#18)
+    // Pagination state (§5/#18). Landing policy lives in
+    // `FullPagePaginationLanding` so chapter jumps stay unit-testable (#236).
     @State private var currentPage = 0
-    @State private var anchorToken: Int?
+    @State private var paginationLanding = FullPagePaginationLanding()
     @State private var suppressPageReport = false
     @State private var layoutSignature = ""
     @State private var pageBlocks: [ContentBlock] = []
@@ -847,17 +891,15 @@ struct FullPageReaderView: View {
             .task(id: signature) {
                 guard isPaginated else { return }
                 let measured = await measurePages(width: width, height: height)
+                guard !Task.isCancelled else { return }
                 pageBlocks = measured.0
                 pages = measured.1
                 layoutSignature = signature
-                // Land on the page holding the RSVP anchor word (§5 sync).
-                let anchor = anchorToken ?? highlightToken ?? targetToken ?? 0
-                landOnPage(BlockPaginator.pageIndex(containing: anchor, in: measured.0, pages: measured.1))
+                landAfterPagination(blocks: measured.0, pages: measured.1)
             }
             .onChange(of: highlightToken) { _, new in
-                targetToken = new
+                paginationLanding.applyHighlight(new)
                 guard let new else { return }
-                anchorToken = new
                 if isPaginated, !pages.isEmpty {
                     landOnPage(BlockPaginator.pageIndex(containing: new, in: pageBlocks, pages: pages))
                 }
@@ -871,7 +913,7 @@ struct FullPageReaderView: View {
                 let firstBlock = pageBlocks.indices.contains(pages[page].lowerBound) ? pageBlocks[pages[page].lowerBound] : nil
                 let token = firstBlock?.firstTokenIndex ?? 0
                 firstVisibleToken = token
-                anchorToken = token
+                paginationLanding.applyPageTurn(firstVisibleToken: token)
                 if suppressPageReport {
                     suppressPageReport = false
                 } else {
@@ -941,7 +983,7 @@ struct FullPageReaderView: View {
             if let enlargedImage { imageZoomView(enlargedImage) }
         }
         .onAppear {
-            anchorToken = highlightToken
+            paginationLanding.applyHighlight(highlightToken)
             firstVisibleToken = highlightToken ?? 0
         }
     }
@@ -975,6 +1017,25 @@ struct FullPageReaderView: View {
         guard page != currentPage else { return }
         suppressPageReport = true
         currentPage = page
+    }
+
+    /// After re-pagination, land on the chapter jump target when the
+    /// chapter changed; otherwise keep the current page anchor (§5/#236).
+    private func landAfterPagination(blocks: [ContentBlock], pages: [Range<Int>]) {
+        paginationLanding.highlightToken = highlightToken
+        let chapterChanged = paginationLanding.landedChapterIndex != chapterIndex
+        let token = paginationLanding.tokenAfterPagination(chapterIndex: chapterIndex)
+        if chapterChanged {
+            firstVisibleToken = token
+        }
+        landOnPage(BlockPaginator.pageIndex(containing: token, in: blocks, pages: pages))
+    }
+
+    private func scrollToToken(_ token: Int, proxy: ScrollViewProxy) {
+        guard let block = block(containingToken: token, in: content.blocks) else { return }
+        // [a11y #36] §12: jump without animation under Reduce Motion.
+        if reduceMotion { proxy.scrollTo(block.firstTokenIndex, anchor: .top) }
+        else { withAnimation { proxy.scrollTo(block.firstTokenIndex, anchor: .top) } }
     }
 
     // MARK: Paginated (§18): TabView pages, swipe + buttons, instant turns
@@ -1038,10 +1099,12 @@ struct FullPageReaderView: View {
             }
         }
         .onChange(of: highlightToken) { _, new in
-            guard let new, let block = block(containingToken: new, in: content.blocks) else { return }
-            // [a11y #36] §12: jump without animation under Reduce Motion.
-            if reduceMotion { proxy.scrollTo(block.firstTokenIndex, anchor: .top) }
-            else { withAnimation { proxy.scrollTo(block.firstTokenIndex, anchor: .top) } }
+            guard let new else { return }
+            scrollToToken(new, proxy: proxy)
+        }
+        .onChange(of: chapterIndex) { _, _ in
+            // Chapter reuse can leave highlightToken unchanged (#236).
+            scrollToToken(highlightToken ?? 0, proxy: proxy)
         }
     }
 
@@ -1061,7 +1124,7 @@ struct FullPageReaderView: View {
             imageMaxHeight: imageMaxHeight,
             onTapToken: { token in
                 firstVisibleToken = token
-                anchorToken = token
+                paginationLanding.anchorToken = token
                 onPositionChange(token)
             },
             onLongPressToken: { lookup($0) },

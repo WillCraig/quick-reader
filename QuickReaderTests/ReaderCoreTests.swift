@@ -863,6 +863,76 @@ struct PaginationTests {
     }
 }
 
+@Suite("Full Page landing after chapter change (#236)")
+struct FullPageLandingTests {
+    @Test("Contents jump after paging lands on the new chapter start")
+    func contentsJumpAfterPaging() {
+        var landing = FullPagePaginationLanding()
+        landing.applyHighlight(0)
+        let start = landing.tokenAfterPagination(chapterIndex: 0)
+        #expect(start == 0)
+        // Paging updates the anchor, not highlightToken. TOC then sets
+        // highlightToken = 0 again, so onChange does not run.
+        landing.applyPageTurn(firstVisibleToken: 80)
+        let jumped = landing.tokenAfterPagination(chapterIndex: 1)
+        #expect(jumped == 0)
+    }
+
+    @Test("Search jump lands on the hit even when highlightToken is unchanged")
+    func searchJumpSameTokenIndex() {
+        var landing = FullPagePaginationLanding()
+        landing.applyHighlight(50)
+        let start = landing.tokenAfterPagination(chapterIndex: 0)
+        #expect(start == 50)
+        landing.applyPageTurn(firstVisibleToken: 120)
+        // Same token index in another chapter leaves highlightToken at 50.
+        let jumped = landing.tokenAfterPagination(chapterIndex: 1)
+        #expect(jumped == 50)
+    }
+
+    @Test("Same-chapter re-pagination keeps the current page anchor")
+    func sameChapterKeepsAnchor() {
+        var landing = FullPagePaginationLanding()
+        landing.applyHighlight(0)
+        let start = landing.tokenAfterPagination(chapterIndex: 0)
+        #expect(start == 0)
+        landing.applyPageTurn(firstVisibleToken: 80)
+        let relaid = landing.tokenAfterPagination(chapterIndex: 0)
+        #expect(relaid == 80)
+    }
+
+    @Test("Chapter jump with no highlight lands on the chapter start")
+    func chapterJumpWithoutHighlight() {
+        var landing = FullPagePaginationLanding()
+        landing.applyHighlight(nil)
+        let start = landing.tokenAfterPagination(chapterIndex: 0)
+        #expect(start == 0)
+        landing.applyPageTurn(firstVisibleToken: 40)
+        let jumped = landing.tokenAfterPagination(chapterIndex: 2)
+        #expect(jumped == 0)
+    }
+
+    @Test("Same-chapter landing falls back through highlight then target")
+    func sameChapterFallbacks() {
+        var landing = FullPagePaginationLanding()
+        landing.applyHighlight(0)
+        let start = landing.tokenAfterPagination(chapterIndex: 0)
+        #expect(start == 0)
+
+        landing.anchorToken = nil
+        landing.highlightToken = 12
+        landing.targetToken = 7
+        let highlightFallback = landing.tokenAfterPagination(chapterIndex: 0)
+        #expect(highlightFallback == 12)
+
+        landing.anchorToken = nil
+        landing.highlightToken = nil
+        landing.targetToken = 7
+        let targetFallback = landing.tokenAfterPagination(chapterIndex: 0)
+        #expect(targetFallback == 7)
+    }
+}
+
 @Suite("Dictionary term cleaning (§5, #22)")
 struct DictionaryTermTests {
     @Test("Strips surrounding punctuation and quotes")
