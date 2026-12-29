@@ -49,18 +49,22 @@ evidence section below, which is how the profile was created.
   `CloudKit` service entries remain. If Xcode ever asks about Push, it is
   not needed for this install. (Debug build, not an App Store build.)
 
-## Resume Widget (optional, one GUI toggle)
+## Resume Widget (App Group)
 
-The Resume Widget target ships in this build but starts in its empty
-state ("Import a book to begin") because the App Group
-`group.com.willcraig.QuickReader` is not entitled yet — CLI signed
-builds cannot register new App Groups ("No Accounts"); that
-registration needs one Xcode GUI session. Optional, after the app
-installs fine: select the **QuickReader** and **QuickReaderWidget**
-targets → Signing & Capabilities → + App Groups →
-`group.com.willcraig.QuickReader` on both, then Run again. The widget
-then shows your last book/word and taps resume it. Until then the app
-is unaffected.
+The Resume Widget reads the last-book snapshot from App Group
+`group.com.willcraig.QuickReader`. Both `QuickReader/QuickReader.entitlements`
+and `QuickReaderWidget/QuickReaderWidget.entitlements` declare that
+group (#101). Unsigned simulator builds (`CODE_SIGNING_ALLOWED=NO`)
+skip entitlement application, so the store fails closed and the widget
+shows "Can't show your last book" rather than the no-books copy.
+
+On a signed device or simulator build, Xcode must provision the App
+Group for team `R956U7L6NL`. If a CLI signed build fails with
+"No Accounts" / App Group provisioning, open the project in Xcode,
+confirm **QuickReader** and **QuickReaderWidget** → Signing &
+Capabilities → App Groups → `group.com.willcraig.QuickReader` on
+both, then Run again. Until the signed build can open the group, the
+app itself is unaffected.
 
 ## Import your first book
 

@@ -66,6 +66,24 @@ struct ResumeSnapshotTests {
         ResumeSnapshotStore.clear(in: nil) // must not crash
     }
 
+    @Test("sharedDefaults is nil when the App Group container is unavailable (#101)")
+    func sharedDefaultsFollowsAppGroupContainer() {
+        let container = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: ResumeSnapshotStore.appGroupIdentifier)
+        if container == nil {
+            // Unsigned / unentitled process: UserDefaults(suiteName:) can
+            // still return a private suite, so the store must not treat
+            // that as a live app↔widget channel.
+            #expect(ResumeSnapshotStore.sharedDefaults() == nil)
+            #expect(!ResumeSnapshotStore.save(
+                makeSnapshot(), to: ResumeSnapshotStore.sharedDefaults()))
+            #expect(ResumeSnapshotStore.load(
+                from: ResumeSnapshotStore.sharedDefaults()) == nil)
+        } else {
+            #expect(ResumeSnapshotStore.sharedDefaults() != nil)
+        }
+    }
+
     @Test("Invalid snapshots are refused by save and rejected by load")
     func invalidRefused() throws {
         let suiteName = "QRResumeTests-\(UUID().uuidString)"
@@ -189,5 +207,30 @@ struct ResumeDeepLinkTests {
         #expect(ResumeDeepLink.url(chapterIndex: -1) == nil)
         #expect(ResumeDeepLink.url(tokenIndex: -5) == nil)
         #expect(ResumeDeepLink.url(chapterIndex: 0, tokenIndex: 0) != nil)
+    }
+}
+
+@Suite("Resume widget empty state (#101)")
+struct ResumeWidgetEmptyStateTests {
+    @Test("Unavailable shared store uses honest copy, not the no-books copy")
+    func unavailableStoreCopy() {
+        let empty = ResumeWidgetEmptyState.resolve(sharedDefaults: nil)
+        #expect(empty == .sharedStoreUnavailable)
+        #expect(empty.title == "Can't show your last book")
+        #expect(empty.message == "Open Quick Reader after the shared widget store is available.")
+        #expect(empty.title != ResumeWidgetEmptyState.noResumeData.title)
+        #expect(empty.message != ResumeWidgetEmptyState.noResumeData.message)
+    }
+
+    @Test("Available store with no snapshot keeps the import-a-book copy")
+    func noSnapshotCopy() throws {
+        let suiteName = "QRResumeEmpty-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let empty = ResumeWidgetEmptyState.resolve(sharedDefaults: defaults)
+        #expect(empty == .noResumeData)
+        #expect(empty.title == "Import a book to begin")
+        #expect(empty.message == "Your place will appear here.")
     }
 }

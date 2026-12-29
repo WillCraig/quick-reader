@@ -1,14 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Quick Reader widget entitlements (SPEC §4.6, issue #17). The App
-     Group (group.com.willcraig.QuickReader) is the ONLY app<->widget
-     channel, but is INTENTIONALLY not entitled yet (coordinator,
-     RUN 2): CLI signed builds fail provisioning for unregistered
-     groups ("No Accounts" — registration needs an Xcode GUI account
-     session). Until the capability is added to both targets in the
-     Xcode GUI, UserDefaults(suiteName:) returns nil and the widget
-     shows its empty state — documented, never faked. -->
+<!-- Quick Reader widget entitlements (SPEC §4.6, issue #17, #101). The
+     App Group below is the ONLY app<->widget channel: the app publishes
+     a small ResumeSnapshot there on position saves and this extension
+     reads it. Both targets must declare the same group. Unsigned
+     simulator builds (CODE_SIGNING_ALLOWED=NO) skip entitlement
+     application; UserDefaults then cannot open a real shared suite and
+     the widget shows its honest "store unavailable" empty state. -->
 <plist version="1.0">
 <dict>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.willcraig.QuickReader</string>
+	</array>
 </dict>
 </plist>
