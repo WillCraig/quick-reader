@@ -253,6 +253,78 @@ struct TeleprompterPacingTests {
     }
 }
 
+@Suite("Teleprompter uses the effective pacing config (#106)")
+struct TeleprompterEffectivePacingConfigTests {
+    @Test("Injected effective config keeps advanced multipliers and per-book overrides")
+    func injectedEffectiveConfigIsPreserved() throws {
+        var global = PacingConfig(smartPacing: true, rampInEnabled: false)
+        global.sentenceEndMultiplier = 3.5
+        global.length13PlusMultiplier = 2.1
+
+        var perBook = global
+        perBook.commaMultiplier = 2.75
+        perBook.numberMultiplier = 2.4
+        let json = try #require(PacingSettings.encode(perBook))
+        let effective = PacingSettings.effectiveConfig(global: global, perBookJSON: json)
+        #expect(effective == perBook)
+
+        // The pre-#106 Teleprompter construction: toggles only, spec-default
+        // multipliers, per-book JSON ignored.
+        let toggleOnly = PacingConfig(
+            smartPacing: effective.smartPacing,
+            rampInEnabled: effective.rampInEnabled
+        )
+        #expect(toggleOnly != effective)
+        #expect(toggleOnly.sentenceEndMultiplier == PacingConfig.defaultSentenceEndMultiplier)
+        #expect(toggleOnly.commaMultiplier == PacingConfig.defaultCommaMultiplier)
+
+        let resolved = TeleprompterPacing.resolvedConfig(
+            injected: effective,
+            smartPacing: true,
+            rampInEnabled: false
+        )
+        #expect(resolved == effective)
+        #expect(resolved.sentenceEndMultiplier == 3.5)
+        #expect(resolved.commaMultiplier == 2.75)
+        #expect(resolved.numberMultiplier == 2.4)
+        #expect(resolved.length13PlusMultiplier == 2.1)
+    }
+
+    @Test("Teleprompter durations follow injected custom multipliers, not spec defaults")
+    func teleprompterHonorsCustomMultipliers() {
+        var custom = PacingConfig(smartPacing: true, rampInEnabled: false)
+        custom.sentenceEndMultiplier = 3.0
+        let resolved = TeleprompterPacing.resolvedConfig(
+            injected: custom,
+            smartPacing: true,
+            rampInEnabled: false
+        )
+        var injected = TeleprompterPacer(wpm: 600, config: resolved)
+        let injectedSeconds = injected.consumeWordDurationSeconds(for: token("stop.", 0, .sentenceEnd))
+        #expect(abs(injectedSeconds - 3.0 * 60.0 / 600.0) < 1e-9)
+
+        var defaults = TeleprompterPacer(
+            wpm: 600,
+            config: PacingConfig(smartPacing: true, rampInEnabled: false)
+        )
+        let defaultSeconds = defaults.consumeWordDurationSeconds(for: token("stop.", 0, .sentenceEnd))
+        #expect(abs(defaultSeconds - 2.0 * 60.0 / 600.0) < 1e-9)
+        #expect(injectedSeconds != defaultSeconds)
+    }
+
+    @Test("Nil injection falls back to the Smart Pacing and Ramp-in toggles")
+    func nilInjectionUsesToggles() {
+        let resolved = TeleprompterPacing.resolvedConfig(
+            injected: nil,
+            smartPacing: false,
+            rampInEnabled: true
+        )
+        #expect(resolved.smartPacing == false)
+        #expect(resolved.rampInEnabled == true)
+        #expect(resolved.sentenceEndMultiplier == PacingConfig.defaultSentenceEndMultiplier)
+    }
+}
+
 @Suite("Teleprompter playback playhead (§6)")
 struct TeleprompterPlaybackTests {
     /// Metronome, no ramp: every token exactly 0.1s at 600wpm.
