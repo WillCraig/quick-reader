@@ -86,6 +86,25 @@ enum RootWindowDestination: Equatable {
     case stripPlaceholder
 }
 
+/// Last-book selection `RootView` uses on launch (§3 resume rule).
+enum LaunchResumeBook {
+    static func resolve(
+        lastBookID: String,
+        books: [Book],
+        positionsNewestFirst: [PositionRecord]
+    ) -> Book? {
+        if !lastBookID.isEmpty, let uuid = UUID(uuidString: lastBookID),
+           let match = books.first(where: { $0.id == uuid }) {
+            return match
+        }
+        // Fall back to the book owning the most recently updated position.
+        if let position = positionsNewestFirst.first {
+            return books.first(where: { $0.id == position.book?.id })
+        }
+        return books.first
+    }
+}
+
 enum RootWindowRouting {
     static func destination(
         windowHeight: CGFloat,
@@ -199,15 +218,11 @@ private struct RootView: View {
     // --- End steering RUN 2 (#6) delimited block ---
 
     private var lastBook: Book? {
-        if !lastBookID.isEmpty, let uuid = UUID(uuidString: lastBookID),
-           let match = books.first(where: { $0.id == uuid }) {
-            return match
-        }
-        // Fall back to the book owning the most recently updated position.
-        if let position = positions.first {
-            return books.first(where: { $0.id == position.book?.id })
-        }
-        return books.first
+        LaunchResumeBook.resolve(
+            lastBookID: lastBookID,
+            books: books,
+            positionsNewestFirst: positions
+        )
     }
 
     private func returnToLibraryFromStrip() {
