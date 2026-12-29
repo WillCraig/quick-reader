@@ -1343,3 +1343,96 @@ struct PdfPageModeLoadErrorPolicyTests {
         #expect(ocr != render)
     }
 }
+
+@Suite("Reader pacing cache refresh (#113)")
+struct ReaderPacingCacheRefreshTests {
+    private func freshDefaults() throws -> UserDefaults {
+        let suite = "qr-reader-pacing-cache-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+
+    @Test("A cached snapshot stays stale after a global Advanced Pacing save until refresh")
+    func staleUntilRefreshAfterGlobalSave() throws {
+        let defaults = try freshDefaults()
+        var cache = ReaderPacingCache()
+        cache.refresh(perBookJSON: nil, defaults: defaults)
+        let before = cache.config
+        #expect(before.sentenceEndMultiplier == PacingConfig.defaultSentenceEndMultiplier)
+
+        var edited = before
+        edited.sentenceEndMultiplier = 3.5
+        edited.commaMultiplier = 2.25
+        PacingSettings.saveGlobal(edited, defaults: defaults)
+
+        #expect(cache.config == before)
+        cache.refresh(perBookJSON: nil, defaults: defaults)
+        #expect(cache.config.sentenceEndMultiplier == 3.5)
+        #expect(cache.config.commaMultiplier == 2.25)
+        #expect(cache.config == PacingSettings.globalConfig(defaults: defaults))
+    }
+
+    @Test("Refresh picks up a per-book pacing override saved while the reader is open")
+    func refreshPicksUpPerBookOverride() throws {
+        let defaults = try freshDefaults()
+        var cache = ReaderPacingCache()
+        cache.refresh(perBookJSON: nil, defaults: defaults)
+        let global = cache.config
+
+        var perBook = global
+        perBook.smartPacing = false
+        perBook.numberMultiplier = 2.4
+        perBook.paragraphBlankBeatMs = 400
+        let json = try #require(PacingSettings.encode(perBook))
+
+        #expect(cache.config == global)
+        cache.refresh(perBookJSON: json, defaults: defaults)
+        #expect(cache.config == perBook)
+        #expect(cache.config != global)
+        #expect(!cache.config.smartPacing)
+        #expect(cache.config.numberMultiplier == 2.4)
+    }
+
+    @Test("Refresh falls back to the global config after the per-book override is cleared")
+    func refreshFallsBackWhenOverrideCleared() throws {
+        let defaults = try freshDefaults()
+        var global = PacingConfig()
+        global.sentenceEndMultiplier = 2.75
+        PacingSettings.saveGlobal(global, defaults: defaults)
+
+        var perBook = global
+        perBook.urlEmailMultiplier = 3.1
+        let json = try #require(PacingSettings.encode(perBook))
+
+        var cache = ReaderPacingCache()
+        cache.refresh(perBookJSON: json, defaults: defaults)
+        #expect(cache.config == perBook)
+
+        cache.refresh(perBookJSON: nil, defaults: defaults)
+        #expect(cache.config == PacingSettings.sanitized(global))
+        #expect(cache.config.urlEmailMultiplier == PacingConfig.defaultUrlEmailMultiplier)
+    }
+
+    @Test("Resolved config prefers per-book JSON over later global Advanced Pacing edits")
+    func perBookOverrideWinsOverGlobalEdits() throws {
+        let defaults = try freshDefaults()
+        var perBook = PacingConfig()
+        perBook.commaMultiplier = 2.8
+        let json = try #require(PacingSettings.encode(perBook))
+
+        var cache = ReaderPacingCache()
+        cache.refresh(perBookJSON: json, defaults: defaults)
+        #expect(cache.config.commaMultiplier == 2.8)
+
+        var editedGlobal = PacingConfig()
+        editedGlobal.commaMultiplier = 0.5
+        editedGlobal.sentenceEndMultiplier = 4.0
+        PacingSettings.saveGlobal(editedGlobal, defaults: defaults)
+
+        #expect(cache.config.commaMultiplier == 2.8)
+        cache.refresh(perBookJSON: json, defaults: defaults)
+        #expect(cache.config.commaMultiplier == 2.8)
+        #expect(cache.config.sentenceEndMultiplier == PacingConfig.defaultSentenceEndMultiplier)
+    }
+}

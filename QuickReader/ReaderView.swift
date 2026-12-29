@@ -1,3 +1,4 @@
+import Combine
 import EpubKit
 import PdfIngestion
 import RsvpEngine
@@ -26,6 +27,34 @@ enum ReaderMode: String, CaseIterable, Identifiable {
         case "teleprompter": self = .teleprompter
         default: self = .rsvp
         }
+    }
+}
+
+/// Cached §4.3 pacing the reader uses for RSVP and Teleprompter (#113).
+/// `refresh` re-reads the persisted global config and optional per-book
+/// JSON so in-reader edits are not stuck until the book is reopened.
+struct ReaderPacingCache: Equatable {
+    private(set) var config: PacingConfig
+
+    init(config: PacingConfig = PacingConfig()) {
+        self.config = config
+    }
+
+    static func resolved(
+        perBookJSON: String?,
+        defaults: UserDefaults = .standard
+    ) -> PacingConfig {
+        PacingSettings.effectiveConfig(
+            global: PacingSettings.globalConfig(defaults: defaults),
+            perBookJSON: perBookJSON
+        )
+    }
+
+    mutating func refresh(
+        perBookJSON: String?,
+        defaults: UserDefaults = .standard
+    ) {
+        config = Self.resolved(perBookJSON: perBookJSON, defaults: defaults)
     }
 }
 
@@ -202,19 +231,30 @@ struct ReaderView: View {
     }
     /// Effective §4.3 config (§23/#29): the book's pacing override JSON
     /// when set, else the persisted global config (`PacingSettings`).
-    /// Cached in state and refreshed on load + when the Smart Pacing /
-    /// Ramp-in toggles change: previously this re-read 15 UserDefaults
-    /// keys and JSON-decoded the per-book override on EVERY access —
-    /// i.e. multiple times per word during playback. Settings edits
-    /// still land live (§11) because the reader re-reads on appear.
+    /// Cached in state so playback does not re-read 15 UserDefaults keys
+    /// and JSON-decode the per-book override on every access. Refresh
+    /// after load, toggle changes, in-reader per-book edits, Advanced
+    /// Pacing saves, and scene activation so RSVP and Teleprompter pick
+    /// up new values without reopening the book (#113, §11).
     @State private var cachedPacingConfig = PacingConfig()
     private var pacingConfig: PacingConfig { cachedPacingConfig }
 
     private func refreshPacingConfig() {
-        cachedPacingConfig = PacingSettings.effectiveConfig(
-            global: PacingSettings.globalConfig(),
+        cachedPacingConfig = ReaderPacingCache.resolved(
             perBookJSON: book.settings?.pacingConfigJSON
         )
+    }
+
+    /// Re-read persisted pacing and retime the current RSVP frame when
+    /// the effective config actually changed. Teleprompter receives the
+    /// updated `pacingConfig` on the next body pass.
+    private func applyLivePacingRefresh() {
+        let next = ReaderPacingCache.resolved(
+            perBookJSON: book.settings?.pacingConfigJSON
+        )
+        guard next != cachedPacingConfig else { return }
+        cachedPacingConfig = next
+        frameDuration = computeDuration(at: position)
     }
 
     // §5/issue #21: one-time explain-and-remember verse choice, per book.
@@ -422,6 +462,10 @@ struct ReaderView: View {
                 wasPlayingBeforeResize = false // #112: no auto-resume after backgrounding
                 if isPlaying { isPlaying = false }
                 savePosition()
+            } else {
+                // Settings may have changed in another scene or via inbound
+                // sync while the reader was inactive (#113).
+                applyLivePacingRefresh()
             }
         }
         .onChange(of: isPlaying) { _, playing in
@@ -435,10 +479,13 @@ struct ReaderView: View {
             else { showsControls = true; savePosition() }
         }
         .onChange(of: pushToRead) { _, _ in pushToReadController.reset() }
-        // §11 live effect: a pacing toggle change re-times the current frame
-        // immediately (multiplier edits are re-read per frame in computeDuration).
-        .onChange(of: smartPacing) { _, _ in refreshPacingConfig(); frameDuration = computeDuration(at: position) }
-        .onChange(of: rampIn) { _, _ in refreshPacingConfig(); frameDuration = computeDuration(at: position) }
+        // §11 live effect: pacing edits re-time the current frame immediately.
+        .onChange(of: smartPacing) { _, _ in applyLivePacingRefresh() }
+        .onChange(of: rampIn) { _, _ in applyLivePacingRefresh() }
+        .onChange(of: book.settings?.pacingConfigJSON) { _, _ in applyLivePacingRefresh() }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            applyLivePacingRefresh()
+        }
         .onChange(of: mode) { old, new in
             if pushToReadController.isHolding {
                 pushToReadController.reset()
@@ -536,6 +583,9 @@ struct ReaderView: View {
             NavigationStack {
                 PerBookSettingsView(book: book)
             }
+        }
+        .onChange(of: showsBookSettings) { _, showing in
+            if !showing { applyLivePacingRefresh() }
         }
         } // NavigationStack
         readingProgressBar
