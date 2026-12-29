@@ -245,3 +245,96 @@ struct StatsRecorderTests {
         #expect(real?.activeSeconds == 40)
     }
 }
+
+@Suite("Teleprompter session stats (#114)", .serialized)
+struct TeleprompterSessionStatsTests {
+    private var metronome: PacingConfig { PacingConfig(smartPacing: false, rampInEnabled: false) }
+
+    private func token(_ text: String, _ index: Int) -> Token {
+        Token(text: text, chapterIndex: 0, tokenIndex: index, characterOffset: index * 7,
+              isParagraphStart: index == 0, punctuationClass: .none)
+    }
+
+    /// Drive TeleprompterPlayback the way the display-link tick does, then
+    /// feed the same shared counters RSVP uses into StatsRecorder.
+    @Test("Teleprompter playback records a ReadingSession and lastSessionSeconds")
+    @MainActor
+    func teleprompterPlaybackRecordsSessionAndPositionSeconds() throws {
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
+        let context = container.mainContext
+        let book = Book(title: "Teleprompter Book", author: "Author")
+        context.insert(book)
+        let record = PositionRecord(chapterIndex: 0, tokenIndex: 0)
+        book.position = record
+        context.insert(record)
+
+        var playback = TeleprompterPlayback(
+            tokens: (0..<40).map { token("word\($0)", $0) },
+            startTokenIndex: 0,
+            pacer: TeleprompterPacer(wpm: 600, config: metronome)
+        )
+        let counters = ReaderSessionCounters()
+        var recorder = StatsRecorder()
+        recorder.beginSegmentIfNeeded(position: BookPosition(chapterIndex: 0, tokenIndex: 0), at: fixedNow)
+
+        // 1.5 s at 600 wpm metronome: 15 tokens × 0.1 s.
+        var reportedWords = 0
+        var reportedSeconds = 0.0
+        for _ in 0..<30 {
+            _ = playback.advance(bySeconds: 0.05)
+            let wordsDelta = playback.consumedWords - reportedWords
+            let secondsDelta = playback.consumedSeconds - reportedSeconds
+            counters.recordPlayback(words: wordsDelta, seconds: secondsDelta)
+            reportedWords = playback.consumedWords
+            reportedSeconds = playback.consumedSeconds
+        }
+
+        #expect(counters.words == 15)
+        #expect(abs(counters.playingSeconds - 1.5) < 1e-9)
+
+        record.chapterIndex = 0
+        record.tokenIndex = playback.currentTokenIndex
+        record.lastSessionSeconds = counters.playingSeconds
+
+        let session = recorder.flush(
+            book: book, context: context,
+            currentWords: counters.words, currentSeconds: counters.playingSeconds,
+            endPosition: BookPosition(chapterIndex: 0, tokenIndex: playback.currentTokenIndex),
+            now: fixedNow.addingTimeInterval(2)
+        )
+        try context.save()
+
+        #expect(session != nil)
+        #expect(session?.wordsRead == 15)
+        #expect(abs((session?.activeSeconds ?? 0) - 1.5) < 1e-9)
+        #expect(abs(record.lastSessionSeconds - 1.5) < 1e-9)
+        #expect(try context.fetch(FetchDescriptor<ReadingSession>()).count == 1)
+        #expect(abs((book.position?.lastSessionSeconds ?? 0) - 1.5) < 1e-9)
+    }
+
+    @Test("Paused Teleprompter flush is a no-op on a repeat call")
+    @MainActor
+    func teleprompterRepeatFlushIsNoOp() throws {
+        let (container, storeURL) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: storeURL) }
+        let context = container.mainContext
+        let book = Book(title: "Book", author: "Author")
+        context.insert(book)
+
+        let counters = ReaderSessionCounters()
+        counters.recordPlayback(words: 20, seconds: 2)
+        var recorder = StatsRecorder()
+        recorder.beginSegmentIfNeeded(position: BookPosition(chapterIndex: 0, tokenIndex: 0), at: fixedNow)
+        let first = recorder.flush(book: book, context: context,
+                                   currentWords: counters.words, currentSeconds: counters.playingSeconds,
+                                   endPosition: BookPosition(chapterIndex: 0, tokenIndex: 20), now: fixedNow)
+        let again = recorder.flush(book: book, context: context,
+                                   currentWords: counters.words, currentSeconds: counters.playingSeconds,
+                                   endPosition: BookPosition(chapterIndex: 0, tokenIndex: 20), now: fixedNow)
+        #expect(first != nil)
+        #expect(again == nil)
+        try context.save()
+        #expect(try context.fetch(FetchDescriptor<ReadingSession>()).count == 1)
+    }
+}

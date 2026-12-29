@@ -296,10 +296,17 @@ public struct TeleprompterPacer: Sendable {
 /// TeleprompterPacer durations, one consumed duration per token entered.
 /// `currentTokenIndex` is the exact shared position token at any moment;
 /// the fractional part interpolates the scroll offset between token anchors.
+/// `consumedWords` / `consumedSeconds` are the session-stats deltas (#114):
+/// playback advances them; seek/scrub does not.
 public struct TeleprompterPlayback: Sendable {
     public private(set) var tokens: [Token]
     public private(set) var currentTokenIndex: Int
     public private(set) var isAtEnd: Bool
+    /// Tokens left behind by playback (the current token is credited when
+    /// the playhead crosses onto the next one, matching RSVP `advanceFrame`).
+    public private(set) var consumedWords = 0
+    /// Seconds of `advance(bySeconds:)` playback, including mid-token time.
+    public private(set) var consumedSeconds: Double = 0
     private var pacer: TeleprompterPacer
     private var elapsedInCurrentToken: Double = 0
     private var currentDuration: Double?
@@ -338,6 +345,8 @@ public struct TeleprompterPlayback: Sendable {
     @discardableResult
     public mutating func advance(bySeconds dt: Double) -> Int? {
         guard !tokens.isEmpty, !isAtEnd, dt > 0 else { return nil }
+        consumedSeconds += dt
+        let startIndex = currentTokenIndex
         elapsedInCurrentToken += dt
         var landed: Int?
         while elapsedInCurrentToken >= durationForCurrentToken() {
@@ -352,6 +361,7 @@ public struct TeleprompterPlayback: Sendable {
             currentDuration = nil
             landed = currentTokenIndex
         }
+        consumedWords += max(0, currentTokenIndex - startIndex)
         return landed
     }
 
@@ -427,6 +437,12 @@ struct TeleprompterView: View {
     /// exactly when a rebuild/OCR replaces the chapter's token stream.
     /// Additive/defaulted so existing call sites compile unchanged.
     var signatureHint: String = ""
+    /// Playback consumption deltas for ReaderView's shared session counters
+    /// (#114). Words are tokens left behind; seconds are tick `dt`.
+    var onPlaybackConsumed: (Int, Double) -> Void = { _, _ in }
+    /// Play/pause so ReaderView can open a stats segment and flush on pause
+    /// the same way RSVP does (#114).
+    var onPlayingChange: (Bool) -> Void = { _ in }
 
     @AppStorage(SettingsKeys.smartPacing) private var smartPacing = SettingsDefaults.smartPacing
     @AppStorage(SettingsKeys.rampIn) private var rampIn = SettingsDefaults.rampIn
@@ -467,7 +483,8 @@ struct TeleprompterView: View {
                 reportPosition(token: token)
             },
             onTogglePause: { isPlaying.toggle() },
-            onPause: { isPlaying = false }
+            onPause: { isPlaying = false },
+            onPlaybackConsumed: onPlaybackConsumed
         )
         .overlay(alignment: .top) {
             HStack {
@@ -490,6 +507,12 @@ struct TeleprompterView: View {
         .onDisappear {
             // Exact current playhead token — never the stale entry token.
             reportPosition(token: currentTokenIndex)
+            // Flush even if already paused: mode switch / leave reader (#114).
+            isPlaying = false
+            onPlayingChange(false)
+        }
+        .onChange(of: isPlaying) { _, playing in
+            onPlayingChange(playing)
         }
         .onChange(of: scenePhase) { _, phase in
             // §4.6: backgrounding pauses and the exact position is already
@@ -585,6 +608,7 @@ private struct TeleprompterScrollView: UIViewRepresentable {
     var onTokenChange: (Int) -> Void
     var onTogglePause: () -> Void
     var onPause: () -> Void
+    var onPlaybackConsumed: (Int, Double) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -643,6 +667,8 @@ private struct TeleprompterScrollView: UIViewRepresentable {
             )
             coordinator.lastExternalStartToken = startTokenIndex
             coordinator.lastReportedToken = nil
+            coordinator.lastConsumedWords = 0
+            coordinator.lastConsumedSeconds = 0
             coordinator.hasStartedPlayback = false
             rebuildAttributedText(coordinator: coordinator)
             coordinator.invalidateLayout()
@@ -748,6 +774,8 @@ private struct TeleprompterScrollView: UIViewRepresentable {
         var hasStartedPlayback = false
         var lastExternalStartToken = 0
         var lastReportedToken: Int?
+        var lastConsumedWords = 0
+        var lastConsumedSeconds: Double = 0
         var viewportSize: CGSize = .zero
         var contentHeight: CGFloat = 0
         private var link: CADisplayLink?
@@ -859,6 +887,7 @@ private struct TeleprompterScrollView: UIViewRepresentable {
             )
             scrollView.contentOffset = CGPoint(x: 0, y: offsetY)
             if let landed { report(token: landed) }
+            reportPlaybackConsumption(playback)
             if playback.isAtEnd {
                 stopDriver()
                 report(token: playback.currentTokenIndex)
@@ -883,6 +912,17 @@ private struct TeleprompterScrollView: UIViewRepresentable {
         func reportCurrentToken() {
             guard let playback else { return }
             report(token: playback.currentTokenIndex)
+        }
+
+        /// Forwards playback-only consumption deltas to ReaderView (#114).
+        /// Seek/scrub never advances `consumedWords`/`consumedSeconds`.
+        private func reportPlaybackConsumption(_ playback: TeleprompterPlayback) {
+            let words = playback.consumedWords - lastConsumedWords
+            let seconds = playback.consumedSeconds - lastConsumedSeconds
+            guard words > 0 || seconds > 0 else { return }
+            lastConsumedWords = playback.consumedWords
+            lastConsumedSeconds = playback.consumedSeconds
+            parent.onPlaybackConsumed(words, seconds)
         }
 
         private func finishScrub() {
