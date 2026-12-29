@@ -99,6 +99,7 @@ targets:
     scheme:
       testTargets:
         - QuickReaderTests
+        - QuickReaderWidgetTests
   QuickReaderTests:
     type: bundle.unit-test
     platform: iOS
@@ -146,3 +147,19 @@ targets:
         GENERATE_INFOPLIST_FILE: "YES"
         CODE_SIGN_ENTITLEMENTS: QuickReaderWidget/QuickReaderWidget.entitlements
         ENABLE_PREVIEWS: "YES"
+  # Widget provider policy tests (#155). TimelineProviderContext has no
+  # public initializer, and the widget .appex is not a linkable module,
+  # so this target compiles the extracted policy sources and exercises
+  # the helper ResumeProvider.getSnapshot/getTimeline call.
+  QuickReaderWidgetTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: QuickReaderWidgetTests
+      - path: QuickReaderWidget/ResumeEntry.swift
+      - path: QuickReaderWidget/ResumeProviderPolicy.swift
+      - path: QuickReader/ResumeSnapshot.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.QuickReader.QuickReaderWidgetTests
+        GENERATE_INFOPLIST_FILE: "YES"

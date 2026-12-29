@@ -16,58 +16,28 @@ import WidgetKit
 // inventing content. Empty-state copy distinguishes those two cases
 // (#101).
 
-struct ResumeEntry: TimelineEntry {
-    let date: Date
-    let snapshot: ResumeSnapshot?
-    let emptyState: ResumeWidgetEmptyState
-}
-
 struct ResumeProvider: TimelineProvider {
     func placeholder(in context: Context) -> ResumeEntry {
         ResumeEntry(date: Date(), snapshot: Self.sample, emptyState: .noResumeData)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ResumeEntry) -> Void) {
-        // Quicklook/gallery snapshot: sample so the picker looks right;
-        // real timelines (below) only ever carry stored state.
-        if context.isPreview {
-            completion(ResumeEntry(date: Date(), snapshot: Self.sample, emptyState: .noResumeData))
-        } else {
-            completion(Self.current(date: Date()))
-        }
+        completion(ResumeProviderPolicy.snapshot(
+            isPreview: context.isPreview,
+            date: Date(),
+            defaults: ResumeSnapshotStore.sharedDefaults()))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ResumeEntry>) -> Void) {
-        let entry = Self.current(date: Date())
-        // Backstop refresh; the app-driven reloadAllTimelines() on
-        // pause is the primary update path (SPEC §4.6).
-        let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
-        completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
-    }
-
-    private static func current(date: Date) -> ResumeEntry {
-        let defaults = ResumeSnapshotStore.sharedDefaults()
-        return ResumeEntry(
-            date: date,
-            snapshot: ResumeSnapshotStore.load(from: defaults),
-            emptyState: ResumeWidgetEmptyState.resolve(sharedDefaults: defaults)
-        )
+        completion(ResumeProviderPolicy.timeline(
+            date: Date(),
+            defaults: ResumeSnapshotStore.sharedDefaults()))
     }
 
     /// Single sample snapshot shared by the timeline provider
     /// (placeholder/gallery) and the `#Preview` below, so the two
     /// cannot drift apart (issue #162).
-    static let sample = ResumeSnapshot(
-        bookID: UUID(uuidString: "00000000-0000-0000-0000-000000000001") ?? UUID(),
-        bookTitle: "The Design of Everyday Things",
-        author: "Don Norman",
-        chapterIndex: 3,
-        chapterTitle: "Knowledge in the Head and in the World",
-        tokenIndex: 1_240,
-        currentWord: "knowledge",
-        progressFraction: 0.42,
-        modeRaw: "rsvp"
-    )
+    static let sample = ResumeProviderPolicy.sample
 }
 
 struct ResumeWidgetView: View {
