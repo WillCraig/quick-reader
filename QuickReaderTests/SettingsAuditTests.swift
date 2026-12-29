@@ -307,34 +307,25 @@ struct OverrideResolutionTests {
         #expect(SettingsResolver.resolve("sepia" as String?, "paper") == "sepia")
     }
 
-    @Test("Theme palettes cover every §10 theme with distinct light/dark")
-    func themePalettes() {
-        for theme in ["paper", "pureWhite", "sepia", "dim", "oledBlack"] {
+    @Test("All §10 themes have palettes and auto-dark pairing (#31)")
+    func allThemesPalettesAndAutoDark() {
+        #expect(ThemePalette.allThemes == ["paper", "pureWhite", "sepia", "dim", "oledBlack"])
+        let lightThemes: Set<String> = ["paper", "pureWhite", "sepia"]
+        var backgrounds: [String] = []
+        for theme in ThemePalette.allThemes {
             let palette = ThemePalette.palette(for: theme)
             #expect(!palette.backgroundHex.isEmpty)
             #expect(!palette.textHex.isEmpty)
+            backgrounds.append(palette.backgroundHex)
+
+            let paired = lightThemes.contains(theme) ? "dim" : theme
+            #expect(ThemePalette.effectiveTheme(theme, autoSwitchDark: true, systemDark: true) == paired)
+            #expect(ThemePalette.effectiveTheme(theme, autoSwitchDark: false, systemDark: true) == theme)
+            #expect(ThemePalette.effectiveTheme(theme, autoSwitchDark: true, systemDark: false) == theme)
         }
+        #expect(Set(backgrounds).count == ThemePalette.allThemes.count)
         #expect(ThemePalette.palette(for: "paper") != ThemePalette.palette(for: "oledBlack"))
         #expect(ThemePalette.palette(for: "unknown") == ThemePalette.palette(for: "paper"))
-    }
-
-    @Test("Auto-dark pairs light themes to dim only in system dark mode")
-    func autoDarkPairing() {
-        #expect(ThemePalette.effectiveTheme("paper", autoSwitchDark: true, systemDark: true) == "dim")
-        #expect(ThemePalette.effectiveTheme("sepia", autoSwitchDark: true, systemDark: true) == "dim")
-        #expect(ThemePalette.effectiveTheme("oledBlack", autoSwitchDark: true, systemDark: true) == "oledBlack")
-        #expect(ThemePalette.effectiveTheme("paper", autoSwitchDark: false, systemDark: true) == "paper")
-        #expect(ThemePalette.effectiveTheme("paper", autoSwitchDark: true, systemDark: false) == "paper")
-    }
-
-    @Test("All five §10 themes exist with distinct backgrounds (#31)")
-    func allThemesComplete() {
-        #expect(ThemePalette.allThemes == ["paper", "pureWhite", "sepia", "dim", "oledBlack"])
-        let backgrounds = ThemePalette.allThemes.map { ThemePalette.palette(for: $0).backgroundHex }
-        #expect(Set(backgrounds).count == 5)
-        #expect(ThemePalette.effectiveTheme("pureWhite", autoSwitchDark: true, systemDark: true) == "dim")
-        #expect(ThemePalette.effectiveTheme("dim", autoSwitchDark: true, systemDark: true) == "dim")
-        #expect(ThemePalette.effectiveTheme("dim", autoSwitchDark: true, systemDark: false) == "dim")
     }
 }
 
