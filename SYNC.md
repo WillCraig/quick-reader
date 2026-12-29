@@ -51,9 +51,8 @@ mirroring `GlobalSettings.iCloudEnabled`. It is read from `UserDefaults` at
 launch because the synced `GlobalSettings` record can only be read after a
 container exists. Current scaffold default is **off** in both stores, so stock
 builds stay local until the toggle is enabled and a signed build is
-provisioned (note: SPEC §9 calls iCloud “on (default)” for book files in
-iCloud Drive — flipping the default is a coordinator decision, left as-is
-here). The Settings toggle is live: `SettingsView`'s “iCloud sync” toggle
+provisioned. SPEC §9 now records this shipped default as off (#100). The
+Settings toggle is live: `SettingsView`'s “iCloud sync” toggle
 binds `@AppStorage("iCloudEnabled")` and mirrors changes into the unique
 synced `GlobalSettings` record; because the container is chosen at launch,
 toggling applies on next launch. After the container exists, Settings
