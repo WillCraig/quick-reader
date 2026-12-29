@@ -657,6 +657,209 @@ struct PaginationTests {
             let height = BlockMeasurer.height(of: fragment, width: 300, fontSize: 17, maxHeight: 220)
             #expect(height <= 220, "fragment height \(height) exceeds page height 220")
         }
+        assertMaximalParagraphFragments(fragments, width: 300, fontSize: 17, pageHeight: 220)
+    }
+
+    @Test("Paragraph prefix heights are non-decreasing so binary-search splits stay valid")
+    func paragraphPrefixMonotonic() {
+        let many = (0..<80).map { token("word\($0)", $0, paragraphStart: $0 == 0) }
+        var previous = 0.0
+        for end in 1...many.count {
+            let prefix = ContentBlock(kind: .paragraph(Array(many[0..<end])), tokenRange: 0..<end)
+            let height = BlockMeasurer.height(of: prefix, width: 300, fontSize: 17, maxHeight: .infinity)
+            #expect(height + 0.001 >= previous, "prefix of \(end) tokens shrank from \(previous) to \(height)")
+            previous = height
+        }
+    }
+
+    @Test("Oversize heading fragments keep every token and stay within the page")
+    func headingFragmentation() {
+        let many = (0..<120).map { index in
+            Token(text: "Head\(index)", chapterIndex: 0, tokenIndex: index, characterOffset: index * 7,
+                  isParagraphStart: index == 0, isHeading: true)
+        }
+        let block = ContentBlock(kind: .heading(many), tokenRange: 0..<120)
+        let fragments = BlockPaginator.fragment([block], width: 280, fontSize: 18, pageHeight: 160)
+        #expect(fragments.count > 1)
+        let flattened = fragments.flatMap { fragment -> [Token] in
+            if case .heading(let tokens) = fragment.kind { return tokens }
+            return []
+        }
+        #expect(flattened.map(\.tokenIndex) == Array(0..<120))
+        for fragment in fragments {
+            let height = BlockMeasurer.height(of: fragment, width: 280, fontSize: 18, maxHeight: 160)
+            #expect(height <= 160, "heading fragment height \(height) exceeds page height 160")
+        }
+        assertMaximalHeadingFragments(fragments, width: 280, fontSize: 18, pageHeight: 160)
+    }
+
+    @Test("Oversize verse fragments by whole lines without dropping tokens")
+    func verseFragmentation() {
+        var lines: [[Token]] = []
+        var tokens: [Token] = []
+        var index = 0
+        for line in 0..<40 {
+            let lineTokens = (0..<6).map { offset -> Token in
+                let tok = token("v\(line)w\(offset)", index, paragraphStart: index == 0)
+                index += 1
+                return tok
+            }
+            lines.append(lineTokens)
+            tokens.append(contentsOf: lineTokens)
+        }
+        let block = ContentBlock(kind: .verse(kind: "verse", lines: lines), tokenRange: 0..<tokens.count)
+        let fragments = BlockPaginator.fragment([block], width: 260, fontSize: 17, pageHeight: 180)
+        #expect(fragments.count > 1)
+        let flattened = fragments.flatMap { fragment -> [Token] in
+            if case .verse(_, let fragmentLines) = fragment.kind { return fragmentLines.flatMap { $0 } }
+            return []
+        }
+        #expect(flattened.map(\.tokenIndex) == tokens.map(\.tokenIndex))
+        for fragment in fragments {
+            if case .verse(_, let fragmentLines) = fragment.kind {
+                #expect(!fragmentLines.isEmpty)
+            }
+            let height = BlockMeasurer.height(of: fragment, width: 260, fontSize: 17, maxHeight: 180)
+            #expect(height <= 180, "verse fragment height \(height) exceeds page height 180")
+        }
+        assertMaximalVerseFragments(fragments, width: 260, fontSize: 17, pageHeight: 180)
+    }
+
+    @Test("Oversize table fragments by row groups covering every row")
+    func tableFragmentation() {
+        let rows = (0..<30).map { row in ["R\(row)C0 wrapping cell text", "R\(row)C1 wrapping cell text"] }
+        let marker = TokenCacheFile.TableMarker(chapterIndex: 0, tokenIndex: 0, rows: rows, caption: "Grid")
+        let block = ContentBlock(kind: .table(marker), tokenRange: 0..<0)
+        let fragments = BlockPaginator.fragment([block], width: 280, fontSize: 17, pageHeight: 200)
+        #expect(fragments.count > 1)
+        var covered: [Int] = []
+        for fragment in fragments {
+            let range = fragment.tableRowRange ?? 0..<rows.count
+            covered.append(contentsOf: range)
+            let height = BlockMeasurer.tableHeight(rows: Array(rows[range]), width: 280, fontSize: 17)
+            #expect(height <= 200 || range.count == 1, "table fragment height \(height) exceeds page height 200")
+        }
+        #expect(covered == Array(0..<rows.count))
+        assertMaximalTableFragments(fragments, rows: rows, width: 280, fontSize: 17, pageHeight: 200)
+    }
+
+    @Test("A single overflowing token still becomes its own fragment")
+    func singleTokenOverflow() {
+        let tokens = [token("supercalifragilistic", 0, paragraphStart: true), token("expialidocious", 1)]
+        let block = ContentBlock(kind: .paragraph(tokens), tokenRange: 0..<2)
+        let fragments = BlockPaginator.fragment([block], width: 80, fontSize: 28, pageHeight: 8)
+        #expect(fragments.count == 2)
+        let flattened = fragments.flatMap { fragment -> [Token] in
+            if case .paragraph(let slice) = fragment.kind { return slice }
+            return []
+        }
+        #expect(flattened.map(\.tokenIndex) == [0, 1])
+        for fragment in fragments {
+            if case .paragraph(let slice) = fragment.kind {
+                #expect(slice.count == 1)
+            }
+        }
+    }
+
+    @Test("Footnote lookup is precomputed on FullPageContent")
+    func footnoteMap() {
+        let notes = [
+            FootnoteRef(id: "n1", chapterIndex: 0, tokenIndex: 1, text: "First."),
+            FootnoteRef(id: "n3", chapterIndex: 0, tokenIndex: 3, text: "Second."),
+        ]
+        let chapter = (0..<5).map { token("w\($0)", $0, paragraphStart: $0 == 0) }
+        let content = FullPageContent.build(chapterTokens: chapter, footnotes: notes, tableMarkers: [], chapterIndex: 0)
+        #expect(content.footnoteByToken[1] == "First.")
+        #expect(content.footnoteByToken[3] == "Second.")
+        #expect(content.footnoteByToken[0] == nil)
+    }
+
+    @Test("Layout signature is stable, cheap, and changes with chapter identity")
+    func layoutSignature() {
+        let chapter = (0..<12).map { token("word\($0)", $0, paragraphStart: $0 == 0) }
+        let first = FullPageContent.build(chapterTokens: chapter, footnotes: [], tableMarkers: [], chapterIndex: 0)
+        let again = FullPageContent.build(chapterTokens: chapter, footnotes: [], tableMarkers: [], chapterIndex: 0)
+        let otherChapter = FullPageContent.build(chapterTokens: chapter, footnotes: [], tableMarkers: [], chapterIndex: 1)
+        var edited = chapter
+        edited[5] = token("changed", 5)
+        let changed = FullPageContent.build(chapterTokens: edited, footnotes: [], tableMarkers: [], chapterIndex: 0)
+        #expect(first.signature == again.signature)
+        #expect(first.signature != otherChapter.signature)
+        #expect(first.signature != changed.signature)
+        #expect(!first.signature.contains(first.built.text))
+    }
+
+    private func assertMaximalParagraphFragments(_ fragments: [ContentBlock], width: Double, fontSize: Double, pageHeight: Double) {
+        for (index, fragment) in fragments.enumerated() {
+            guard case .paragraph(let tokens) = fragment.kind else {
+                Issue.record("expected paragraph fragment")
+                continue
+            }
+            #expect(!tokens.isEmpty)
+            if index == fragments.count - 1 { continue }
+            guard case .paragraph(let nextTokens) = fragments[index + 1].kind, let next = nextTokens.first else { continue }
+            if tokens.count == 1 {
+                let alone = BlockMeasurer.height(of: fragment, width: width, fontSize: fontSize, maxHeight: .infinity)
+                if alone > pageHeight { continue }
+            }
+            let grown = ContentBlock(kind: .paragraph(tokens + [next]), tokenRange: fragment.tokenRange)
+            let grownHeight = BlockMeasurer.height(of: grown, width: width, fontSize: fontSize, maxHeight: .infinity)
+            #expect(grownHeight > pageHeight, "paragraph fragment \(index) was not maximal")
+        }
+    }
+
+    private func assertMaximalHeadingFragments(_ fragments: [ContentBlock], width: Double, fontSize: Double, pageHeight: Double) {
+        for (index, fragment) in fragments.enumerated() {
+            guard case .heading(let tokens) = fragment.kind else {
+                Issue.record("expected heading fragment")
+                continue
+            }
+            #expect(!tokens.isEmpty)
+            if index == fragments.count - 1 { continue }
+            guard case .heading(let nextTokens) = fragments[index + 1].kind, let next = nextTokens.first else { continue }
+            if tokens.count == 1 {
+                let alone = BlockMeasurer.height(of: fragment, width: width, fontSize: fontSize, maxHeight: .infinity)
+                if alone > pageHeight { continue }
+            }
+            let grown = ContentBlock(kind: .heading(tokens + [next]), tokenRange: fragment.tokenRange)
+            let grownHeight = BlockMeasurer.height(of: grown, width: width, fontSize: fontSize, maxHeight: .infinity)
+            #expect(grownHeight > pageHeight, "heading fragment \(index) was not maximal")
+        }
+    }
+
+    private func assertMaximalVerseFragments(_ fragments: [ContentBlock], width: Double, fontSize: Double, pageHeight: Double) {
+        for (index, fragment) in fragments.enumerated() {
+            guard case .verse(let kind, let lines) = fragment.kind else {
+                Issue.record("expected verse fragment")
+                continue
+            }
+            #expect(!lines.isEmpty)
+            if index == fragments.count - 1 { continue }
+            guard case .verse(_, let nextLines) = fragments[index + 1].kind, let next = nextLines.first else { continue }
+            if lines.count == 1 {
+                let alone = BlockMeasurer.height(of: fragment, width: width, fontSize: fontSize, maxHeight: .infinity)
+                if alone > pageHeight { continue }
+            }
+            let grown = ContentBlock(kind: .verse(kind: kind, lines: lines + [next]), tokenRange: fragment.tokenRange)
+            let grownHeight = BlockMeasurer.height(of: grown, width: width, fontSize: fontSize, maxHeight: .infinity)
+            #expect(grownHeight > pageHeight, "verse fragment \(index) was not maximal")
+        }
+    }
+
+    private func assertMaximalTableFragments(_ fragments: [ContentBlock], rows: [[String]], width: Double, fontSize: Double, pageHeight: Double) {
+        for (index, fragment) in fragments.enumerated() {
+            let range = fragment.tableRowRange ?? 0..<rows.count
+            #expect(!range.isEmpty)
+            if index == fragments.count - 1 { continue }
+            if range.count == 1 {
+                let alone = BlockMeasurer.tableHeight(rows: Array(rows[range]), width: width, fontSize: fontSize)
+                if alone > pageHeight { continue }
+            }
+            let grown = range.lowerBound..<(range.upperBound + 1)
+            guard grown.upperBound <= rows.count else { continue }
+            let grownHeight = BlockMeasurer.tableHeight(rows: Array(rows[grown]), width: width, fontSize: fontSize)
+            #expect(grownHeight > pageHeight, "table fragment \(index) was not maximal")
+        }
     }
 }
 

@@ -20,9 +20,14 @@ public struct FullPageContent: Sendable {
     public var tokens: [Token]
     /// Footnotes anchored in this chapter (for the † token segments).
     public var footnotes: [FootnoteRef]
+    /// tokenIndex -> footnote text, built once with the chapter (#118).
+    public var footnoteByToken: [Int: String]
     /// Ordered render blocks: text runs split at paragraph/heading/
     /// verse boundaries, with image/table insertions at their tokens.
     public var blocks: [ContentBlock]
+    /// Cheap layout identity computed once at build (#118). Callers
+    /// must not hash `built.text` on every body evaluation.
+    public var signature: String
 
     public static func build(chapterTokens: [Token], footnotes: [FootnoteRef], tableMarkers: [TokenCacheFile.TableMarker], chapterIndex: Int, imagePlacements: [TokenCacheFile.ImagePlacementData] = [], verseBlocks: [TokenCacheFile.VerseBlockData] = []) -> FullPageContent {
         let base = ChapterTextBuilder.build(tokens: chapterTokens)
@@ -43,17 +48,27 @@ public struct FullPageContent: Sendable {
             }
         }
 
+        let chapterImages = imagePlacements.filter { $0.chapterIndex == chapterIndex }
+        let chapterTables = tableMarkers.filter { $0.chapterIndex == chapterIndex }
+        let chapterVerses = verseBlocks.filter { $0.chapterIndex == chapterIndex }
         let blocks = ContentBlockBuilder.build(
             tokens: chapterTokens,
-            tables: tableMarkers.filter { $0.chapterIndex == chapterIndex },
-            images: imagePlacements.filter { $0.chapterIndex == chapterIndex },
-            verses: verseBlocks.filter { $0.chapterIndex == chapterIndex })
+            tables: chapterTables,
+            images: chapterImages,
+            verses: chapterVerses)
+        let sortedNotes = notes.sorted { $0.tokenIndex < $1.tokenIndex }
+        let footnoteByToken = Dictionary(sortedNotes.map { ($0.tokenIndex, $0.text) }, uniquingKeysWith: { first, _ in first })
+        // Hash the chapter once at build. Body reads this stored string
+        // instead of hashing `built.text` on every layout pass (#118).
+        let signature = "\(chapterIndex)|\(text.hashValue)|\(chapterTokens.count)|\(blocks.count)|\(sortedNotes.count)"
 
         return FullPageContent(
             built: ChapterTextBuilder.Built(text: text, ranges: ranges),
             tokens: chapterTokens,
-            footnotes: notes.sorted { $0.tokenIndex < $1.tokenIndex },
-            blocks: blocks)
+            footnotes: sortedNotes,
+            footnoteByToken: footnoteByToken,
+            blocks: blocks,
+            signature: signature)
     }
 
     public func tokenIndex(forCharacterOffset offset: Int) -> Int? {
@@ -61,11 +76,6 @@ public struct FullPageContent: Sendable {
     }
     public func characterRange(ofToken tokenIndex: Int) -> Range<Int>? {
         built.ranges.indices.contains(tokenIndex) ? built.ranges[tokenIndex] : nil
-    }
-
-    /// Change signature for layout caches (size/font handled by caller).
-    public var signature: String {
-        "\(built.text.hashValue)|\(tokens.count)|\(blocks.count)"
     }
 }
 
@@ -244,13 +254,16 @@ public enum BlockPaginator {
             case .paragraph(let tokens):
                 out.append(contentsOf: fragmentText(tokens, isHeading: false, block: block, width: width, fontSize: fontSize, pageHeight: pageHeight, fontName: fontName))
             case .verse(let kind, let lines):
+                let lineHeights = lines.map { line in
+                    BlockMeasurer.verseLineHeight(line, kind: kind, width: width, fontSize: fontSize, fontName: fontName)
+                }
+                var prefix = [0.0]
+                prefix.reserveCapacity(lineHeights.count + 1)
+                for height in lineHeights { prefix.append(prefix[prefix.count - 1] + height) }
                 var start = 0
                 while start < lines.count {
-                    var end = start + 1
-                    while end < lines.count {
-                        let h = BlockMeasurer.height(of: ContentBlock(kind: .verse(kind: kind, lines: Array(lines[start...end])), tokenRange: block.tokenRange), width: width, fontSize: fontSize, maxHeight: .infinity, fontName: fontName)
-                        if h > pageHeight { break }
-                        end += 1
+                    let end = fittingEnd(start: start, count: lines.count) { range in
+                        verseSliceHeight(prefix: prefix, range: range) <= pageHeight
                     }
                     let slice = Array(lines[start..<end])
                     let first = slice.first?.first?.tokenIndex ?? block.tokenRange.lowerBound
@@ -262,14 +275,13 @@ public enum BlockPaginator {
                 let rows = marker.rows
                 var start = 0
                 while start < rows.count {
-                    var end = start + 1
-                    while end < rows.count {
-                        let h = BlockMeasurer.tableHeight(rows: Array(rows[start...end]), width: width, fontSize: fontSize, fontName: fontName)
-                        if h > pageHeight { break }
-                        end += 1
+                    // Slice column count can change as rows are added, so
+                    // measure the candidate slice (same as the old scan)
+                    // and binary-search the fitting end (#118).
+                    let end = fittingEnd(start: start, count: rows.count) { range in
+                        BlockMeasurer.tableHeight(rows: Array(rows[range]), width: width, fontSize: fontSize, fontName: fontName) <= pageHeight
                     }
-                    let fragment = ContentBlock(kind: .table(marker), tokenRange: block.tokenRange, tableRowRange: start..<end)
-                    out.append(fragment)
+                    out.append(ContentBlock(kind: .table(marker), tokenRange: block.tokenRange, tableRowRange: start..<end))
                     start = end
                 }
                 if rows.isEmpty { out.append(block) }
@@ -284,12 +296,11 @@ public enum BlockPaginator {
         var out: [ContentBlock] = []
         var start = 0
         while start < tokens.count {
-            var end = start + 1
-            while end < tokens.count {
-                let slice = Array(tokens[start...end])
-                let probe = ContentBlock(kind: isHeading ? .heading(slice) : .paragraph(slice), tokenRange: block.tokenRange)
-                if BlockMeasurer.height(of: probe, width: width, fontSize: fontSize, maxHeight: .infinity, fontName: fontName) > pageHeight { break }
-                end += 1
+            // Binary search the longest prefix that still fits (#118).
+            // Prefix height is monotonic in token count, so this matches
+            // the old greedy scan without remeasuring every growing slice.
+            let end = fittingEnd(start: start, count: tokens.count) { range in
+                BlockMeasurer.textHeight(tokens: tokens[range], isHeading: isHeading, width: width, fontSize: fontSize, fontName: fontName) <= pageHeight
             }
             let slice = Array(tokens[start..<end])
             let first = slice.first?.tokenIndex ?? block.tokenRange.lowerBound
@@ -299,6 +310,35 @@ public enum BlockPaginator {
             start = end
         }
         return out
+    }
+
+    /// Largest `end` in `(start, count]` whose `start..<end` slice fits.
+    /// Always returns at least `start + 1` so a single overflowing unit
+    /// still occupies its own fragment (§5: never drop content).
+    private static func fittingEnd(start: Int, count: Int, fits: (Range<Int>) -> Bool) -> Int {
+        let minEnd = start + 1
+        guard minEnd < count else { return count }
+        if !fits(start..<minEnd) { return minEnd }
+        if fits(start..<count) { return count }
+        var best = minEnd
+        var low = minEnd + 1
+        var high = count - 1
+        while low <= high {
+            let mid = low + (high - low) / 2
+            if fits(start..<mid) {
+                best = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return best
+    }
+
+    private static func verseSliceHeight(prefix: [Double], range: Range<Int>) -> Double {
+        let count = range.count
+        guard count > 0 else { return 0 }
+        return (prefix[range.upperBound] - prefix[range.lowerBound]) + Double(count - 1) * 2
     }
 }
 
@@ -331,21 +371,32 @@ enum BlockMeasurer {
         return ceil(rect.height)
     }
 
+    static func textHeight(tokens: ArraySlice<Token>, isHeading: Bool, width: Double, fontSize: Double, fontName: String) -> Double {
+        if isHeading {
+            let font = qrFont(name: fontName, size: CGFloat(fontSize * 1.4), weight: .bold)
+            return textHeight(tokens.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize * 1.4)
+        }
+        let font = qrFont(name: fontName, size: CGFloat(fontSize), weight: .regular)
+        return textHeight(tokens.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize)
+    }
+
+    static func verseLineHeight(_ line: [Token], kind: String, width: Double, fontSize: Double, fontName: String) -> Double {
+        let font: UIFont = kind == "code"
+            ? UIFont.monospacedSystemFont(ofSize: fontSize * 0.9, weight: .regular)
+            : qrFont(name: fontName, size: CGFloat(fontSize), weight: .regular)
+        return textHeight(line.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize)
+    }
+
     static func height(of block: ContentBlock, width: Double, fontSize: Double, maxHeight: Double, fontName: String = "SF Pro") -> Double {
         switch block.kind {
         case .heading(let tokens):
-            let font = qrFont(name: fontName, size: CGFloat(fontSize * 1.4), weight: .bold)
-            return textHeight(tokens.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize * 1.4)
+            return textHeight(tokens: tokens[...], isHeading: true, width: width, fontSize: fontSize, fontName: fontName)
         case .paragraph(let tokens):
-            let font = qrFont(name: fontName, size: CGFloat(fontSize), weight: .regular)
-            return textHeight(tokens.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize)
+            return textHeight(tokens: tokens[...], isHeading: false, width: width, fontSize: fontSize, fontName: fontName)
         case .verse(let kind, let lines):
-            let font: UIFont = kind == "code"
-                ? UIFont.monospacedSystemFont(ofSize: fontSize * 0.9, weight: .regular)
-                : qrFont(name: fontName, size: CGFloat(fontSize), weight: .regular)
             var total = 0.0
             for line in lines {
-                total += textHeight(line.map(\.text).joined(separator: " "), font: font, width: width, fontSize: fontSize)
+                total += verseLineHeight(line, kind: kind, width: width, fontSize: fontSize, fontName: fontName)
             }
             return total + Double(max(0, lines.count - 1)) * 2
         case .image(let placement):
@@ -358,7 +409,7 @@ enum BlockMeasurer {
     }
 
     static func imageHeight(placement: TokenCacheFile.ImagePlacementData, width: Double, maxHeight: Double) -> Double {
-        guard let data = placement.data, let image = UIImage(data: data), image.size.width > 0 else {
+        guard let data = placement.data, let image = DecodedImageCache.image(for: data), image.size.width > 0 else {
             return max(90, width * 0.25) // placeholder/caption block
         }
         let fitted = width * image.size.height / image.size.width
@@ -366,24 +417,61 @@ enum BlockMeasurer {
         return min(fitted, cap)
     }
 
+    static func tableRowHeight(_ row: [String], columnCount: Int, width: Double, fontName: String) -> Double {
+        let cellWidth = max(110, width / Double(max(1, columnCount))) - 12
+        let cellFont = qrFont(name: fontName, size: 13, weight: .regular)
+        var rowHeight = 0.0
+        for cell in row {
+            let rect = (cell as NSString).boundingRect(
+                with: CGSize(width: cellWidth, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: cellFont], context: nil)
+            rowHeight = max(rowHeight, ceil(rect.height))
+        }
+        return rowHeight + 12 // cell padding
+    }
+
     static func tableHeight(rows: [[String]], width: Double, fontSize: Double, fontName: String = "SF Pro") -> Double {
         guard !rows.isEmpty else { return fontSize * 2 }
         let columns = max(1, rows.map(\.count).max() ?? 1)
-        let cellWidth = max(110, width / Double(columns)) - 12
-        let cellFont = qrFont(name: fontName, size: 13, weight: .regular)
         var total = 0.0
         for row in rows {
-            var rowHeight = 0.0
-            for cell in row {
-                let rect = (cell as NSString).boundingRect(
-                    with: CGSize(width: cellWidth, height: .greatestFiniteMagnitude),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    attributes: [.font: cellFont], context: nil)
-                rowHeight = max(rowHeight, ceil(rect.height))
-            }
-            total += rowHeight + 12 // cell padding
+            total += tableRowHeight(row, columnCount: columns, width: width, fontName: fontName)
         }
         return total
+    }
+}
+
+/// Decode each image payload once and reuse it for measurement and
+/// rendering (#118). `UIImage(data:)` in `body` re-decoded on every pass.
+/// NSCache is thread-safe; the lock keeps Swift 6 shared-state checks happy.
+final class DecodedImageCache: @unchecked Sendable {
+    static let shared = DecodedImageCache()
+
+    private let lock = NSLock()
+    private let cache: NSCache<NSData, UIImage> = {
+        let cache = NSCache<NSData, UIImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    static func image(for data: Data) -> UIImage? {
+        shared.image(for: data)
+    }
+
+    private func image(for data: Data) -> UIImage? {
+        let key = data as NSData
+        lock.lock()
+        if let cached = cache.object(forKey: key) {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        guard let image = UIImage(data: data) else { return nil }
+        lock.lock()
+        cache.setObject(image, forKey: key)
+        lock.unlock()
+        return image
     }
 }
 
@@ -431,12 +519,30 @@ struct FlowLayout: Layout {
     var horizontalSpacing: CGFloat = 5
     var verticalSpacing: CGFloat = 6
 
-    private func rows(width: CGFloat, subviews: Subviews) -> [[(index: Int, size: CGSize)]] {
+    struct Cache {
+        var sizes: [CGSize] = []
+        var width: CGFloat?
+        var rows: [[(index: Int, size: CGSize)]] = []
+        var height: CGFloat = 0
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(sizes: subviews.map { $0.sizeThatFits(.unspecified) })
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        cache.width = nil
+        cache.rows = []
+        cache.height = 0
+    }
+
+    private func ensureRows(width: CGFloat, cache: inout Cache) {
+        if cache.width == width { return }
         var lines: [[(index: Int, size: CGSize)]] = []
         var current: [(index: Int, size: CGSize)] = []
         var used: CGFloat = 0
-        for (index, subview) in subviews.enumerated() {
-            let size = subview.sizeThatFits(.unspecified)
+        for (index, size) in cache.sizes.enumerated() {
             let needed = current.isEmpty ? size.width : used + horizontalSpacing + size.width
             if !current.isEmpty, needed > width {
                 lines.append(current)
@@ -448,23 +554,25 @@ struct FlowLayout: Layout {
             }
         }
         if !current.isEmpty { lines.append(current) }
-        return lines
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) -> CGSize {
-        let width = proposal.width ?? 0
-        let lines = rows(width: width, subviews: subviews)
         var height: CGFloat = 0
         for (i, line) in lines.enumerated() {
             height += (line.map(\.size.height).max() ?? 0) + (i > 0 ? verticalSpacing : 0)
         }
-        return CGSize(width: width, height: height)
+        cache.width = width
+        cache.rows = lines
+        cache.height = height
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) {
-        let lines = rows(width: bounds.width, subviews: subviews)
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let width = proposal.width ?? 0
+        ensureRows(width: width, cache: &cache)
+        return CGSize(width: width, height: cache.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        ensureRows(width: bounds.width, cache: &cache)
         var y = bounds.minY
-        for line in lines {
+        for line in cache.rows {
             let lineHeight = line.map(\.size.height).max() ?? 0
             var x = bounds.minX
             for entry in line {
@@ -569,7 +677,7 @@ private struct BlockContentView: View {
     @ViewBuilder
     private func imageBlock(_ placement: TokenCacheFile.ImagePlacementData) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let data = placement.data, let uiImage = UIImage(data: data) {
+            if let data = placement.data, let uiImage = DecodedImageCache.image(for: data) {
                 Image(uiImage: uiImage)
                     .resizable()
                     .scaledToFit()
@@ -707,10 +815,6 @@ struct FullPageReaderView: View {
     // Scroll mode (§5 continuous)
     @State private var hasScrolled = false
     @State private var lastReportedToken: Int?
-
-    private var footnoteByToken: [Int: String] {
-        Dictionary(content.footnotes.map { ($0.tokenIndex, $0.text) }, uniquingKeysWith: { first, _ in first })
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -951,7 +1055,7 @@ struct FullPageReaderView: View {
             fontName: fontName,
             textColorHex: textColorHex,
             highlightToken: highlightToken,
-            footnoteByToken: footnoteByToken,
+            footnoteByToken: content.footnoteByToken,
             imageMaxHeight: imageMaxHeight,
             onTapToken: { token in
                 firstVisibleToken = token
