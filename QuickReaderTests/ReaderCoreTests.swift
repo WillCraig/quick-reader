@@ -938,7 +938,15 @@ struct TokenCacheBackcompatTests {
             imagePlacements: [.init(chapterIndex: 0, tokenIndex: 0, href: "i.png", altText: "Alt", data: Data([1, 2]))],
             verseBlocks: [.init(chapterIndex: 0, startTokenIndex: 0, kind: "verse", lines: [.init(start: 0, end: 1)])])
         let decoded = try JSONDecoder().decode(TokenCacheFile.self, from: JSONEncoder().encode(cache))
-        #expect(decoded == cache)
+        #expect(decoded.chapters == cache.chapters)
+        #expect(decoded.chapterTitles == cache.chapterTitles)
+        #expect(decoded.tableRefs == cache.tableRefs)
+        #expect(decoded.verseBlocks == cache.verseBlocks)
+        #expect(decoded.imagePlacements.count == 1)
+        #expect(decoded.imagePlacements[0].href == "i.png")
+        #expect(decoded.imagePlacements[0].altText == "Alt")
+        // #124: image bytes live in sidecar files, not cache JSON.
+        #expect(decoded.imagePlacements[0].data == nil)
     }
 }
 

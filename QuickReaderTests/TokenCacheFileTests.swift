@@ -107,3 +107,127 @@ struct TokenCacheFileTests {
         #expect(loaded == original)
     }
 }
+
+@Suite("SHA-256 hex encoding (#124)")
+struct FileHashHexTests {
+    @Test("Known SHA-256 vectors encode as lowercase hex")
+    func knownVectors() {
+        #expect(BookImporter.fileHash(data: Data()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        #expect(BookImporter.fileHash(data: Data("abc".utf8)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        #expect(BookImporter.fileHash(data: Data("same".utf8)) == "0967115f2813a3541eaef77de9d9d5773f1c0c04314b0bbfe4ff3b3b1c55b5d5")
+        #expect(BookImporter.fileHash(data: Data([0, 1, 2, 255])) == "3d1f57c984978ef98a18378c8166c1cb8ede02c03eeb6aee7e2f121dfeee3e56")
+    }
+
+    @Test("Hex output is 64 lowercase characters")
+    func hexShape() {
+        let hash = BookImporter.fileHash(data: Data("Quick Reader".utf8))
+        #expect(hash.count == 64)
+        #expect(hash == hash.lowercased())
+        #expect(hash.allSatisfy { $0.isHexDigit })
+    }
+}
+
+@Suite("Token cache image sidecars (#124)")
+struct TokenCacheImageSidecarTests {
+    private func tempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokenCacheImageTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func cacheWithImages(_ bytes: Data) -> TokenCacheFile {
+        var cache = sampleCache()
+        cache.imagePlacements = [
+            TokenCacheFile.ImagePlacementData(
+                chapterIndex: 0, tokenIndex: 1, href: "cover.png", altText: "Cover", data: bytes),
+            TokenCacheFile.ImagePlacementData(
+                chapterIndex: 0, tokenIndex: 3, href: "missing.png", altText: "Missing", data: nil),
+        ]
+        return cache
+    }
+
+    @Test("Old base64-in-JSON caches still load image bytes")
+    func oldBase64CacheStillLoads() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let imageBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A])
+        let original = cacheWithImages(imageBytes)
+        var object = try #require(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        object["imagePlacements"] = [
+            [
+                "chapterIndex": 0,
+                "tokenIndex": 1,
+                "href": "cover.png",
+                "altText": "Cover",
+                "data": imageBytes.base64EncodedString(),
+            ],
+            [
+                "chapterIndex": 0,
+                "tokenIndex": 3,
+                "href": "missing.png",
+                "altText": "Missing",
+            ],
+        ]
+        let cacheURL = dir.appendingPathComponent("legacy.tokens.json")
+        try JSONSerialization.data(withJSONObject: object).write(to: cacheURL)
+
+        let loaded = try #require(TokenCacheStore.load(fileName: "legacy.tokens.json", directory: dir))
+        #expect(loaded.imagePlacements.count == 2)
+        #expect(loaded.imagePlacements[0].data == imageBytes)
+        #expect(loaded.imagePlacements[0].href == "cover.png")
+        #expect(loaded.imagePlacements[1].data == nil)
+        #expect(loaded.chapters == original.chapters)
+
+        // Decode-once: the first open rewrites old base64 caches into sidecars.
+        let rewritten = try Data(contentsOf: cacheURL)
+        let rewrittenText = try #require(String(data: rewritten, encoding: .utf8))
+        #expect(!rewrittenText.contains(imageBytes.base64EncodedString()))
+        let reloaded = try #require(TokenCacheStore.load(fileName: "legacy.tokens.json", directory: dir))
+        #expect(reloaded.imagePlacements[0].data == imageBytes)
+    }
+
+    @Test("New caches keep image bytes in sidecar files, not JSON")
+    func newCacheUsesSidecars() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let imageBytes = Data(repeating: 0xAB, count: 256)
+        let original = cacheWithImages(imageBytes)
+        TokenCacheStore.save(original, fileName: "book.tokens.json", directory: dir)
+
+        let json = try Data(contentsOf: dir.appendingPathComponent("book.tokens.json"))
+        let jsonText = try #require(String(data: json, encoding: .utf8))
+        #expect(!jsonText.contains(imageBytes.base64EncodedString()))
+        let object = try #require(JSONSerialization.jsonObject(with: json) as? [String: Any])
+        let placements = try #require(object["imagePlacements"] as? [[String: Any]])
+        #expect(placements.count == 2)
+        #expect(placements[0]["data"] == nil)
+        #expect(placements[0]["href"] as? String == "cover.png")
+
+        let sidecar = dir
+            .appendingPathComponent("book.tokens.json.images", isDirectory: true)
+            .appendingPathComponent("0")
+        #expect(FileManager.default.fileExists(atPath: sidecar.path))
+        #expect(try Data(contentsOf: sidecar) == imageBytes)
+
+        let loaded = try #require(TokenCacheStore.load(fileName: "book.tokens.json", directory: dir))
+        #expect(loaded == original)
+    }
+
+    @Test("Removing a token cache also removes its image sidecars")
+    func removeCacheRemovesSidecars() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        TokenCacheStore.save(cacheWithImages(Data([1, 2, 3])), fileName: "book.tokens.json", directory: dir)
+        let sidecarDir = dir.appendingPathComponent("book.tokens.json.images", isDirectory: true)
+        #expect(FileManager.default.fileExists(atPath: sidecarDir.path))
+
+        BookImporter.removeTokenCacheFiles(tokenCacheFileName: "book.tokens.json", directory: dir)
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("book.tokens.json").path))
+        #expect(!FileManager.default.fileExists(atPath: sidecarDir.path))
+    }
+}
