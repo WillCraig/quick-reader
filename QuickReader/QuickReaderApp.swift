@@ -32,6 +32,9 @@ struct QuickReaderApp: App {
         // Fonts directory so picker choices survive relaunch (§10).
         _ = ImportedFontStore.registerAllImportedFonts()
         // --- End fonts-themes #30 delimited hook ---
+        // #103: warm the ubiquity container off the main thread. Launch
+        // must not wait on `url(forUbiquityContainerIdentifier:)`.
+        BookFileStore.prefetchUbiquityContainer()
         modelContainer = Self.resolveLaunchContainer()
     }
 
