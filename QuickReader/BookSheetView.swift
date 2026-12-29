@@ -336,12 +336,7 @@ struct BookSheetView: View {
     /// the reader — ReaderView initializes from `bookPosition`, so RSVP and
     /// Full Page both land on the exact token.
     private func navigate(to position: BookPosition) {
-        let record = book.position ?? PositionRecord(chapterIndex: 0, tokenIndex: 0)
-        if book.position == nil { book.position = record }
-        record.chapterIndex = position.chapterIndex
-        record.tokenIndex = position.tokenIndex
-        record.updatedAt = Date()
-        if modelContext.saveOrLog("save jump target") {
+        if BookSheetJump.persist(to: position, book: book, context: modelContext) {
             showsReader = true
         } else {
             saveErrorMessage = "Your place couldn't be saved, so the reader wasn't opened. Please try again."
@@ -454,6 +449,46 @@ struct BookSheetView: View {
             Button(role: .destructive) { deleteBookmark(bookmark) } label: {
                 Label("Delete bookmark", systemImage: "trash")
             }
+        }
+    }
+}
+
+// MARK: - Book Sheet jump persistence (#235, SPEC §9)
+//
+// `ReaderView.apply(cache:)` re-resolves the SwiftData position against
+// the crash-safe file. A jump that writes only the store looks like a
+// further-but-newer short session, so case (c′) restores the nearer
+// file and undoes the jump. Persist the explicit navigation to both
+// stores the restore path reads; real cross-device/crash conflicts
+// still go through `PositionConflictResolver` unchanged.
+
+enum BookSheetJump {
+    /// Write `position` to the SwiftData record and the crash-safe
+    /// file. Returns false when either write fails so the caller can
+    /// keep the reader closed instead of opening onto a stale restore.
+    static func persist(
+        to position: BookPosition,
+        book: Book,
+        context: ModelContext,
+        fileStore: PositionFileStore = PositionFileStore(),
+        now: Date = Date()
+    ) -> Bool {
+        let record = book.position ?? PositionRecord(chapterIndex: 0, tokenIndex: 0)
+        if book.position == nil { book.position = record }
+        record.chapterIndex = position.chapterIndex
+        record.tokenIndex = position.tokenIndex
+        record.updatedAt = now
+        guard context.saveOrLog("save jump target") else { return false }
+        do {
+            try fileStore.save(PersistedPosition(
+                bookID: book.id,
+                position: position,
+                updatedAt: record.updatedAt,
+                sessionSeconds: record.lastSessionSeconds
+            ))
+            return true
+        } catch {
+            return false
         }
     }
 }

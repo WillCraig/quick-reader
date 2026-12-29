@@ -353,14 +353,111 @@ struct MetadataAnnotationPersistenceTests {
         let highlight = AnnotationFactory.makeHighlight(
             chapterIndex: 2, tokenIndex: 41, endTokenIndex: 45, text: "passage"
         )
+        let positionsDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qr-book-sheet-jump-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: positionsDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: positionsDirectory) }
         // Same write BookSheetView.navigate(to:) performs before presenting.
-        book.position?.chapterIndex = highlight.targetPosition.chapterIndex
-        book.position?.tokenIndex = highlight.targetPosition.tokenIndex
-        try context.save()
+        #expect(BookSheetJump.persist(
+            to: highlight.targetPosition,
+            book: book,
+            context: context,
+            fileStore: PositionFileStore(directory: positionsDirectory)
+        ))
 
         let verify = ModelContext(container)
         let fetched = try verify.fetch(FetchDescriptor<Book>()).first
         #expect(fetched?.bookPosition == BookPosition(chapterIndex: 2, tokenIndex: 41))
+    }
+
+    /// Issue #235: a Book Sheet jump must be the position the reader
+    /// opens to, even when a nearer older crash-safe file exists and
+    /// the previous session played under 30 s (SPEC §9 case (c′)).
+    @MainActor
+    @Test("Book Sheet jump survives restore against a nearer older short-session file")
+    func bookSheetJumpSurvivesShortSessionRestore() throws {
+        try assertJumpSurvivesRestore(
+            jump: BookPosition(chapterIndex: 2, tokenIndex: 0),
+            label: "chapter"
+        )
+    }
+
+    @MainActor
+    @Test("Highlight jump survives restore against a nearer older short-session file")
+    func highlightJumpSurvivesShortSessionRestore() throws {
+        let highlight = AnnotationFactory.makeHighlight(
+            chapterIndex: 2, tokenIndex: 41, endTokenIndex: 45, text: "passage"
+        )
+        try assertJumpSurvivesRestore(jump: highlight.targetPosition, label: "highlight")
+    }
+
+    @MainActor
+    @Test("Bookmark jump survives restore against a nearer older short-session file")
+    func bookmarkJumpSurvivesShortSessionRestore() throws {
+        let bookmark = AnnotationFactory.makeBookmark(
+            at: BookPosition(chapterIndex: 1, tokenIndex: 12), label: "payoff"
+        )
+        try assertJumpSurvivesRestore(jump: bookmark.targetPosition, label: "bookmark")
+    }
+
+    /// Same stores `ReaderView.apply(cache:)` feeds `PositionRestorePolicy`.
+    /// Before the jump the file is nearer and older and the previous
+    /// session is under 30 s, so a store-only write would lose to case (c′).
+    @MainActor
+    private func assertJumpSurvivesRestore(jump: BookPosition, label: String) throws {
+        let (container, url) = try TestStore.makeContainer()
+        defer { TestStore.removeStore(at: url) }
+        let context = container.mainContext
+
+        let nearer = BookPosition(chapterIndex: 0, tokenIndex: 5)
+        let previousUpdatedAt = Date().addingTimeInterval(-60)
+        let shortSessionSeconds = 10.0
+        let book = Book(title: "T", author: "A")
+        let record = PositionRecord(chapterIndex: nearer.chapterIndex, tokenIndex: nearer.tokenIndex)
+        record.updatedAt = previousUpdatedAt
+        record.lastSessionSeconds = shortSessionSeconds
+        book.position = record
+        context.insert(book)
+        try context.save()
+
+        let positionsDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qr-book-sheet-jump-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: positionsDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: positionsDirectory) }
+        let fileStore = PositionFileStore(directory: positionsDirectory)
+        try fileStore.save(PersistedPosition(
+            bookID: book.id,
+            position: nearer,
+            updatedAt: previousUpdatedAt,
+            sessionSeconds: shortSessionSeconds
+        ))
+
+        // Same write BookSheetView.navigate(to:) performs before presenting.
+        #expect(BookSheetJump.persist(
+            to: jump,
+            book: book,
+            context: context,
+            fileStore: fileStore
+        ))
+
+        let stored = book.position.map {
+            PositionSnapshot(
+                position: $0.bookPosition,
+                updatedAt: $0.updatedAt,
+                lastSessionSeconds: $0.lastSessionSeconds
+            )
+        }
+        let file = fileStore.load(bookID: book.id)
+        #expect(file?.position == jump, "\(label) jump should also land in the crash-safe file")
+        let restored = PositionRestorePolicy.resolvedPosition(
+            stored: stored,
+            file: file,
+            chapterTokenCounts: [100, 100, 100]
+        )
+        #expect(restored == jump, "\(label) jump should be the restored open position")
+        #expect(shortSessionSeconds < PositionConflictResolver.minimumSessionSecondsForFurtherPosition)
+        #expect(jump > nearer)
+        #expect(book.position?.lastSessionSeconds == shortSessionSeconds)
     }
 }
 
