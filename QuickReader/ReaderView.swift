@@ -1085,28 +1085,32 @@ struct ReaderView: View {
         // placeholder) while its cache never synced — rebuild and proceed
         // below. If the source itself isn't on this device yet, say so
         // plainly instead of the bare "no token stream".
-        if let source = book.sourceFileName {
+        if book.sourceFileName != nil {
             guard TokenCacheStore.existingSourceURL(for: book) != nil else {
                 loadError = "This book's file isn't on this device yet — it may still be syncing from iCloud."
                 loaded = true
                 return
             }
             do {
-                let prepared = try await BookImporter().rebuild(sourceFileName: source)
-                BookImporter.scheduleSearchIndexPersist(for: prepared)
-                apply(cache: prepared.tokenCache())
-                // #96: point the record at the new cache, re-sync the
-                // chapter records from the prepared book, save, and only
-                // then delete the superseded cache + its search index.
+                // #96/#234: rebuild from source, copy page-mode / OCR flags
+                // back onto the Book, save, then delete the superseded cache.
                 let previousTokenCacheFileName = book.tokenCacheFileName
-                book.tokenCacheFileName = prepared.tokenCacheFileName
-                book.fileHash = prepared.fileHash
-                book.syncChapterRecords(from: prepared)
+                let prepared = try await BookCacheRebuild.rebuildAndApply(book: book)
+                BookImporter.scheduleSearchIndexPersist(for: prepared)
                 if modelContext.saveOrLog("save rebuilt token cache"),
                    previousTokenCacheFileName != prepared.tokenCacheFileName {
                     BookImporter.removeTokenCacheFiles(
                         tokenCacheFileName: previousTokenCacheFileName)
                 }
+                if book.isPdfPageMode {
+                    pdfPageIndex = PdfPagePositionStore.restoredPageIndex(
+                        book: book,
+                        fileStore: positionFileWriter.store
+                    )
+                    loaded = true
+                    return
+                }
+                apply(cache: prepared.tokenCache())
                 loaded = true
                 return
             } catch {

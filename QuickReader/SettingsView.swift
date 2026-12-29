@@ -227,13 +227,10 @@ struct SettingsView: View {
             for book in books where book.sourceFileName != nil {
                 do {
                     // §9: token caches are regenerable from the stored source.
-                    let prepared = try await BookImporter().rebuild(sourceFileName: book.sourceFileName ?? "")
+                    // #234: OCR'd scans re-OCR from source; flags are copied
+                    // back so a scan cannot become an empty text reader.
                     let previousTokenCacheFileName = book.tokenCacheFileName
-                    book.tokenCacheFileName = prepared.tokenCacheFileName
-                    book.fileHash = prepared.fileHash
-                    // #96: refresh the persisted chapter records too, so
-                    // the Book Sheet chapter list/titles match the new cache.
-                    book.syncChapterRecords(from: prepared)
+                    let prepared = try await BookCacheRebuild.rebuildAndApply(book: book)
                     if let previousTokenCacheFileName {
                         supersededCacheNames.append((old: previousTokenCacheFileName, new: prepared.tokenCacheFileName))
                     }
