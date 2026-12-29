@@ -280,6 +280,29 @@ struct UbiquityDownloadStateTests {
         )
         #expect(state == .notDownloaded)
     }
+
+    @Test("ensureDownloaded succeeds when a placeholder is replaced by the real file while polling")
+    func placeholderBecomesDownloadedWhilePolling() async throws {
+        let local = try makeBookTempDirectory()
+        let iCloud = try makeBookTempDirectory()
+        defer { try? FileManager.default.removeItem(at: local); try? FileManager.default.removeItem(at: iCloud) }
+        let placeholder = try writeFile(".ph.epub.icloud", bytes: 12, in: iCloud)
+        let store = makeStore(local: local, iCloud: iCloud, enabled: true)
+        let real = iCloud.appendingPathComponent("ph.epub")
+        #expect(store.downloadState(at: real) == .notDownloaded)
+
+        async let pending = store.ensureDownloaded(at: real, timeout: 3, pollInterval: 0.05)
+        // Stay on the placeholder long enough for at least one poll, then
+        // land the real file the way a finished ubiquity download would.
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(store.downloadState(at: real) == .notDownloaded)
+        try Data(repeating: 0xCD, count: 40).write(to: real)
+        try FileManager.default.removeItem(at: placeholder)
+
+        let state = await pending
+        #expect(state == .downloaded)
+        #expect(store.downloadState(at: real) == .downloaded)
+    }
 }
 
 // MARK: - Migration (copy, never delete the only copy)

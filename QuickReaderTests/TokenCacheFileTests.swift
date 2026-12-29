@@ -106,6 +106,18 @@ struct TokenCacheFileTests {
         let loaded = TokenCacheStore.load(fileName: "book.tokens.json", directory: dir)
         #expect(loaded == original)
     }
+
+    @Test("Corrupt token-cache bytes load as nil, not a crash")
+    func corruptCacheLoadsNil() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokenCacheCorruptTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("book.tokens.json")
+        try Data([0xFF, 0x00, 0x7B, 0x22, 0x6E, 0x6F, 0x74, 0x2D, 0x6A, 0x73, 0x6F, 0x6E]).write(to: url)
+        #expect(TokenCacheStore.load(fileName: "book.tokens.json", directory: dir) == nil)
+    }
 }
 
 @Suite("SHA-256 hex encoding (#124)")
