@@ -1211,31 +1211,31 @@ public enum TextBookParser {
     static func markdownInline(_ input: String) -> String {
         var result = input
         // Images first (they contain the link pattern): keep alt text.
-        result = regexReplace(result, "!\\[([^\\]]*)\\]\\([^)]*\\)", "$1")
-        result = regexReplace(result, "!\\[([^\\]]*)\\]\\[[^\\]]*\\]", "$1")
+        result = regexReplace(result, MarkdownInlineRegex.imageParen, "$1")
+        result = regexReplace(result, MarkdownInlineRegex.imageRef, "$1")
         // Links: [text](url), [text][ref] -> text.
-        result = regexReplace(result, "(!?)\\[([^\\]]+)\\]\\([^)]*\\)", "$2")
-        result = regexReplace(result, "(!?)\\[([^\\]]+)\\]\\[[^\\]]*\\]", "$2")
+        result = regexReplace(result, MarkdownInlineRegex.linkParen, "$2")
+        result = regexReplace(result, MarkdownInlineRegex.linkRef, "$2")
         // Autolinks <https://…> / <mail@…> keep their text; other tags go.
-        result = regexReplace(result, "<((?:https?|ftp)://[^>\\s]+)>", "$1")
-        result = regexReplace(result, "<([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})>", "$1")
-        result = regexReplace(result, "</?[A-Za-z][^>]*>", "")
+        result = regexReplace(result, MarkdownInlineRegex.autolinkURL, "$1")
+        result = regexReplace(result, MarkdownInlineRegex.autolinkEmail, "$1")
+        result = regexReplace(result, MarkdownInlineRegex.htmlTag, "")
         // Code spans keep their contents (longest delimiter first).
-        result = regexReplace(result, "``([^`]+)``", "$1")
-        result = regexReplace(result, "`([^`]+)`", "$1")
+        result = regexReplace(result, MarkdownInlineRegex.codeDouble, "$1")
+        result = regexReplace(result, MarkdownInlineRegex.codeSingle, "$1")
         // Backslash escapes of punctuation become the literal character.
-        result = regexReplace(result, "\\\\([\\\\`*{}\\[\\]()#+\\-.!_>~|])", "$1")
+        result = regexReplace(result, MarkdownInlineRegex.backslashEscape, "$1")
         // Emphasis/strikethrough markers stripped, words kept.
         // Loop for nesting (***x*** inside **…** and the like).
         for _ in 0..<4 {
             let before = result
-            result = regexReplace(result, "\\*\\*\\*([^*]+)\\*\\*\\*", "$1")
-            result = regexReplace(result, "___([^_]+)___", "$1")
-            result = regexReplace(result, "\\*\\*([^*]+)\\*\\*", "$1")
-            result = regexReplace(result, "__([^_]+)__", "$1")
-            result = regexReplace(result, "~~([^~]+)~~", "$1")
-            result = regexReplace(result, "\\*([^\\*\\s][^*]*[^\\*\\s]|[^\\*\\s])\\*", "$1")
-            result = regexReplace(result, "(?<![A-Za-z0-9])_([^_\\s][^_]*[^_\\s]|[^_\\s])_(?![A-Za-z0-9])", "$1")
+            result = regexReplace(result, MarkdownInlineRegex.emphasisTripleStar, "$1")
+            result = regexReplace(result, MarkdownInlineRegex.emphasisTripleUnderscore, "$1")
+            result = regexReplace(result, MarkdownInlineRegex.emphasisDoubleStar, "$1")
+            result = regexReplace(result, MarkdownInlineRegex.emphasisDoubleUnderscore, "$1")
+            result = regexReplace(result, MarkdownInlineRegex.strikethrough, "$1")
+            result = regexReplace(result, MarkdownInlineRegex.emphasisStar, "$1")
+            result = regexReplace(result, MarkdownInlineRegex.emphasisUnderscore, "$1")
             if result == before { break }
         }
         return decodeHTMLEntities(result)
@@ -1353,10 +1353,37 @@ public enum TextBookParser {
         input.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
-    static func regexReplace(_ input: String, _ pattern: String, _ template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return input }
-        return regex.stringByReplacingMatches(
+    static func regexReplace(_ input: String, _ regex: NSRegularExpression, _ template: String) -> String {
+        regex.stringByReplacingMatches(
             in: input, range: NSRange(input.startIndex..., in: input), withTemplate: template)
+    }
+}
+
+/// Compiled once: `markdownInline` used to rebuild 10–20
+/// `NSRegularExpression`s per Markdown line and per table cell (#126).
+private enum MarkdownInlineRegex {
+    static let imageParen = compile("!\\[([^\\]]*)\\]\\([^)]*\\)")
+    static let imageRef = compile("!\\[([^\\]]*)\\]\\[[^\\]]*\\]")
+    static let linkParen = compile("(!?)\\[([^\\]]+)\\]\\([^)]*\\)")
+    static let linkRef = compile("(!?)\\[([^\\]]+)\\]\\[[^\\]]*\\]")
+    static let autolinkURL = compile("<((?:https?|ftp)://[^>\\s]+)>")
+    static let autolinkEmail = compile("<([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})>")
+    static let htmlTag = compile("</?[A-Za-z][^>]*>")
+    static let codeDouble = compile("``([^`]+)``")
+    static let codeSingle = compile("`([^`]+)`")
+    static let backslashEscape = compile("\\\\([\\\\`*{}\\[\\]()#+\\-.!_>~|])")
+    static let emphasisTripleStar = compile("\\*\\*\\*([^*]+)\\*\\*\\*")
+    static let emphasisTripleUnderscore = compile("___([^_]+)___")
+    static let emphasisDoubleStar = compile("\\*\\*([^*]+)\\*\\*")
+    static let emphasisDoubleUnderscore = compile("__([^_]+)__")
+    static let strikethrough = compile("~~([^~]+)~~")
+    static let emphasisStar = compile("\\*([^\\*\\s][^*]*[^\\*\\s]|[^\\*\\s])\\*")
+    static let emphasisUnderscore = compile("(?<![A-Za-z0-9])_([^_\\s][^_]*[^_\\s]|[^_\\s])_(?![A-Za-z0-9])")
+
+    private static func compile(_ pattern: String) -> NSRegularExpression {
+        // Patterns are static literals copied from the previous per-call
+        // compiles; a failure here is a programmer error.
+        try! NSRegularExpression(pattern: pattern)
     }
 }
 

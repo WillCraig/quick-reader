@@ -75,35 +75,47 @@ enum TokenTextClassifier {
     }
 
     static func isAllCaps(_ text: String) -> Bool {
-        let letters = text.filter { $0.isLetter }
-        return letters.count >= 3 && letters.allSatisfy { $0.isUppercase }
+        var letterCount = 0
+        for character in text {
+            guard character.isLetter else { continue }
+            letterCount += 1
+            if !character.isUppercase { return false }
+        }
+        return letterCount >= 3
     }
 
     static func isNumberToken(_ text: String) -> Bool {
-        var core = text
+        var core = text[...]
         while let first = core.first, currencyOrOpeningPrefix.contains(first) {
-            core.removeFirst()
+            core = core.dropFirst()
         }
         while let last = core.last,
               closingCharacters.contains(last) || ",.;:!?".contains(last)
         {
-            core.removeLast()
+            core = core.dropLast()
         }
         // A trailing "%" is meaningful; the loop above does not strip it.
         guard !core.isEmpty, core.contains(where: { $0.isNumber }) else { return false }
         // Digits with internal grouping/decimal characters only. "/" and "-"
         // are allowed strictly between two digits (fractions / ranges).
-        let chars = Array(core)
-        for (index, char) in chars.enumerated() {
+        var index = core.startIndex
+        while index < core.endIndex {
+            let char = core[index]
             if char.isNumber || char == "," || char == "." || char == "%" {
+                index = core.index(after: index)
                 continue
             }
-            if (char == "/" || char == "-") && index > 0 && index < chars.count - 1
-                && chars[index - 1].isNumber && chars[index + 1].isNumber
-            {
-                continue
+            if char == "/" || char == "-" {
+                let next = core.index(after: index)
+                if index > core.startIndex, next < core.endIndex,
+                   core[core.index(before: index)].isNumber, core[next].isNumber
+                {
+                    index = next
+                    continue
+                }
             }
-            if char == "+" && index == 0 {
+            if char == "+", index == core.startIndex {
+                index = core.index(after: index)
                 continue
             }
             return false
@@ -138,14 +150,13 @@ enum TokenTextClassifier {
     ]
 
     static func isURLOrEmail(_ text: String) -> Bool {
-        let stripped = strippingTrailingSentenceMarks(text)
+        let stripped = trimmingTrailingSentenceMarks(text)
         guard !stripped.isEmpty else { return false }
-        let lower = stripped.lowercased()
-        if lower.contains("://") { return true }
-        if lower.hasPrefix("www.") { return true }
-        if let at = lower.firstIndex(of: "@") {
-            let after = lower[lower.index(after: at)...]
-            let before = lower[..<at]
+        if stripped.contains("://") { return true }
+        if hasASCIIPrefixIgnoringCase(stripped, "www.") { return true }
+        if let at = stripped.firstIndex(of: "@") {
+            let after = stripped[stripped.index(after: at)...]
+            let before = stripped[..<at]
             if !before.isEmpty && after.contains(".") && !after.contains("/") {
                 return true
             }
@@ -154,20 +165,68 @@ enum TokenTextClassifier {
         // must be a known TLD so that run-on sentences with a missing space
         // ("end.Start", "word.Then") and filenames ("file.txt") are not
         // misclassified as domains and given URL pacing.
-        if !lower.contains(where: { $0.isWhitespace }) && lower.contains(".") {
-            let parts = lower.split(separator: ".", omittingEmptySubsequences: false)
-            if parts.count >= 2,
-               parts.allSatisfy({ part in
-                   !part.isEmpty && part.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
-               }),
-               let last = parts.last,
-               knownTopLevelDomains.contains(String(last)),
-               parts.first?.contains(where: { $0.isLetter }) == true
-            {
-                return true
-            }
+        if !stripped.contains(where: { $0.isWhitespace }) && stripped.contains(".") {
+            return isBareDomain(stripped)
         }
         return false
+    }
+
+    /// Trailing sentence marks then closing quotes/brackets, without
+    /// allocating a new `String` (#126).
+    static func trimmingTrailingSentenceMarks(_ text: String) -> Substring {
+        var slice = text[...]
+        while let last = slice.last, ",.;:!?".contains(last) {
+            slice = slice.dropLast()
+        }
+        while let last = slice.last, closingCharacters.contains(last) {
+            slice = slice.dropLast()
+        }
+        return slice
+    }
+
+    private static func hasASCIIPrefixIgnoringCase(_ text: Substring, _ prefix: String) -> Bool {
+        var index = text.startIndex
+        for expected in prefix {
+            guard index < text.endIndex else { return false }
+            let character = text[index]
+            if expected == "." {
+                guard character == "." else { return false }
+            } else {
+                let lowered = character.lowercased()
+                guard lowered == String(expected) || character == expected else { return false }
+            }
+            index = text.index(after: index)
+        }
+        return true
+    }
+
+    /// Walks `.`-separated labels in place of `split` + `lowercased` (#126).
+    private static func isBareDomain(_ text: Substring) -> Bool {
+        var partCount = 0
+        var firstPartHasLetter = false
+        var lastPart = text[text.startIndex..<text.startIndex]
+        var partStart = text.startIndex
+        var index = text.startIndex
+        while true {
+            let atEnd = index == text.endIndex
+            if atEnd || text[index] == "." {
+                let part = text[partStart..<index]
+                guard !part.isEmpty,
+                      part.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" })
+                else { return false }
+                if partCount == 0 {
+                    firstPartHasLetter = part.contains(where: { $0.isLetter })
+                }
+                lastPart = part
+                partCount += 1
+                if atEnd { break }
+                partStart = text.index(after: index)
+            }
+            if atEnd { break }
+            index = text.index(after: index)
+        }
+        guard partCount >= 2, firstPartHasLetter else { return false }
+        return knownTopLevelDomains.contains(lastPart.lowercased())
     }
 
     /// Lookup key for an abbreviation core: leading opening quotes/brackets
@@ -479,24 +538,29 @@ public enum Tokenizer {
         let merged = mergingOrphanPunctuation(rawPieces)
         guard !merged.isEmpty else { return [] }
 
-        return merged.enumerated().map { index, piece in
+        var sweep = EmphasisSweep(runs: paragraph.emphasisRuns)
+        var tokens: [Token] = []
+        tokens.reserveCapacity(merged.count)
+        for (index, piece) in merged.enumerated() {
             let isLast = index == merged.count - 1
-            return Token(
+            let emphasis = sweep.flags(overlapping: piece)
+            tokens.append(Token(
                 text: piece.text,
                 chapterIndex: chapterIndex,
                 tokenIndex: startingTokenIndex + index,
                 characterOffset: paragraphStartOffset + piece.originalStart,
                 isParagraphStart: index == 0,
                 isHeading: paragraph.isHeading,
-                isItalic: overlapsEmphasis(piece, paragraph.emphasisRuns, italic: true),
-                isBold: overlapsEmphasis(piece, paragraph.emphasisRuns, italic: false),
+                isItalic: emphasis.isItalic,
+                isBold: emphasis.isBold,
                 punctuationClass: punctuationClass(
                     for: piece.text,
                     isLastInParagraph: isLast,
                     nextTokenText: index + 1 < merged.count ? merged[index + 1].text : nil
                 )
-            )
+            ))
         }
+        return tokens
     }
 
     /// Returns the rejoined characters plus, for each processed character,
@@ -651,13 +715,56 @@ public enum Tokenizer {
         return merged
     }
 
-    private static func overlapsEmphasis(_ piece: Piece, _ runs: [EmphasisRun], italic: Bool) -> Bool {
-        runs.contains { run in
-            let flag = italic ? run.isItalic : run.isBold
-            let runStart = max(0, run.start)
-            let runEnd = max(runStart, run.end)
-            guard flag, runEnd > runStart else { return false }
-            return max(piece.originalStart, runStart) < min(piece.originalEnd, runEnd)
+    /// Linear sweep over emphasis runs sorted by start. Tokens arrive in
+    /// document order, so each paragraph is O(tokens + runs) rather than
+    /// O(tokens × runs) (#126). Overlap matches the former per-token scan:
+    /// a run marks a piece when the half-open ranges intersect.
+    private struct EmphasisSweep {
+        private struct Run {
+            var start: Int
+            var end: Int
+            var isItalic: Bool
+            var isBold: Bool
+        }
+
+        private let runs: [Run]
+        private var firstLive = 0
+        private var previousStart = Int.min
+
+        init(runs: [EmphasisRun]) {
+            self.runs = runs.compactMap { run in
+                let start = max(0, run.start)
+                let end = max(start, run.end)
+                guard end > start, run.isItalic || run.isBold else { return nil }
+                return Run(start: start, end: end, isItalic: run.isItalic, isBold: run.isBold)
+            }
+            .sorted { lhs, rhs in
+                if lhs.start != rhs.start { return lhs.start < rhs.start }
+                return lhs.end < rhs.end
+            }
+        }
+
+        mutating func flags(overlapping piece: Piece) -> (isItalic: Bool, isBold: Bool) {
+            if piece.originalStart < previousStart {
+                firstLive = 0
+            }
+            previousStart = piece.originalStart
+            while firstLive < runs.count && runs[firstLive].end <= piece.originalStart {
+                firstLive += 1
+            }
+            var isItalic = false
+            var isBold = false
+            var index = firstLive
+            while index < runs.count && runs[index].start < piece.originalEnd {
+                let run = runs[index]
+                if run.end > piece.originalStart {
+                    if run.isItalic { isItalic = true }
+                    if run.isBold { isBold = true }
+                    if isItalic && isBold { break }
+                }
+                index += 1
+            }
+            return (isItalic, isBold)
         }
     }
 

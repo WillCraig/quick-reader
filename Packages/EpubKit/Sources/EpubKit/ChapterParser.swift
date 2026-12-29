@@ -74,37 +74,58 @@ struct ChapterWalkResult: Sendable {
 /// are documented in the EpubKit README — they are deliberately layered
 /// from strongest (EPUB 3 `epub:type`) to weakest (id shape).
 enum FootnoteHeuristics {
+    /// Parsed `epub:type` / `role` / `class` tokens for one element.
+    /// Built once per visit so footnote heuristics do not re-split the
+    /// same attribute lists several times (#126).
+    struct AttributeLists {
+        let types: [String]
+        let roles: [String]
+        let classes: [String]
+
+        init(_ element: XMLElement) {
+            types = element.tokens(attribute: "type", localName: true).map { $0.lowercased() }
+            roles = element.tokens(attribute: "role").map { $0.lowercased() }
+            classes = element.tokens(attribute: "class").map { $0.lowercased() }
+        }
+    }
+
+    private static let contentTags: Set<String> = ["aside", "div", "section", "p", "li", "span", "td"]
+    private static let definitionBlockTags: Set<String> = ["aside", "div", "section", "p", "li"]
+
     static func epubTypes(of element: XMLElement) -> [String] {
-        element.tokens(attribute: "type", localName: true).map { $0.lowercased() }
+        AttributeLists(element).types
     }
 
     static func roles(of element: XMLElement) -> [String] {
-        element.tokens(attribute: "role").map { $0.lowercased() }
+        AttributeLists(element).roles
     }
 
     static func classes(of element: XMLElement) -> [String] {
-        element.tokens(attribute: "class").map { $0.lowercased() }
+        AttributeLists(element).classes
     }
 
     /// Plural notes containers (`<section epub:type="endnotes">`,
     /// `<div class="footnotes">`, `<ol class="endnotes">`): their
     /// children are definitions, they are not themselves one footnote.
     static func isNotesContainer(_ element: XMLElement) -> Bool {
-        let types = epubTypes(of: element)
-        if types.contains("footnotes") || types.contains("endnotes") { return true }
-        let roles = roles(of: element)
-        if roles.contains("doc-footnotes") || roles.contains("doc-endnotes") { return true }
-        let classes = classes(of: element)
-        if classes.contains("footnotes") || classes.contains("endnotes") { return true }
+        isNotesContainer(AttributeLists(element))
+    }
+
+    static func isNotesContainer(_ attributes: AttributeLists) -> Bool {
+        if attributes.types.contains("footnotes") || attributes.types.contains("endnotes") { return true }
+        if attributes.roles.contains("doc-footnotes") || attributes.roles.contains("doc-endnotes") { return true }
+        if attributes.classes.contains("footnotes") || attributes.classes.contains("endnotes") { return true }
         return false
     }
 
     static func isBacklink(_ element: XMLElement) -> Bool {
-        if epubTypes(of: element).contains("backlink") { return true }
-        let roles = roles(of: element)
-        if roles.contains("doc-backlink") || roles.contains("backlink") { return true }
-        let classes = classes(of: element)
-        if classes.contains(where: { $0.contains("backlink") || $0.contains("backref") }) { return true }
+        isBacklink(element, attributes: AttributeLists(element))
+    }
+
+    static func isBacklink(_ element: XMLElement, attributes: AttributeLists) -> Bool {
+        if attributes.types.contains("backlink") { return true }
+        if attributes.roles.contains("doc-backlink") || attributes.roles.contains("backlink") { return true }
+        if attributes.classes.contains(where: { $0.contains("backlink") || $0.contains("backref") }) { return true }
         if element.name == "a" {
             let text = element.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
             if ["↩", "←", "↑", "↥", "⬆"].contains(text) { return true }
@@ -139,13 +160,11 @@ enum FootnoteHeuristics {
         return false
     }
 
-    private static func hasSingleFootnoteHint(_ element: XMLElement) -> Bool {
-        let types = epubTypes(of: element)
-        if types.contains("footnote") || types.contains("endnote") { return true }
-        let roles = roles(of: element)
-        if roles.contains("doc-footnote") || roles.contains("doc-endnote")
-            || roles.contains("footnote") || roles.contains("endnote") { return true }
-        for token in classes(of: element) where token != "footnotes" && token != "endnotes" {
+    private static func hasSingleFootnoteHint(_ attributes: AttributeLists) -> Bool {
+        if attributes.types.contains("footnote") || attributes.types.contains("endnote") { return true }
+        if attributes.roles.contains("doc-footnote") || attributes.roles.contains("doc-endnote")
+            || attributes.roles.contains("footnote") || attributes.roles.contains("endnote") { return true }
+        for token in attributes.classes where token != "footnotes" && token != "endnotes" {
             if token.contains("footnote") || token.contains("endnote") { return true }
         }
         return false
@@ -176,25 +195,29 @@ enum FootnoteHeuristics {
     /// 4. an `<aside>` with a footnote-shaped id / note class that
     ///    contains a backlink.
     static func isFootnoteDefinition(_ element: XMLElement, inNotesSection: Bool) -> Bool {
-        if isNotesContainer(element) { return false }
+        isFootnoteDefinition(element, attributes: AttributeLists(element), inNotesSection: inNotesSection)
+    }
+
+    static func isFootnoteDefinition(
+        _ element: XMLElement, attributes: AttributeLists, inNotesSection: Bool
+    ) -> Bool {
+        if isNotesContainer(attributes) { return false }
         let tag = element.name
-        let contentTags: Set<String> = ["aside", "div", "section", "p", "li", "span", "td"]
-        let blockTags: Set<String> = ["aside", "div", "section", "p", "li"]
         let id = element.attribute("id")
         let idMatches = id.map(looksLikeFootnoteID) ?? false
 
-        if contentTags.contains(tag), hasSingleFootnoteHint(element) {
+        if contentTags.contains(tag), hasSingleFootnoteHint(attributes) {
             return true
         }
         if inNotesSection, contentTags.contains(tag) {
             if tag == "li" { return true }
             if idMatches { return true }
-            if blockTags.contains(tag), subtreeContainsBacklink(element) { return true }
+            if definitionBlockTags.contains(tag), subtreeContainsBacklink(element) { return true }
         }
-        if blockTags.contains(tag), idMatches {
+        if definitionBlockTags.contains(tag), idMatches {
             return true
         }
-        if tag == "aside", idMatches || classes(of: element).contains(where: { $0.contains("note") }) {
+        if tag == "aside", idMatches || attributes.classes.contains(where: { $0.contains("note") }) {
             if subtreeContainsBacklink(element) { return true }
         }
         return false
@@ -487,12 +510,7 @@ final class ChapterWalker {
                 }
 
                 let tag = element.name
-                let skippedTags: Set<String> = [
-                    "script", "style", "head", "svg", "iframe", "object", "embed",
-                    "form", "input", "textarea", "select", "button", "noscript",
-                    "template", "title", "rt",
-                ]
-                if skippedTags.contains(tag) || tag == "nav" { continue }
+                if Self.skippedTags.contains(tag) || tag == "nav" { continue }
                 // Project Gutenberg boilerplate (license header/footer blocks
                 // produced by Ebookmaker): not book text, never RSVP'd.
                 if GutenbergBoilerplate.isElement(element) { continue }
@@ -503,18 +521,21 @@ final class ChapterWalker {
                    element.firstDescendant(where: { $0.name == "a" }) != nil { continue }
                 if isHidden(element) { continue }
 
+                let attributes = FootnoteHeuristics.AttributeLists(element)
                 var childEnvironment = environment
-                if FootnoteHeuristics.isNotesContainer(element) {
+                if FootnoteHeuristics.isNotesContainer(attributes) {
                     childEnvironment.inNotesSection = true
                 }
 
-                if !FootnoteHeuristics.isNotesContainer(element),
-                   FootnoteHeuristics.isFootnoteDefinition(element, inNotesSection: environment.inNotesSection) {
+                if !FootnoteHeuristics.isNotesContainer(attributes),
+                   FootnoteHeuristics.isFootnoteDefinition(
+                    element, attributes: attributes, inNotesSection: environment.inNotesSection
+                   ) {
                     collectFootnote(element)
                     continue
                 }
 
-                if FootnoteHeuristics.isBacklink(element) { continue }
+                if FootnoteHeuristics.isBacklink(element, attributes: attributes) { continue }
 
                 if tag == "table" {
                     let collected = collectTable(element)
@@ -527,9 +548,9 @@ final class ChapterWalker {
                 if tag == "sup" {
                     let isMarkerSuperscript = FootnoteHeuristics.isMarkerSuperscript(element)
                     // Check for noteref semantics (epub:type="noteref", role="doc-noteref", or class containing "noteref")
-                    let hasNoterefSemantics = FootnoteHeuristics.epubTypes(of: element).contains("noteref")
-                        || FootnoteHeuristics.roles(of: element).contains("doc-noteref")
-                        || FootnoteHeuristics.classes(of: element).contains(where: { $0.contains("noteref") })
+                    let hasNoterefSemantics = attributes.types.contains("noteref")
+                        || attributes.roles.contains("doc-noteref")
+                        || attributes.classes.contains(where: { $0.contains("noteref") })
                     // Check for a known footnote anchor link
                     var hasKnownFootnoteAnchor = false
                     if let anchor = element.firstDescendant(where: { $0.name == "a" }),
@@ -552,7 +573,7 @@ final class ChapterWalker {
 
                 if tag == "a", let href = element.attribute("href") {
                     let fragment = EpubBookPath.splitFragment(href).fragment
-                    if let fragment, isNoteref(element, fragment: fragment) {
+                    if let fragment, isNoteref(attributes: attributes, fragment: fragment) {
                         noterefs.append(NoterefCollected(
                             fragment: fragment, spineIndex: spineIndex, tokenIndex: currentTokenIndex()))
                         continue
@@ -605,12 +626,12 @@ final class ChapterWalker {
                 if styleIndicatesBold(style) { styled.isBold = true }
                 if isHeadingTag(tag) { styled.isHeading = true }
 
-                let verseMarked = isVerseMarked(element)
+                let verseMarked = isVerseMarked(attributes)
                 if verseMarked {
                     verseStack.append(VerseContext(kind: .verse, startToken: currentTokenIndex(), lineStarts: [currentTokenIndex()]))
                 }
                 var blockSaved: (savedPending: Bool, characterCount: Int)?
-                if blockTags.contains(tag) {
+                if Self.blockTags.contains(tag) {
                     // A fresh block inside a verse context starts a new line;
                     // every block also opens a `<br>`-heuristic frame.
                     if !verseStack.isEmpty { recordLineBoundary(includeFrames: false) }
@@ -634,8 +655,12 @@ final class ChapterWalker {
     /// Explicit verse marking: verse/poetry classes or `epub:type`
     /// containing `poetry` (SPEC §5 detection, strongest signals only).
     internal func isVerseMarked(_ element: XMLElement) -> Bool {
-        if FootnoteHeuristics.epubTypes(of: element).contains("poetry") { return true }
-        return FootnoteHeuristics.classes(of: element).contains {
+        isVerseMarked(FootnoteHeuristics.AttributeLists(element))
+    }
+
+    private func isVerseMarked(_ attributes: FootnoteHeuristics.AttributeLists) -> Bool {
+        if attributes.types.contains("poetry") { return true }
+        return attributes.classes.contains {
             $0 == "verse" || $0.hasPrefix("verse-") || $0 == "poetry" || $0 == "poem"
         }
     }
@@ -704,10 +729,12 @@ final class ChapterWalker {
         return (rows, caption)
     }
 
-    private func isNoteref(_ element: XMLElement, fragment: String) -> Bool {
-        if FootnoteHeuristics.epubTypes(of: element).contains("noteref") { return true }
-        if FootnoteHeuristics.roles(of: element).contains("doc-noteref") { return true }
-        if FootnoteHeuristics.classes(of: element).contains(where: { $0.contains("noteref") }) { return true }
+    private func isNoteref(
+        attributes: FootnoteHeuristics.AttributeLists, fragment: String
+    ) -> Bool {
+        if attributes.types.contains("noteref") { return true }
+        if attributes.roles.contains("doc-noteref") { return true }
+        if attributes.classes.contains(where: { $0.contains("noteref") }) { return true }
         return knownFootnoteIDs.contains(fragment)
     }
 
@@ -740,13 +767,26 @@ final class ChapterWalker {
         ["h1", "h2", "h3", "h4", "h5", "h6"].contains(tag)
     }
 
-    private var blockTags: Set<String> {
-        [
-            "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote",
-            "div", "section", "article", "main", "pre", "figcaption",
-            "dt", "dd", "address", "figure", "header", "footer", "aside",
-        ]
-    }
+    private static let skippedTags: Set<String> = [
+        "script", "style", "head", "svg", "iframe", "object", "embed",
+        "form", "input", "textarea", "select", "button", "noscript",
+        "template", "title", "rt",
+    ]
+
+    private static let blockTags: Set<String> = [
+        "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote",
+        "div", "section", "article", "main", "pre", "figcaption",
+        "dt", "dd", "address", "figure", "header", "footer", "aside",
+    ]
+
+    private static let footnoteTextSkippedTags: Set<String> = [
+        "script", "style", "head", "svg", "iframe", "object", "embed", "table", "nav",
+    ]
+
+    private static let headingSearchSkippedTags: Set<String> = [
+        "script", "style", "head", "svg", "table", "nav", "title",
+        "iframe", "object", "form", "noscript", "template",
+    ]
 
     // MARK: - Footnote extraction
 
@@ -788,8 +828,7 @@ final class ChapterWalker {
                     pieces.append(string)
                 case .element(let childElement):
                     let tag = childElement.name
-                    let skipped: Set<String> = ["script", "style", "head", "svg", "iframe", "object", "embed", "table", "nav"]
-                    if skipped.contains(tag) { continue }
+                    if Self.footnoteTextSkippedTags.contains(tag) { continue }
                     if FootnoteHeuristics.isBacklink(childElement) {
                         if tag == "a", let href = childElement.attribute("href"),
                            let fragment = EpubBookPath.splitFragment(href).fragment {
@@ -801,7 +840,7 @@ final class ChapterWalker {
                         pieces.append(" ")
                         continue
                     }
-                    let isBlock = blockTags.contains(tag)
+                    let isBlock = Self.blockTags.contains(tag)
                     if isBlock { pieces.append(" ") }
                     if isBlock { stack.append(.exitBlock) }
                     for child in childElement.children.reversed() { stack.append(.node(child)) }
@@ -822,10 +861,13 @@ extension ChapterWalker {
         var stack: [(element: XMLElement, inNotesSection: Bool)] = [(element: document, inNotesSection: false)]
         while let task = stack.popLast() {
             let element = task.element
-            let isNotesContainer = FootnoteHeuristics.isNotesContainer(element)
+            let attributes = FootnoteHeuristics.AttributeLists(element)
+            let isNotesContainer = FootnoteHeuristics.isNotesContainer(attributes)
             let notesForChildren = task.inNotesSection || isNotesContainer
             if !isNotesContainer,
-               FootnoteHeuristics.isFootnoteDefinition(element, inNotesSection: task.inNotesSection),
+               FootnoteHeuristics.isFootnoteDefinition(
+                element, attributes: attributes, inNotesSection: task.inNotesSection
+               ),
                let id = element.attribute("id"), !id.isEmpty {
                 ids.insert(id)
             }
@@ -846,18 +888,17 @@ extension ChapterWalker {
     /// version, where a nil from an empty heading let the parent move
     /// on to the next sibling); its own children are not searched.
     static func firstHeading(in document: XMLElement) -> String? {
-        let skipped: Set<String> = [
-            "script", "style", "head", "svg", "table", "nav", "title",
-            "iframe", "object", "form", "noscript", "template",
-        ]
         var stack: [(element: XMLElement, inNotesSection: Bool)] = [(element: document, inNotesSection: false)]
         while let task = stack.popLast() {
             let element = task.element
-            if skipped.contains(element.name) { continue }
+            if headingSearchSkippedTags.contains(element.name) { continue }
             if GutenbergBoilerplate.isElement(element) { continue }
-            let isNotesContainer = FootnoteHeuristics.isNotesContainer(element)
+            let attributes = FootnoteHeuristics.AttributeLists(element)
+            let isNotesContainer = FootnoteHeuristics.isNotesContainer(attributes)
             if !isNotesContainer,
-               FootnoteHeuristics.isFootnoteDefinition(element, inNotesSection: task.inNotesSection) {
+               FootnoteHeuristics.isFootnoteDefinition(
+                element, attributes: attributes, inNotesSection: task.inNotesSection
+               ) {
                 continue
             }
             if ["h1", "h2", "h3", "h4", "h5", "h6"].contains(element.name) {

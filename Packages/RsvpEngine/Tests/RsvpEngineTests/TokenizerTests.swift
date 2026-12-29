@@ -338,6 +338,23 @@ final class TokenizerTests: XCTestCase {
         XCTAssertFalse(tokens[3].isItalic || tokens[3].isBold)
     }
 
+    func testUnsortedOverlappingEmphasisRunsMarkTokens() {
+        // Sweep must match the old per-token scan when runs arrive out of
+        // order and overlap (#126). "aa bb cc": italic 0..<5, bold 3..<8.
+        let paragraph = ParagraphInput(text: "aa bb cc", emphasisRuns: [
+            EmphasisRun(start: 3, length: 5, isBold: true),
+            EmphasisRun(start: 0, length: 5, isItalic: true),
+        ])
+        let tokens = Tokenizer.tokenize(chapterIndex: 0, paragraphs: [paragraph])
+        XCTAssertEqual(texts(tokens), ["aa", "bb", "cc"])
+        XCTAssertTrue(tokens[0].isItalic)
+        XCTAssertFalse(tokens[0].isBold)
+        XCTAssertTrue(tokens[1].isItalic)
+        XCTAssertTrue(tokens[1].isBold)
+        XCTAssertFalse(tokens[2].isItalic)
+        XCTAssertTrue(tokens[2].isBold)
+    }
+
     func testWholeParagraphEmphasisConvenience() {
         let tokens = Tokenizer.tokenize(chapterIndex: 0, paragraphs: [
             ParagraphInput(text: "Softly spoken words.", isHeading: false, isItalic: true, isBold: false)
