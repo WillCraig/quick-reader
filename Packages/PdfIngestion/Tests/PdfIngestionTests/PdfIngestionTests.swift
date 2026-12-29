@@ -630,6 +630,55 @@ final class PdfIngestionTests: XCTestCase {
         }
     }
 
+    // MARK: - Document-backed render session (#122)
+
+    func testRenderSessionRendersTwoPagesFromOneOpen() async throws {
+        let data = try makePDF(pages: [[], []])
+        let session = try PdfPageRenderSession(pdf: data)
+        let pageCount = await session.pageCount
+        XCTAssertEqual(pageCount, 2)
+
+        let first = try await session.renderPage(pageIndex: 0, scale: 1)
+        let second = try await session.renderPage(pageIndex: 1, scale: 1)
+        XCTAssertGreaterThan(first.width, 0)
+        XCTAssertGreaterThan(first.height, 0)
+        XCTAssertGreaterThan(second.width, 0)
+        XCTAssertGreaterThan(second.height, 0)
+
+        let png = try await session.renderPageData(pageIndex: 1, scale: 1)
+        XCTAssertGreaterThan(png.count, 100)
+        XCTAssertEqual([png[0], png[1]], [0x89, 0x50], "PNG magic bytes")
+    }
+
+    func testRenderSessionRejectsOutOfRangePages() async throws {
+        let data = try bornDigitalPDF()
+        let session = try PdfPageRenderSession(pdf: data)
+        do {
+            _ = try await session.renderPage(pageIndex: 9)
+            XCTFail("Expected pageOutOfRange")
+        } catch let error as PdfIngestionError {
+            guard case .pageOutOfRange(let index, let count) = error else {
+                XCTFail("Expected pageOutOfRange, got \(error)")
+                return
+            }
+            XCTAssertEqual(index, 9)
+            XCTAssertEqual(count, 3)
+        }
+    }
+
+    func testRenderSessionFromURLRendersAPage() async throws {
+        let data = try makePDF(pages: [[], []])
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PdfRenderSession-\(UUID().uuidString).pdf")
+        try data.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let session = try PdfPageRenderSession(pdf: url)
+        let image = try await session.renderPage(pageIndex: 0, scale: 1)
+        XCTAssertGreaterThan(image.width, 0)
+        XCTAssertGreaterThan(image.height, 0)
+    }
+
     // MARK: - Regression: render bounds (#87)
 
     func testRenderDimensionsRejectNonFiniteScalesAndOversizedPages() throws {

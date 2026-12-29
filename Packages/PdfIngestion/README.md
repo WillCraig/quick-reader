@@ -21,7 +21,7 @@ the app target depends on this package.
 | Headers/footers/page-numbers stripped by repetition | Edge-zone (top/bottom 12% of page) lines whose normalised text (digits wild-carded) repeats on ≥60% of pages (≥3-page docs only); standalone page numbers (`7`, `Page 7 of 12`, `— 7 —`) stripped at edges on any document. |
 | Behaves exactly like an EPUB (§4.2 stream) | `PdfReflowResult.tokens: [Token]` using the shared contract (`Token`, `FootnoteRef`, `BookPosition`, `PunctuationClass`) verbatim. Abbreviations (`Dr.`, `e.g.`, `U.S.`) classify `.none`; last token of a paragraph is `.paragraphEnd`. |
 | Chapters from PDF outline; else single chapter + page list | `PDFDocument.outlineRoot` flattened in document order; pages before the first bookmark form an untitled opening chapter. No outline → one chapter + `pageList` TOC (`Page N` → first token position). |
-| Path B: crisp page images, no tokens | `PdfPageModeResult` (page count, classification, source bytes) + `renderPage(pdf:pageIndex:scale:) -> CGImage` / `renderPageData(...) -> Data` (PNG/JPEG). |
+| Path B: crisp page images, no tokens | `PdfPageModeResult` (page count, classification, source bytes) + one-shot `renderPage(pdf:pageIndex:scale:) -> CGImage` / `renderPageData(...) -> Data` (PNG/JPEG). Sequential page display should open a `PdfPageRenderSession` once and reuse it; the session actor serializes PDFKit access so one `PDFDocument` is never used from two threads at once. |
 | "Make readable" OCR — user action, never silent | `makeReadable(pdf:options:)` (async, Vision `.accurate` + language correction, per-page render at 3×). Result is badged via `isOCR == true` + `ocrPageConfidences`. **The UI must gate this behind an explicit user tap** — it is never called during import. The code says so again at the API. |
 | Book Sheet shows path + why (§7.2) | `classification.reason` pre-ingest; `bookSheetDescription` post-ingest: `Reflowed · 212 pages → 38 chapters` / `Scanned · 212 pages — page view, OCR not run` / `OCR · …`. |
 | §12 plain-language errors | `PdfIngestionError` (`corrupt`, `passwordProtected`, `emptyDocument`, `noTextLayer`, `pageOutOfRange`, `ocrFailed`, `renderingFailed`) with `plainLanguageMessage`. A locked PDF (`PDFDocument.isLocked`) is refused up front as `passwordProtected` — never misclassified as scanned. |
@@ -90,7 +90,8 @@ all generate their PDFs/images at test time
   `characterOffset`, fallback chapter + page list, Book Sheet string.
 - Two-column synthetic page: left column fully before right.
 - Blank (scanned-style) PDF: Path B classification, page rendering to PNG,
-  `reflow` throwing `noTextLayer`.
+  `reflow` throwing `noTextLayer`. A `PdfPageRenderSession` renders two
+  pages from one open and still rejects out-of-range indexes.
 - Bold/italic detection fixture.
 - Corrupt/empty data and out-of-range page errors.
 - Classification density math: mean is over text pages only (exact
