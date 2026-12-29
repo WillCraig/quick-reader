@@ -115,6 +115,12 @@ struct LibraryView: View {
     }
 
     var body: some View {
+        libraryPresented
+    }
+
+    /// Empty / search-miss / shelf content. Split from the modifier
+    /// chain so the compiler type-checks each piece on its own.
+    private var libraryRoot: some View {
         Group {
             if books.isEmpty {
                 emptyState
@@ -124,135 +130,192 @@ struct LibraryView: View {
                 content
             }
         }
-        .navigationTitle("Library")
-        .searchable(text: $searchText, prompt: "Search title or author")
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if isImporting { importBanner }
-        }
-        .navigationDestination(item: $detailBook) { book in
-            BookSheetView(book: book)
-        }
-        .fullScreenCover(item: $resumeBook) { book in
-            ReaderView(book: book)
-        }
-        .confirmationDialog(
-            "Remove this book?",
-            isPresented: Binding(
-                get: { bookToRemove != nil },
-                set: { if !$0 { bookToRemove = nil } }
-            ),
-            presenting: bookToRemove
-        ) { book in
-            Button("Remove", role: .destructive) { removeBook(book) }
-            Button("Cancel", role: .cancel) {}
-        } message: { book in
-            Text("\u{201C}\(book.title)\u{201D} will disappear from your library (on every device via iCloud). Its files on this device are cleaned up.")
-        }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showsImporter = true
-                } label: {
-                    if isImporting {
-                        ProgressView()
-                    } else {
-                        Label("Import", systemImage: "plus")
-                    }
-                }
-                .disabled(isImporting)
-                // [a11y #36] Explicit label: the importing state swaps the
-                // label for a bare ProgressView, which VoiceOver cannot name.
-                .accessibilityLabel(isImporting ? "Importing books" : "Import book")
-                .accessibilityHint("Choose EPUB or PDF files to add to your library")
+    }
 
-                Button {
-                    showsGrid.toggle()
-                } label: {
-                    Label(showsGrid ? "List" : "Grid", systemImage: showsGrid ? "list.bullet" : "square.grid.2x2")
+    private var libraryNavigation: some View {
+        libraryRoot
+            .navigationTitle("Library")
+            .searchable(text: $searchText, prompt: "Search title or author")
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if isImporting { importBanner }
+            }
+            .navigationDestination(item: $detailBook) { book in
+                BookSheetView(book: book)
+            }
+            .fullScreenCover(item: $resumeBook) { book in
+                ReaderView(book: book)
+            }
+    }
+
+    private var libraryChrome: some View {
+        libraryNavigation
+            .confirmationDialog(
+                "Remove this book?",
+                isPresented: removeBookPresented,
+                presenting: bookToRemove
+            ) { book in
+                Button("Remove", role: .destructive) { removeBook(book) }
+                Button("Cancel", role: .cancel) {}
+            } message: { book in
+                Text("\u{201C}\(book.title)\u{201D} will disappear from your library (on every device via iCloud). Its files on this device are cleaned up.")
+            }
+            .toolbar {
+                libraryToolbar
+            }
+            .sheet(isPresented: $showsSettings) {
+                NavigationStack {
+                    SettingsView()
                 }
-                .accessibilityLabel(showsGrid ? "Show list view" : "Show grid view")
-                .accessibilityValue(showsGrid ? "Grid view" : "List view")
-                .accessibilityHint("Switch how your books are shown")
             }
-            ToolbarItem(placement: .cancellationAction) {
-                Button {
-                    showsSettings = true
-                } label: {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                .accessibilityHint("Open app settings") // [a11y #36]
+    }
+
+    private var libraryImportSurface: some View {
+        libraryChrome
+            .fileImporter(
+                isPresented: $showsImporter,
+                allowedContentTypes: importContentTypes,
+                allowsMultipleSelection: true
+            ) { result in
+                handleImportResult(result)
             }
-        }
-        .sheet(isPresented: $showsSettings) {
-            NavigationStack {
-                SettingsView()
+            .onAppear {
+                purgeOrphanedBookFiles()
+                consumeIncomingURLs()
             }
-        }
-        .fileImporter(
-            isPresented: $showsImporter,
-            allowedContentTypes: importContentTypes,
-            allowsMultipleSelection: true
-        ) { result in
-            handleImportResult(result)
-        }
-        .onAppear {
-            purgeOrphanedBookFiles()
-            consumeIncomingURLs()
-        }
-        .onChange(of: incomingURLs) {
-            consumeIncomingURLs()
-        }
-        // Drag-and-drop onto Library (§7.4, iPad): file URLs from Files
-        // or another app enter the same import queue as the picker.
-        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
-            handleDrop(providers)
-        }
-        .background(isDropTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
-        .alert("Import problem", isPresented: Binding(
+            .onChange(of: incomingURLs) {
+                consumeIncomingURLs()
+            }
+            // Drag-and-drop onto Library (§7.4, iPad): file URLs from Files
+            // or another app enter the same import queue as the picker.
+            .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
+                handleDrop(providers)
+            }
+            .background(isDropTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
+    }
+
+    private var libraryPresented: some View {
+        libraryImportSurface
+            .alert("Import problem", isPresented: importErrorPresented) {
+                Button("OK", role: .cancel) { importError = nil }
+            } message: {
+                Text(importError ?? "")
+            }
+            .alert("Couldn't save", isPresented: saveErrorPresented) {
+                Button("OK", role: .cancel) { saveErrorMessage = nil }
+            } message: {
+                Text(saveErrorMessage ?? "")
+            }
+            // [a11y #36] §12: an RTL book imports fine and opens in Full Page;
+            // say so plainly at import instead of failing or staying silent.
+            .alert("Right-to-left book imported", isPresented: importNoticePresented) {
+                Button("OK", role: .cancel) { importNotice = nil }
+            } message: {
+                Text(importNotice ?? "")
+            }
+            .alert(
+                promptAlertTitle,
+                isPresented: promptPresented,
+                presenting: pendingPrompt
+            ) { prompt in
+                promptAlertActions(prompt)
+            } message: { prompt in
+                Text(promptMessage(prompt))
+            }
+    }
+
+    private var removeBookPresented: Binding<Bool> {
+        Binding(
+            get: { bookToRemove != nil },
+            set: { if !$0 { bookToRemove = nil } }
+        )
+    }
+
+    private var importErrorPresented: Binding<Bool> {
+        Binding(
             get: { importError != nil },
             set: { if !$0 { importError = nil } }
-        )) {
-            Button("OK", role: .cancel) { importError = nil }
-        } message: {
-            Text(importError ?? "")
-        }
-        .alert("Couldn't save", isPresented: Binding(
+        )
+    }
+
+    private var saveErrorPresented: Binding<Bool> {
+        Binding(
             get: { saveErrorMessage != nil },
             set: { if !$0 { saveErrorMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) { saveErrorMessage = nil }
-        } message: {
-            Text(saveErrorMessage ?? "")
-        }
-        // [a11y #36] §12: an RTL book imports fine and opens in Full Page;
-        // say so plainly at import instead of failing or staying silent.
-        .alert("Right-to-left book imported", isPresented: Binding(
+        )
+    }
+
+    private var importNoticePresented: Binding<Bool> {
+        Binding(
             get: { importNotice != nil },
             set: { if !$0 { importNotice = nil } }
-        )) {
-            Button("OK", role: .cancel) { importNotice = nil }
-        } message: {
-            Text(importNotice ?? "")
+        )
+    }
+
+    private var promptPresented: Binding<Bool> {
+        Binding(
+            get: { pendingPrompt != nil },
+            set: { if !$0 { resolvePrompt(.cancel) } }
+        )
+    }
+
+    @ToolbarContentBuilder
+    private var libraryToolbar: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            importToolbarButton
+            layoutToggleButton
         }
-        .alert(
-            promptAlertTitle,
-            isPresented: Binding(
-                get: { pendingPrompt != nil },
-                set: { if !$0 { resolvePrompt(.cancel) } }
-            ),
-            presenting: pendingPrompt
-        ) { prompt in
-            switch prompt.kind {
-            case .partial:
-                Button("Import what parsed") { resolvePrompt(.importWhatParsed) }
-                Button("Cancel", role: .cancel) { resolvePrompt(.cancel) }
-            case .duplicate:
-                Button("Replace (keep my place if the stream matches)") { resolvePrompt(.replace) }
-                Button("Keep both") { resolvePrompt(.keepBoth) }
-                Button("Cancel", role: .cancel) { resolvePrompt(.cancel) }
+        ToolbarItem(placement: .cancellationAction) {
+            settingsToolbarButton
+        }
+    }
+
+    private var importToolbarButton: some View {
+        Button {
+            showsImporter = true
+        } label: {
+            if isImporting {
+                ProgressView()
+            } else {
+                Label("Import", systemImage: "plus")
             }
-        } message: { prompt in
-            Text(promptMessage(prompt))
+        }
+        .disabled(isImporting)
+        // [a11y #36] Explicit label: the importing state swaps the
+        // label for a bare ProgressView, which VoiceOver cannot name.
+        .accessibilityLabel(isImporting ? "Importing books" : "Import book")
+        .accessibilityHint("Choose EPUB or PDF files to add to your library")
+    }
+
+    private var layoutToggleButton: some View {
+        Button {
+            showsGrid.toggle()
+        } label: {
+            Label(showsGrid ? "List" : "Grid", systemImage: showsGrid ? "list.bullet" : "square.grid.2x2")
+        }
+        .accessibilityLabel(showsGrid ? "Show list view" : "Show grid view")
+        .accessibilityValue(showsGrid ? "Grid view" : "List view")
+        .accessibilityHint("Switch how your books are shown")
+    }
+
+    private var settingsToolbarButton: some View {
+        Button {
+            showsSettings = true
+        } label: {
+            Label("Settings", systemImage: "gearshape")
+        }
+        .accessibilityHint("Open app settings") // [a11y #36]
+    }
+
+    @ViewBuilder
+    private func promptAlertActions(_ prompt: PendingImportPrompt) -> some View {
+        switch prompt.kind {
+        case .partial:
+            Button("Import what parsed") { resolvePrompt(.importWhatParsed) }
+            Button("Cancel", role: .cancel) { resolvePrompt(.cancel) }
+        case .duplicate:
+            Button("Replace (keep my place if the stream matches)") { resolvePrompt(.replace) }
+            Button("Keep both") { resolvePrompt(.keepBoth) }
+            Button("Cancel", role: .cancel) { resolvePrompt(.cancel) }
         }
     }
 
