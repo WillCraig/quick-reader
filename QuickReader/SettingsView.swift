@@ -66,6 +66,12 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        settingsLaunchTask
+    }
+
+    /// Form sections. Split from the modifier chain so the compiler
+    /// type-checks each piece on its own.
+    private var settingsForm: some View {
         Form {
             rsvpSection
             readingSection
@@ -74,41 +80,61 @@ struct SettingsView: View {
             dataSection
         }
         .navigationTitle("Settings")
-        .sheet(isPresented: $showsAdvancedPacing) {
-            AdvancedPacingView()
-        }
-        // §10 imported fonts (#30): .ttf/.otf via the Files picker.
-        .fileImporter(isPresented: $showsFontImporter, allowedContentTypes: [.font]) { result in
-            handleFontImport(result)
-        }
-        .alert("Quick Reader", isPresented: $showsDataAlert) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(dataAlertMessage)
-        }
-        // Live @AppStorage edits mirror onto the unique GlobalSettings
-        // record so CloudKit has the same values (#99).
-        .onChange(of: defaultWPM) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: perBookSpeedMemory) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: chunkSize) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: previewTrailLength) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: orpColorHex) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: smartPacing) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: rampIn) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: pauseAtChapterEnd) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: titleCardDuration) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: defaultReadingMode) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: paginationMode) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: keepScreenAwake) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: sessionRecap) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: iCloudEnabled) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: finishedThreshold) { _, _ in syncLiveSettingsMirror() }
-        .onChange(of: duplicateBehavior) { _, _ in syncLiveSettingsMirror() }
-        .task {
-            GlobalSettings.reconcileLiveSettings(in: modelContext)
-            refreshStorageUsed()
-            importedFontNames = ImportedFontStore.availablePostScriptNames()
-        }
+    }
+
+    private var settingsPresentations: some View {
+        settingsForm
+            .sheet(isPresented: $showsAdvancedPacing) {
+                AdvancedPacingView()
+            }
+            // §10 imported fonts (#30): .ttf/.otf via the Files picker.
+            .fileImporter(isPresented: $showsFontImporter, allowedContentTypes: [.font]) { result in
+                handleFontImport(result)
+            }
+            .alert("Quick Reader", isPresented: $showsDataAlert) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(dataAlertMessage)
+            }
+    }
+
+    // Live @AppStorage edits mirror onto the unique GlobalSettings
+    // record so CloudKit has the same values (#99).
+    private var settingsRSVPMirrors: some View {
+        settingsPresentations
+            .onChange(of: defaultWPM) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: perBookSpeedMemory) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: chunkSize) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: previewTrailLength) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: orpColorHex) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: smartPacing) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: rampIn) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: pauseAtChapterEnd) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: titleCardDuration) { _, _ in syncLiveSettingsMirror() }
+    }
+
+    private var settingsReadingMirrors: some View {
+        settingsRSVPMirrors
+            .onChange(of: defaultReadingMode) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: paginationMode) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: keepScreenAwake) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: sessionRecap) { _, _ in syncLiveSettingsMirror() }
+    }
+
+    private var settingsLibraryMirrors: some View {
+        settingsReadingMirrors
+            .onChange(of: iCloudEnabled) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: finishedThreshold) { _, _ in syncLiveSettingsMirror() }
+            .onChange(of: duplicateBehavior) { _, _ in syncLiveSettingsMirror() }
+    }
+
+    private var settingsLaunchTask: some View {
+        settingsLibraryMirrors
+            .task {
+                GlobalSettings.reconcileLiveSettings(in: modelContext)
+                refreshStorageUsed()
+                importedFontNames = ImportedFontStore.availablePostScriptNames()
+            }
     }
 
     private func syncLiveSettingsMirror() {
