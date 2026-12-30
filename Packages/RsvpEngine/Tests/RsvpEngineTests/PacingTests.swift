@@ -98,16 +98,111 @@ final class PacingTests: XCTestCase {
         XCTAssertEqual(Pacing.multiplier(for: token("word"), config: noRamp), 1.0, accuracy: 1e-12)
     }
 
-    func testMultipliersStackByMultiplication() {
-        // 13 caps letters (1.4 length × 1.3 all-caps) + sentence end (2.0)
-        // + paragraph first (1.2) = 4.368
+    func testMultipliersDoNotStackPunctuationWinsByMax() {
+        // 13 caps letters (1.4 length × 1.3 all-caps × 1.2 paragraph-first
+        // = 2.184 display) + sentence end (2.0 pause): max wins → 2.184.
+        // The old stacking model multiplied to 4.368 — a measured stutter.
         let word = token("ABCDEFGHIJKLM", punctuation: .sentenceEnd, paragraphStart: true)
-        XCTAssertEqual(Pacing.multiplier(for: word, config: noRamp), 1.4 * 1.3 * 2.0 * 1.2, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.multiplier(for: word, config: noRamp), 1.4 * 1.3 * 1.2, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.displayMultiplier(for: word, config: noRamp), 1.4 * 1.3 * 1.2, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.punctuationPauseMultiplier(for: word, config: noRamp), 2.0, accuracy: 1e-12)
     }
 
-    func testNumberAndSentenceEndStack() {
+    func testSentencePauseWinsOverSmallerDisplayFactors() {
+        // Number token ending a sentence: display 1.5, pause 2.0 → 2.0.
         let word = token("2024.", punctuation: .sentenceEnd)
-        XCTAssertEqual(Pacing.multiplier(for: word, config: noRamp), 1.5 * 2.0, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.multiplier(for: word, config: noRamp), 2.0, accuracy: 1e-12)
+    }
+
+    func testLongParagraphFinalWordIsNotTripled() {
+        // The researched regression: 1.4 × 2.5 = 3.5 (+ 250 ms) froze the
+        // word ~717 ms at 450 wpm. Now: total = max(1.4, 2.5) = 2.5×,
+        // dwell = 1.4× (word visible), blank = 1.1× + beat (hidden).
+        let word = token("internationalization.", punctuation: .paragraphEnd)
+        XCTAssertEqual(Pacing.multiplier(for: word, config: noRamp), 2.5, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.dwellMs(for: word, wpm: 300, config: noRamp), 200 * 1.4, accuracy: 1e-9)
+        XCTAssertEqual(Pacing.blankTailMs(for: word, wpm: 300, config: noRamp), 200 * (2.5 - 1.4) + 250, accuracy: 1e-9)
+    }
+
+    func testSentenceEndFrameSplitsIntoDwellAndBlankTail() {
+        // Short word ending a sentence: total 2.0× (as SPEC §4.3's table),
+        // dwell 1.0× (word visible), blank 1.0× (word hidden — the beat).
+        let word = token("word.", punctuation: .sentenceEnd)
+        XCTAssertEqual(Pacing.dwellMs(for: word, wpm: 300, config: noRamp), 200, accuracy: 1e-9)
+        XCTAssertEqual(Pacing.blankTailMs(for: word, wpm: 300, config: noRamp), 200, accuracy: 1e-9)
+        // dwell + blank == total, always.
+        XCTAssertEqual(
+            Pacing.dwellMs(for: word, wpm: 300, config: noRamp) + Pacing.blankTailMs(for: word, wpm: 300, config: noRamp),
+            Pacing.durationMs(for: word, wpm: 300, config: noRamp), accuracy: 1e-9
+        )
+    }
+
+    func testParagraphEndFrameSplitsIntoDwellAndBlankTail() {
+        let word = token("word.", punctuation: .paragraphEnd)
+        XCTAssertEqual(Pacing.dwellMs(for: word, wpm: 300, config: noRamp), 200, accuracy: 1e-9)
+        // 2.5× total − 1.0× dwell + 250 ms beat.
+        XCTAssertEqual(Pacing.blankTailMs(for: word, wpm: 300, config: noRamp), 200 * 1.5 + 250, accuracy: 1e-9)
+    }
+
+    func testCommaAndOtherClassesHaveNoBlankTail() {
+        // Comma/semicolon pauses stay as extra dwell (a blank there would
+        // flicker); the word is visible for the whole frame.
+        for punctuation in [PunctuationClass.comma, .semicolonColon, .none, .other] {
+            let word = token("word,", punctuation: punctuation)
+            XCTAssertEqual(Pacing.blankTailMs(for: word, wpm: 300, config: noRamp), 0, accuracy: 1e-9)
+            XCTAssertEqual(Pacing.dwellMs(for: word, wpm: 300, config: noRamp), Pacing.durationMs(for: word, wpm: 300, config: noRamp), accuracy: 1e-9)
+        }
+    }
+
+    func testRampScalesDwellAndBlankTailProportionally() {
+        let config = PacingConfig() // ramp on
+        let word = token("word.", punctuation: .paragraphEnd)
+        // First word at 60% speed: dwell = 200×1.0/0.6; the punctuation
+        // extra scales with the ramp too, the 250 ms beat does not (it is
+        // excluded from ramping by `durationMs`), so blank = 200×1.5/0.6 + 250.
+        XCTAssertEqual(Pacing.dwellMs(for: word, wpm: 300, config: config, sessionIndex: 0), 200.0 / 0.6, accuracy: 1e-9)
+        XCTAssertEqual(Pacing.blankTailMs(for: word, wpm: 300, config: config, sessionIndex: 0), 200.0 * 1.5 / 0.6 + 250, accuracy: 1e-9)
+        // Invariant under ramping as well.
+        XCTAssertEqual(
+            Pacing.dwellMs(for: word, wpm: 300, config: config, sessionIndex: 0)
+                + Pacing.blankTailMs(for: word, wpm: 300, config: config, sessionIndex: 0),
+            Pacing.durationMs(for: word, wpm: 300, config: config, sessionIndex: 0),
+            accuracy: 1e-9
+        )
+    }
+
+    func testSmartPacingOffHasNoBlankTail() {
+        let config = PacingConfig(smartPacing: false, rampInEnabled: false)
+        let word = token("word.", punctuation: .paragraphEnd)
+        XCTAssertEqual(Pacing.blankTailMs(for: word, wpm: 300, config: config), 0, accuracy: 1e-9)
+        XCTAssertEqual(Pacing.dwellMs(for: word, wpm: 300, config: config), 200, accuracy: 1e-9)
+    }
+
+    func testChunkFrameSplitsIntoDwellAndBlankTail() {
+        // 1-word chunk equivalence + a 2-word chunk ending a sentence.
+        let single = Chunk(tokens: [token("word.", punctuation: .sentenceEnd)])
+        XCTAssertEqual(Pacing.chunkDwellMs(for: single, wpm: 300, config: noRamp), 200, accuracy: 1e-9)
+        XCTAssertEqual(Pacing.chunkBlankTailMs(for: single, wpm: 300, config: noRamp), 200, accuracy: 1e-9)
+
+        let pair = Chunk(tokens: [token("hello"), token("word.", punctuation: .sentenceEnd)])
+        XCTAssertEqual(
+            Pacing.chunkDwellMs(for: pair, wpm: 300, config: noRamp) + Pacing.chunkBlankTailMs(for: pair, wpm: 300, config: noRamp),
+            Pacing.chunkDurationMs(for: pair, wpm: 300, config: noRamp), accuracy: 1e-9
+        )
+        XCTAssertEqual(Pacing.chunkBlankTailMs(for: pair, wpm: 300, config: noRamp), 200, accuracy: 1e-9)
+    }
+
+    func testSessionPacerFramePairAdvancesOnce() {
+        var pacer = SessionPacer(wpm: 300, config: noRamp)
+        let frame = pacer.frame(for: token("word.", punctuation: .paragraphEnd))
+        XCTAssertEqual(frame.total, 200 * 2.5 + 250, accuracy: 1e-9)
+        XCTAssertEqual(frame.dwell, 200, accuracy: 1e-9)
+        XCTAssertEqual(pacer.sessionIndex, 1)
+
+        let chunkFrame = pacer.chunkFrame(for: Chunk(tokens: [token("a"), token("b")]))
+        XCTAssertEqual(chunkFrame.total, 400, accuracy: 1e-9)
+        XCTAssertEqual(chunkFrame.dwell, 400, accuracy: 1e-9)
+        XCTAssertEqual(pacer.sessionIndex, 3)
     }
 
     func testURLMultiplierStacksWithLength() {
@@ -141,9 +236,11 @@ final class PacingTests: XCTestCase {
         config.allCapsMultiplier = 5.0
         config.paragraphFirstMultiplier = 6.0
         let word = token("1234567890123", punctuation: .sentenceEnd, paragraphStart: true)
-        // 13 digits: length 2.0 × sentence 3.0 × number 4.0 × paraFirst 6.0
-        // (digits are not all-caps letters, so allCaps does not apply).
-        XCTAssertEqual(Pacing.multiplier(for: word, config: config), 2.0 * 3.0 * 4.0 * 6.0, accuracy: 1e-12)
+        // 13 digits: display = length 2.0 × number 4.0 × paraFirst 6.0
+        // (digits are not all-caps letters, so allCaps does not apply);
+        // sentence pause 3.0 loses to the 48.0 display product under the
+        // non-stacking max model.
+        XCTAssertEqual(Pacing.multiplier(for: word, config: config), 2.0 * 4.0 * 6.0, accuracy: 1e-12)
 
         var capsConfig = PacingConfig(rampInEnabled: false)
         capsConfig.commaMultiplier = 7.0
@@ -230,11 +327,18 @@ final class PacingTests: XCTestCase {
         XCTAssertEqual(Pacing.blankBeatMs(for: end, config: config), 0, accuracy: 1e-12)
     }
 
-    func testNegativeMultiplierIsClampedToZero() {
+    func testNegativePunctuationMultiplierMeansNoPause() {
+        // A negative (or 0) sentence multiplier clamps to "no sentence
+        // pause" under the non-stacking model: the token still gets its
+        // display time (here 1.0×) instead of a zero-length frame.
         var config = noRamp
         config.sentenceEndMultiplier = -2
         XCTAssertEqual(
             Pacing.multiplier(for: token("word.", punctuation: .sentenceEnd), config: config),
+            1.0, accuracy: 1e-12
+        )
+        XCTAssertEqual(
+            Pacing.punctuationPauseMultiplier(for: token("word.", punctuation: .sentenceEnd), config: config),
             0, accuracy: 1e-12
         )
     }
