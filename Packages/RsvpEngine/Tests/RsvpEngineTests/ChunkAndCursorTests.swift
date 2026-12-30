@@ -89,15 +89,16 @@ final class ChunkAndCursorTests: XCTestCase {
     }
 
     func testChunkPacingSumsPerTokenMultipliers() {
-        // Per-token: "short" 1.0; "averylongword," 13 letters (1.4) x comma
-        // (1.5) = 2.1; "end." sentence-end 2.0. Frame multiplier is the sum
-        // so the frame lasts as long as the three words one at a time.
+        // Per-token: "short" 1.0; "averylongword," 13 letters with comma —
+        // max(1.4 display, 1.5 pause) = 1.5 under the non-stacking model;
+        // "end." sentence-end 2.0. Frame multiplier is the sum so the
+        // frame lasts as long as the three words one at a time.
         let chunk = Chunk(tokens: [
             token("short"),
             token("averylongword,", punctuation: .comma),
             token("end.", punctuation: .sentenceEnd),
         ])
-        XCTAssertEqual(Pacing.chunkMultiplier(for: chunk, config: noRamp), 1.0 + 1.4 * 1.5 + 2.0, accuracy: 1e-12)
+        XCTAssertEqual(Pacing.chunkMultiplier(for: chunk, config: noRamp), 1.0 + 1.5 + 2.0, accuracy: 1e-12)
     }
 
     func testChunkParagraphFirstFactor() {

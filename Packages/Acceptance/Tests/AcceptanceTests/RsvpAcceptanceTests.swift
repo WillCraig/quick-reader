@@ -127,7 +127,8 @@ final class RsvpAcceptanceTests: XCTestCase {
             PacingRow(label: "number 1.5x",                 token: t("1,000.50"),                                     expectedDurationMs: 300),
             PacingRow(label: "all-caps 3+ 1.3x",            token: t("NASA"),                                         expectedDurationMs: 260),
             PacingRow(label: "paragraph first 1.2x",        token: t("word", paragraphStart: true),                   expectedDurationMs: 240),
-            PacingRow(label: "stacked 1.4*1.3*2.0*1.2",     token: t("ABCDEFGHIJKLM", .sentenceEnd, paragraphStart: true), expectedDurationMs: 873.6),
+            PacingRow(label: "non-stacked: display 1.4*1.3*1.2 beats sentence 2.0x",
+                      token: t("ABCDEFGHIJKLM", .sentenceEnd, paragraphStart: true), expectedDurationMs: 436.8),
             // Documented engine extension (§4.2 "extra time", no §4.3
             // number): URL/email 1.5x on a 10-alnum token (1.2x length).
             PacingRow(label: "url extension 1.2*1.5",       token: t("example.com", .other),                          expectedDurationMs: 360),

@@ -70,13 +70,28 @@ public struct PacingConfig: Codable, Equatable, Sendable {
     }
 }
 
-/// SPEC §4.3 pacing math. Pure functions; `SessionPacer` holds the counter.
+/// SPEC §4.3 pacing math (2026-12 revision: pauses no longer stack — see
+/// ``multiplier(for:config:)``). Pure functions; `SessionPacer` holds the
+/// counter.
 ///
-/// Stacking (SPEC is silent, so this is the documented decision): applicable
-/// factors multiply. A token's punctuation class contributes exactly one
-/// factor; length, number, all-caps, URL/email and paragraph-first factors
-/// multiply on top. Example: a 13-letter all-caps paragraph-first token
-/// ending a sentence = 1.4 × 2.0 × 1.3 × 1.2.
+/// **Model (researched; see .research/rsvp-readability-research.md):**
+/// - **Display factors** (word length, number, all-caps, URL/email,
+///   paragraph-first) multiply with each other as before: they all express
+///   "this word needs longer on screen to be read".
+/// - **Punctuation pauses** no longer *compound* with display factors:
+///   the punctuation factor contributes a pause *extra*
+///   (`punctuationFactor − 1`) and the token's total is
+///   `max(displayFactor, 1 + pauseExtra)`. Stacking produced measured
+///   ~3.5×+ dwells on long paragraph-final words (a 717 ms frozen word at
+///   450 wpm) that read as the reader stalling on a period.
+/// - Sentence/paragraph-end frames are **split into dwell + blank tail**
+///   (``dwellMs(for:wpm:config:sessionIndex:rampLength:)`` /
+///   ``blankTailMs(for:wpm:config:sessionIndex:rampLength:)``): the word
+///   is visible for its display-factor time, then hidden for the
+///   punctuation pause, so the boundary reads as a beat rather than a
+///   frozen word. Comma/semicolon pauses stay as extra dwell. Token
+///   *totals* are unchanged by the split, so wpm math, stats and chunk
+///   invariants hold.
 ///
 /// Word length counts letters/digits only (`Token.alphanumericLength`).
 public enum Pacing {
@@ -155,17 +170,39 @@ public enum Pacing {
         return factor
     }
 
-    /// Combined smart-pacing multiplier for one token (1.0 when smart pacing
-    /// is off; ramp-in is applied separately in the duration functions).
-    public static func multiplier(for token: Token, config: PacingConfig = PacingConfig()) -> Double {
+    /// Display-only multiplier for one token: length × number × all-caps ×
+    /// URL/email × paragraph-first, **without** any punctuation pause.
+    /// This is how long the word must be *visible* to be read. 1.0 when
+    /// smart pacing is off.
+    public static func displayMultiplier(for token: Token, config: PacingConfig = PacingConfig()) -> Double {
         guard config.smartPacing else { return 1.0 }
         var factor = lengthFactor(forAlphanumericLength: token.alphanumericLength, config: config)
-        factor *= punctuationFactor(for: token.punctuationClass, config: config)
         factor *= secondaryFactors(for: token, config: config)
         if token.isParagraphStart {
             factor *= max(0, config.paragraphFirstMultiplier)
         }
         return factor
+    }
+
+    /// The full punctuation factor of the token's class (1.0 for `.none` /
+    /// `.other`). Exposed for the pause math and the Advanced Pacing UI.
+    public static func punctuationPauseMultiplier(for token: Token, config: PacingConfig = PacingConfig()) -> Double {
+        guard config.smartPacing else { return 1.0 }
+        return punctuationFactor(for: token.punctuationClass, config: config)
+    }
+
+    /// Combined total multiplier for one token — the token's whole frame
+    /// time is `base × multiplier`. Punctuation pauses do not stack with
+    /// display factors: `max(display, punctuation)` wins, so e.g. a
+    /// 13-letter paragraph-final word is 2.5× (not 1.4 × 2.5 = 3.5×) and a
+    /// paragraph-first sentence end is 2.0× (not 1.2 × 2.0 = 2.4×).
+    /// 1.0 when smart pacing is off; ramp-in is applied separately in the
+    /// duration functions.
+    public static func multiplier(for token: Token, config: PacingConfig = PacingConfig()) -> Double {
+        guard config.smartPacing else { return 1.0 }
+        let display = displayMultiplier(for: token, config: config)
+        let pause = punctuationPauseMultiplier(for: token, config: config)
+        return max(display, pause)
     }
 
     /// Blank beat following this token (ms). Non-zero only for a
@@ -200,6 +237,49 @@ public enum Pacing {
     ) -> Double {
         wordDurationMs(for: token, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
             + blankBeatMs(for: token, config: config)
+    }
+
+    // MARK: - Dwell / blank-tail split (sentence & paragraph beats)
+
+    /// How long the word is **visible** inside its frame. For most tokens
+    /// this is the whole frame (`durationMs`). For a sentence-/paragraph-end
+    /// token the frame is split: the word shows its display-factor time
+    /// (``displayMultiplier``), and the remaining punctuation pause is a
+    /// **blank tail** (``blankTailMs``) in which the strip hides the word —
+    /// the boundary reads as a beat instead of a frozen word. `dwell +
+    /// blankTail == durationMs` always.
+    public static func dwellMs(
+        for token: Token,
+        wpm: Int,
+        config: PacingConfig = PacingConfig(),
+        sessionIndex: Int = 0,
+        rampLength: Int = rampInWordCount
+    ) -> Double {
+        let ramp = rampDurationMultiplier(sessionIndex: sessionIndex, rampLength: rampLength, enabled: config.rampInEnabled)
+        switch token.punctuationClass {
+        case .sentenceEnd, .paragraphEnd:
+            guard config.smartPacing else { fallthrough }
+            return baseDurationMs(wpm: wpm)
+                * displayMultiplier(for: token, config: config)
+                * ramp
+        case .none, .comma, .semicolonColon, .other:
+            return wordDurationMs(for: token, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
+        }
+    }
+
+    /// The blank (word-hidden) tail of a token's frame: `durationMs −
+    /// dwellMs`. Non-zero only for sentence-/paragraph-end tokens under
+    /// smart pacing; includes the paragraph blank beat.
+    public static func blankTailMs(
+        for token: Token,
+        wpm: Int,
+        config: PacingConfig = PacingConfig(),
+        sessionIndex: Int = 0,
+        rampLength: Int = rampInWordCount
+    ) -> Double {
+        let total = durationMs(for: token, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
+        let dwell = dwellMs(for: token, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
+        return max(0, total - dwell)
     }
 
     // MARK: - Chunk durations (§4.3 chunk mode)
@@ -258,6 +338,40 @@ public enum Pacing {
         let beats = chunk.tokens.reduce(0.0) { $0 + blankBeatMs(for: $1, config: config) }
         return chunkWordDurationMs(for: chunk, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength) + beats
     }
+
+    /// Visible (dwell) portion of a chunk frame: the sum of per-token
+    /// dwells. `chunkDwellMs + chunkBlankTailMs == chunkDurationMs`.
+    public static func chunkDwellMs(
+        for chunk: Chunk,
+        wpm: Int,
+        config: PacingConfig = PacingConfig(),
+        sessionIndex: Int = 0,
+        rampLength: Int = rampInWordCount
+    ) -> Double {
+        chunk.tokens.enumerated().reduce(0.0) { sum, pair in
+            sum + dwellMs(
+                for: pair.element,
+                wpm: wpm,
+                config: config,
+                sessionIndex: sessionIndex + pair.offset,
+                rampLength: rampLength
+            )
+        }
+    }
+
+    /// Blank-tail portion of a chunk frame: `chunkDurationMs −
+    /// chunkDwellMs`.
+    public static func chunkBlankTailMs(
+        for chunk: Chunk,
+        wpm: Int,
+        config: PacingConfig = PacingConfig(),
+        sessionIndex: Int = 0,
+        rampLength: Int = rampInWordCount
+    ) -> Double {
+        let total = chunkDurationMs(for: chunk, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
+        let dwell = chunkDwellMs(for: chunk, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
+        return max(0, total - dwell)
+    }
 }
 
 /// Stateful session counter for ramp-in. `sessionIndex` counts *words*
@@ -283,10 +397,29 @@ public struct SessionPacer: Sendable {
         return result
     }
 
+    /// One frame's timing as a (total, dwell) pair: `total` is the whole
+    /// frame (`duration(for:)`); `dwell` is the word-visible part
+    /// (``Pacing/dwellMs(for:wpm:config:sessionIndex:rampLength:)``), the
+    /// remainder being the blank tail. Advances the session counter once.
+    public mutating func frame(for token: Token) -> (total: Double, dwell: Double) {
+        let total = Pacing.durationMs(for: token, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
+        let dwell = Pacing.dwellMs(for: token, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
+        sessionIndex += 1
+        return (total, dwell)
+    }
+
     public mutating func chunkDuration(for chunk: Chunk) -> Double {
         let result = Pacing.chunkDurationMs(for: chunk, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
         sessionIndex += chunk.tokens.count
         return result
+    }
+
+    /// Chunk-frame (total, dwell) pair, like ``frame(for:)``.
+    public mutating func chunkFrame(for chunk: Chunk) -> (total: Double, dwell: Double) {
+        let total = Pacing.chunkDurationMs(for: chunk, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
+        let dwell = Pacing.chunkDwellMs(for: chunk, wpm: wpm, config: config, sessionIndex: sessionIndex, rampLength: rampLength)
+        sessionIndex += chunk.tokens.count
+        return (total, dwell)
     }
 
     /// Resume-from-pause: counter restarts with the shorter 5-word ramp.

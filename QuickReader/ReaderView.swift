@@ -67,6 +67,9 @@ struct ReaderView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion // [a11y #36] §12
+    /// §2 window size from the app root — the shape/resize authority. When
+    /// absent (previews/tests) the reader falls back to its own geometry.
+    @Environment(\.qrWindowSize) private var qrWindowSize
 
     // Settings (§11) via @AppStorage, same keys as SettingsView.
     @AppStorage(SettingsKeys.defaultWPM) private var defaultWPM = SettingsDefaults.defaultWPM
@@ -115,6 +118,10 @@ struct ReaderView: View {
     @State private var pushToReadController = PushToReadController()
     @State private var pacer = SessionPacer(wpm: 450)
     @State private var frameDuration: Double = 60.0 / 450
+    /// §4.3 2026-12 revision: blank (word-hidden) tail of the current RSVP
+    /// frame — the rendered portion of the sentence/paragraph beat. Always
+    /// `frameDuration − dwell`.
+    @State private var frameBlankTail: Double = 0
     @State private var showsTitleCard = false
     // #20 remainder (§5): chapter-end table card awaiting its dwell+advance.
     @State private var pendingEndTableCard: TokenCacheFile.TableMarker?
@@ -262,7 +269,7 @@ struct ReaderView: View {
         )
         guard next != cachedPacingConfig else { return }
         cachedPacingConfig = next
-        frameDuration = computeDuration(at: position)
+        setFrameTiming(at: position)
     }
 
     // §5/issue #21: one-time explain-and-remember verse choice, per book.
@@ -313,26 +320,47 @@ struct ReaderView: View {
         RsvpCursor(chapters: chapters, position: pos, chunkSize: chunkSize)
     }
 
-    private func tokensAroundCurrent() -> (prev: [String], next: [String]) {
-        var cursor = cursorAt(position)
+    /// Trail context for the strip: previous/next word texts plus, for each
+    /// next word, whether it begins a new sentence or paragraph (the trail
+    /// renders a wider gap there — a quiet parse cue, §4.1).
+    private struct TrailContext {
         var prev: [String] = []
+        var next: [String] = []
+        var nextSentenceStarts: [Bool] = []
+    }
+
+    private func tokensAroundCurrent() -> TrailContext {
+        var cursor = cursorAt(position)
+        var result = TrailContext()
         var back = cursor
         for _ in 0..<2 {
-            if back.retreat(), let t = back.currentToken { prev.append(t.text) }
+            if back.retreat(), let t = back.currentToken { result.prev.append(t.text) }
         }
-        var next: [String] = []
         var fwd = cursor
+        var previous = cursor.currentToken
         for _ in 0..<6 {
-            if fwd.advance(), let t = fwd.currentToken { next.append(t.text) }
+            if fwd.advance(), let t = fwd.currentToken {
+                result.next.append(t.text)
+                let startsSentence = t.isParagraphStart
+                    || previous?.punctuationClass == .sentenceEnd
+                    || previous?.punctuationClass == .paragraphEnd
+                result.nextSentenceStarts.append(startsSentence)
+                previous = t
+            }
         }
-        return (prev, next)
+        return result
     }
 
     // MARK: Body
 
     var body: some View {
         GeometryReader { resizeProxy in
-            readerRoot(size: resizeProxy.size)
+            // §2: window shape and §4.6 resize detection use the app-root
+            // window size when available. The reader's own GeometryReader is
+            // a fallback only: its size includes the reader's own toolbar
+            // collapsing (chrome auto-hide), which must never trip the §4.6
+            // resize auto-pause (the every-~3s pause/resume loop).
+            readerRoot(size: qrWindowSize ?? resizeProxy.size)
         }
     }
 
@@ -742,6 +770,13 @@ struct ReaderView: View {
                         .shadow(radius: 12)
                     }
                 }
+                // 2026-12 readability revision: the word zone's geometry is
+                // identical whether the glass toolbar is showing or collapsed
+                // (the bar draws *over* the black surface instead of pushing
+                // the content down). The focal point never moves except on a
+                // real window resize — the old layout hopped the word ~27 pt
+                // every time chrome appeared or auto-hid.
+                .ignoresSafeArea(edges: .top)
             case .fullPage:
                 FullPageReaderView(
                     content: FullPageContent.build(chapterTokens: currentChapterTokens, footnotes: footnotes,
@@ -829,9 +864,11 @@ struct ReaderView: View {
             currentORPIndex: chunkSize > 1 ? Chunk(tokens: currentChunkTokens).orpIndexInChunkText : -1,
             previousTexts: around.prev,
             nextTexts: around.next,
+            nextSentenceGaps: around.nextSentenceStarts,
             chapterTitle: chapterTitles.indices.contains(position.chapterIndex) ? chapterTitles[position.chapterIndex] : "Chapter \(position.chapterIndex + 1)",
             isPlaying: isPlaying && !showsPeek,
             frameDurationSeconds: frameDuration,
+            blankTailSeconds: frameBlankTail,
             titleCardDurationSeconds: titleCardDuration,
             reduceMotionEnabled: reduceMotion, // [a11y #36] §12
             showsTitleCard: showsTitleCard,
@@ -880,7 +917,7 @@ struct ReaderView: View {
     /// Teleprompter owns its own play/pause (tap the text), so its row
     /// is chapter jumps + actions, no transport.
     private func readerChrome(isStripShape: Bool) -> some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             if showsSpeedSlider { speedSliderRow }
             if mode == .rsvp {
                 transportRow
@@ -889,11 +926,11 @@ struct ReaderView: View {
             }
             if !isStripShape { actionsRow }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
         .padding(.horizontal, 12)
-        .padding(.bottom, 10)
+        .padding(.bottom, 8)
         .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
     }
 
@@ -934,7 +971,7 @@ struct ReaderView: View {
     }
 
     private var actionsRow: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Button {
                 if reduceMotion {
                     showsSpeedSlider.toggle()
@@ -994,8 +1031,8 @@ struct ReaderView: View {
                 .minimumScaleFactor(0.75)
         }
         .font(.footnote.weight(.semibold))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
         .background(Color.secondary.opacity(0.15), in: Capsule())
     }
 
@@ -1209,7 +1246,7 @@ struct ReaderView: View {
         firstVisibleToken = normalized.tokenIndex
         teleSession.adoptRestoredToken(normalized.tokenIndex)
         pacer = SessionPacer(wpm: pacer.wpm == 0 ? effectiveInitialWPM : pacer.wpm, config: pacingConfig)
-        frameDuration = computeDuration(at: normalized)
+        setFrameTiming(at: normalized)
     }
 
     private static func demoCache(chapterCount: Int) -> TokenCacheFile {
@@ -1269,23 +1306,42 @@ struct ReaderView: View {
     // MARK: - Playback / position
 
     private func computeDuration(at pos: BookPosition) -> Double {
+        computeFrame(at: pos).total
+    }
+
+    /// Total + dwell timing for the frame at `pos` (§4.3 2026-12 revision:
+    /// sentence/paragraph-end frames split into visible dwell + blank
+    /// tail). Advances the session pacer by the frame's word count, like
+    /// the old `computeDuration` did.
+    private func computeFrame(at pos: BookPosition) -> (total: Double, dwell: Double) {
         guard chapters.indices.contains(pos.chapterIndex), !chapters[pos.chapterIndex].isEmpty else {
-            return 60.0 / Double(max(1, pacer.wpm))
+            return (60.0 / Double(max(1, pacer.wpm)), 60.0 / Double(max(1, pacer.wpm)))
         }
         var p = pacer
         p.config = pacingConfig
         p.wpm = pacer.wpm
-        let durationMs: Double
+        let frame: (total: Double, dwell: Double)
         if chunkSize > 1 {
             let chunkTokens = Array(chapters[pos.chapterIndex].dropFirst(pos.tokenIndex).prefix(chunkSize))
-            durationMs = p.chunkDuration(for: Chunk(tokens: chunkTokens))
+            frame = p.chunkFrame(for: Chunk(tokens: chunkTokens))
         } else if chapters[pos.chapterIndex].indices.contains(pos.tokenIndex) {
-            durationMs = p.duration(for: chapters[pos.chapterIndex][pos.tokenIndex])
+            frame = p.frame(for: chapters[pos.chapterIndex][pos.tokenIndex])
         } else {
-            durationMs = 60_000.0 / Double(max(1, pacer.wpm))
+            // Milliseconds, matching what `p.frame` returns (base word time).
+            let fallback = 60_000.0 / Double(max(1, pacer.wpm))
+            frame = (fallback, fallback)
         }
         pacer = p
-        return max(0.02, durationMs / 1000.0)
+        return (max(0.02, frame.total / 1000.0), max(0.0, min(frame.total / 1000.0, frame.dwell / 1000.0)))
+    }
+
+    /// Sets the current frame's total duration and blank tail together —
+    /// every place that re-times the current frame must keep the two in
+    /// lockstep (`blankTail = total − dwell`).
+    private func setFrameTiming(at pos: BookPosition) {
+        let frame = computeFrame(at: pos)
+        frameDuration = frame.total
+        frameBlankTail = max(0, frame.total - frame.dwell)
     }
 
     private func setPosition(_ newPosition: BookPosition, fromTeleprompter: Bool = false) {
@@ -1306,7 +1362,7 @@ struct ReaderView: View {
         if normalized != old {
             let chapterChanged = normalized.chapterIndex != old.chapterIndex
             showsTitleCard = chapterChanged && normalized.tokenIndex == 0
-            frameDuration = computeDuration(at: normalized)
+            setFrameTiming(at: normalized)
         }
     }
 
@@ -1413,7 +1469,7 @@ struct ReaderView: View {
         wasPlayingBeforeResize = false // #112: user play takes ownership; cancel pending resize resume
         pacer.resume()
         // Recompute current frame under the resume ramp (§4.3).
-        frameDuration = computeDuration(at: position)
+        setFrameTiming(at: position)
         showsTitleCard = position.tokenIndex == 0 && wordsThisSession == 0
         isPlaying = true
     }

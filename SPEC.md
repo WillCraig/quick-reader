@@ -21,7 +21,7 @@ _Decisions locked: (1) fast reader first — RSVP with red focal letter and upco
   - **Full:** Library or full-page reader
   The app requests a sensible default size per mode and remembers your last strip height.
 - **iPhone:** Full-screen RSVP (the strip *is* the screen, word centered), library behind it. Landscape supported — longer preview trail in landscape.
-- Rotation/resize never loses the current word. Layout re-anchors, playback pauses during the resize and resumes on release.
+- Rotation/resize never loses the current word. Layout re-anchors, playback pauses during the resize and resumes on release. Resize detection uses the **window** size measured at the app root (2026-12 revision): the reader's own toolbar collapsing — controls auto-hide while playing — must never masquerade as a window resize (it once tripped the auto-pause every ~3 s on full-height windows: pause, toolbar returns, settle, auto-resume, loop).
 - No system-wide overlay exists on iOS — no PiP hack, no floating-over-other-apps claim. The strip is a normal resizable app window.
 
 ## 3. Navigation Map
@@ -33,12 +33,13 @@ _Decisions locked: (1) fast reader first — RSVP with red focal letter and upco
 
 ## 4. The RSVP Engine — Detailed Spec
 ### 4.1 Display
-- Current word centered horizontally in the strip; its **Optimal Recognition Point (ORP)** sits on a fixed vertical anchor line at ~40% of strip width from the left edge of the word zone (not screen center — the word is positioned *so the ORP is centered*).
-- **ORP letter in red** (#FF3B30 default; any color pickable; "no color" allowed). Rest of word in theme text color. Optional underline/bold on ORP in addition to color (for color-blind use).
+- Current word centered horizontally in the strip; its **Optimal Recognition Point (ORP)** sits on a fixed vertical anchor line at ~40% of strip width from the left edge of the word zone (not screen center — the word is positioned *so the ORP is centered*). The word zone's geometry is **independent of chrome**: the glass toolbar draws over the reading surface instead of pushing it down, so the focal point never moves except on a real window resize (2026-12 revision — it used to hop ~27 pt whenever chrome appeared or auto-hid).
+- **ORP letter in red** (#FF6B60 default — lifted and desaturated for dark backgrounds; any color pickable; "no color" allowed). Rest of word in theme text color. Optional underline/bold on ORP in addition to color (for color-blind use).
 - Focal ticks: short vertical marks above and below the anchor line, subtle, fade after 3 seconds of playback.
-- **Preview trail:** the next **4 words** shown to the right of the current word, progressively smaller and more transparent (100% → 60% → 35% → 20%). The previous 2 words trail left, fading out. Trail length adjustable 0–6; 0 = pure classic single-word.
+- **Preview trail:** the next **4 words** shown to the right of the current word, progressively smaller and more transparent (55% → 38% → 26% → 16%; 2026-12 revision — the first upcoming word is no longer full-opacity, so the trail reads as clearly subordinate context instead of competing with the current word). The previous 2 words trail left, fading out (35% → 18%). Trail length adjustable 0–6; 0 = pure classic single-word.
   - In a *narrow* window (iPhone portrait, small Slide Over), trail compresses to next 2 words; it never shrinks the current word.
-- Font in strip: independent of full-page font. Default SF Pro, semibold, sized to fit a 14-character word without shrinking; longer words scale down smoothly (never clipped, never wrapped).
+  - A trail word that begins a new sentence or paragraph gets a wider gap before it — a quiet parse cue (2026-12 revision).
+- Font in strip: independent of full-page font. Default SF Pro, semibold, **40 pt** default (2026-12 revision, up from 34 — larger type is easier to identify at flash speeds and still fits a 14-character word), sized to fit a 14-character word without shrinking; longer words scale down smoothly (never clipped, never wrapped).
 - Chapter headings: shown as a centered title card held for 1.2 s (scaled by speed), then playback continues.
 
 ### 4.2 Tokenization (how a book becomes a word stream)
@@ -59,6 +60,8 @@ _Decisions locked: (1) fast reader first — RSVP with red focal letter and upco
 | Number token | 1.5× |
 | All-caps / acronym (3+ caps) | 1.3× |
 | Paragraph's first word | 1.2× |
+- **Pauses do not stack (2026-12 revision).** Display factors (length, number, all-caps, URL/email, paragraph-first) multiply with each other; the punctuation factor then *replaces* rather than compounds: a token's total is `max(display factors, punctuation factor)`. Stacking produced measured 3.5×+ dwells on long paragraph-final words (a ~717 ms frozen word at 450 wpm) that read as the reader stalling on a period.
+- **Sentence/paragraph beats are gaps, not frozen words (2026-12 revision).** A sentence- or paragraph-end frame splits into *dwell* (word visible, its display-factor time) + *blank tail* (word hidden — and the upcoming trail with it — for the punctuation pause; the paragraph blank beat joins the tail). The boundary reads as a musical beat; token totals are unchanged, so wpm math, stats, and chunk invariants hold. Comma/semicolon pauses stay as extra dwell (a blank there would flicker). Under Reduce Motion the split is skipped (§12: no flashing) and the extra time stays as dwell.
 - **Ramp-in:** first 10 words of a session run at 60% → 100% of target speed. **Ramp-out on pause:** none — pause is instant, resume re-ramps over 5 words.
 - Smart Pacing is one toggle; off = metronome-constant speed. Every multiplier above is individually adjustable in Settings → Pacing (advanced sheet), with a Reset.
 - Speed range **100–1,000 wpm**, steps of 10 (25 above 600). Changed live by swipe, keys, or slider — display flashes "450 wpm" for 800 ms, playback never stutters on change.
@@ -139,7 +142,7 @@ Title, author, series + number, cover (pick from book images or a photo) — edi
 ## 10. Typography, Themes, Display
 - Full-page fonts: New York (default serif), SF Pro, Charter-like system serif, Georgia-equivalent where available, imported fonts (Files), OpenDyslexic. Strip font separately settable.
 - Controls: size (continuous slider), line height, letter spacing, paragraph spacing, margin width, hyphenation on/off, justification on/off. Per-book overrides optional; global by default.
-- Themes: Paper (warm white), Pure White, Sepia, Dim (dark gray), OLED Black. Auto-switch with system dark mode optional per theme pair. Strip can have its own theme (default OLED Black — battery + contrast for the red ORP).
+- Themes: Paper (warm white), Pure White, Sepia, Dim (dark gray), OLED Black. Auto-switch with system dark mode optional per theme pair. Strip can have its own theme (default OLED Black — battery + contrast for the red ORP). Dark-theme text is off-white (#E8E8E8), never pure #FFFFFF: pure white on black maximizes halation — glowing, bleeding letterforms, markedly worse for the ~40–50% of readers with some astigmatism (2026-12 revision).
 - Brightness: in-app brightness slider in Full Page (does not change system brightness).
 
 ## 11. Settings (exhaustive list, grouped)

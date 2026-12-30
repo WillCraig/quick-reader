@@ -298,6 +298,10 @@ private struct RootView: View {
                     libraryStack
                 }
             }
+            // §2/§4.6: the window size, measured outside every NavigationStack,
+            // for the reader's window-shape + resize-pause decisions (its own
+            // toolbar collapsing must never look like a window resize).
+            .environment(\.qrWindowSize, proxy.size)
             .onChange(of: proxy.size.height < StripLayout.maxHeight) { _, isStrip in
                 if !isStrip {
                     stripShowsLibrary = false

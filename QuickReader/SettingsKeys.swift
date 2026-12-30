@@ -71,7 +71,10 @@ public enum SettingsDefaults {
     public static let perBookSpeedMemory: Bool = true
     public static let chunkSize: Int = 1
     public static let previewTrailLength: Int = 4
-    public static let orpColorHex: String = "#FF3B30"
+    /// 2026-12 readability revision: lifted, desaturated red — pure
+    /// saturated #FF3B30 glares on black (halation); #FF6B60 stays clearly
+    /// distinct from the off-white word while reading calmly.
+    public static let orpColorHex: String = "#FF6B60"
     public static let orpBold: Bool = false
     public static let orpUnderline: Bool = false
     public static let smartPacing: Bool = true
@@ -91,7 +94,10 @@ public enum SettingsDefaults {
     public static let pageFont: String = "New York"
     public static let stripFont: String = "SF Pro"
     public static let pageFontSize: Double = 17.0
-    public static let stripFontSize: Double = 34.0
+    /// 2026-12 readability revision: larger type is easier to identify at
+    /// flash speeds; 40 pt still fits a 14-character word on a 440 pt-wide
+    /// iPhone window (longer words fit-scale as before).
+    public static let stripFontSize: Double = 40.0
     public static let pageTheme: String = "paper"
     public static let stripTheme: String = "oledBlack"
     public static let autoSwitchDark: Bool = false

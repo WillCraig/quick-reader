@@ -82,12 +82,21 @@ struct ORPAnchorTests {
         #expect(ORPGeometry.effectiveTrailCount(setting: -3, width: 800) == 0)
     }
 
-    @Test("Trail opacities follow §4.1")
+    @Test("Trail opacities follow §4.1 (2026-12 revision: subordinate trail)")
     func trailOpacities() {
-        #expect(ORPGeometry.nextTrailOpacity(index: 0) == 1.0)
-        #expect(ORPGeometry.nextTrailOpacity(index: 1) == 0.6)
-        #expect(ORPGeometry.nextTrailOpacity(index: 2) == 0.35)
-        #expect(ORPGeometry.nextTrailOpacity(index: 3) == 0.2)
+        // The first upcoming word is no longer full-opacity: the trail must
+        // read as clearly secondary to the current word (research doc).
+        #expect(ORPGeometry.nextTrailOpacity(index: 0) == 0.55)
+        #expect(ORPGeometry.nextTrailOpacity(index: 1) == 0.38)
+        #expect(ORPGeometry.nextTrailOpacity(index: 2) == 0.26)
+        #expect(ORPGeometry.nextTrailOpacity(index: 3) == 0.16)
+        #expect(ORPGeometry.prevTrailOpacity(index: 0) == 0.35)
+        #expect(ORPGeometry.prevTrailOpacity(index: 1) == 0.18)
+        // Gentle recession: 1.0 / 0.92 / 0.84 / 0.76, floored at 0.6.
+        #expect(ORPGeometry.trailScale(index: 0) == 1.0)
+        #expect(ORPGeometry.trailScale(index: 1) == 0.92)
+        #expect(ORPGeometry.trailScale(index: 2) == 0.84)
+        #expect(ORPGeometry.trailScale(index: 9) == 0.6)
     }
 }
 
@@ -1348,7 +1357,7 @@ struct ReduceMotionTests {
         #expect(ORPGeometry.prevTrailOpacity(index: 1, reduceMotion: true) == 1.0)
     }
 
-    @Test("Without Reduce Motion the §4.1 fading trail is unchanged")
+    @Test("Without Reduce Motion the fading trail is the standard curve")
     func normalTrailUnchanged() {
         for index in 0..<6 {
             #expect(ORPGeometry.nextTrailOpacity(index: index, reduceMotion: false)
@@ -1356,7 +1365,7 @@ struct ReduceMotionTests {
             #expect(ORPGeometry.trailScale(index: index, reduceMotion: false)
                 == ORPGeometry.trailScale(index: index))
         }
-        #expect(ORPGeometry.prevTrailOpacity(index: 0, reduceMotion: false) == 0.45)
+        #expect(ORPGeometry.prevTrailOpacity(index: 0, reduceMotion: false) == 0.35)
     }
 
     @Test("Title cards shorten under Reduce Motion, never lengthen")

@@ -55,25 +55,31 @@ public enum ORPGeometry {
         return width < 500 ? min(clamped, 2) : clamped
     }
 
-    /// Trail opacities: next words 1.0 / 0.6 / 0.35 / 0.2 then fading (§4.1).
+    /// Trail opacities (§4.1, 2026-12 readability revision): next words
+    /// 0.55 / 0.38 / 0.26 / 0.16 then fading. The first upcoming word no
+    /// longer renders at full opacity — two full-brightness words compete
+    /// for the fovea every frame; the trail must read as clearly
+    /// subordinate context (.research/rsvp-readability-research.md).
     public static func nextTrailOpacity(index: Int) -> Double {
         switch index {
-        case 0: return 1.0
-        case 1: return 0.6
-        case 2: return 0.35
-        case 3: return 0.2
-        case 4: return 0.13
-        default: return 0.08
+        case 0: return 0.55
+        case 1: return 0.38
+        case 2: return 0.26
+        case 3: return 0.16
+        case 4: return 0.10
+        default: return 0.06
         }
     }
 
     public static func prevTrailOpacity(index: Int) -> Double {
-        index == 0 ? 0.45 : 0.22
+        index == 0 ? 0.35 : 0.18
     }
 
-    /// Scale factor for trail words (progressively smaller, §4.1).
+    /// Scale factor for trail words (progressively smaller, §4.1). Gentler
+    /// steps than the old 0.88/0.76/… curve so the trail stays legible as
+    /// context while still receding.
     public static func trailScale(index: Int) -> CGFloat {
-        max(0.55, 1.0 - CGFloat(index) * 0.12)
+        max(0.6, 1.0 - CGFloat(index) * 0.08)
     }
 
     // MARK: Reduce Motion (§12, #36)
@@ -376,8 +382,12 @@ public enum ThemePalette {
         switch theme {
         case "pureWhite": return Palette(backgroundHex: "#FFFFFF", textHex: "#111111")
         case "sepia": return Palette(backgroundHex: "#F4ECD8", textHex: "#3B2F1E")
-        case "dim": return Palette(backgroundHex: "#2A2A2E", textHex: "#EDEDEF")
-        case "oledBlack": return Palette(backgroundHex: "#000000", textHex: "#FFFFFF")
+        // 2026-12 readability revision: dark-theme text is off-white, not
+        // pure #FFFFFF — pure white on black maximizes halation (glowing,
+        // bleeding letterforms, markedly worse for the ~40–50% of readers
+        // with astigmatism). #E8E8E8 keeps ~16:1 contrast without the glow.
+        case "dim": return Palette(backgroundHex: "#2A2A2E", textHex: "#E6E6EA")
+        case "oledBlack": return Palette(backgroundHex: "#000000", textHex: "#E8E8E8")
         default: return Palette(backgroundHex: "#FDFCF8", textHex: "#1A1A1A") // paper
         }
     }
