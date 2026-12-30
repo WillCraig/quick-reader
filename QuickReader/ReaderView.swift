@@ -1327,7 +1327,8 @@ struct ReaderView: View {
         } else if chapters[pos.chapterIndex].indices.contains(pos.tokenIndex) {
             frame = p.frame(for: chapters[pos.chapterIndex][pos.tokenIndex])
         } else {
-            let fallback = 60_000.0 / Double(max(1, pacer.wpm)) / 1000.0
+            // Milliseconds, matching what `p.frame` returns (base word time).
+            let fallback = 60_000.0 / Double(max(1, pacer.wpm))
             frame = (fallback, fallback)
         }
         pacer = p
