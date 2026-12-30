@@ -28,8 +28,8 @@ public struct RsvpStripStyle: Equatable, Sendable {
     /// Strip theme background (§10); default OLED Black.
     public var backgroundHex: String
 
-    public init(fontSize: CGFloat = 34, fontName: String = "SF Pro", orpColorHex: String = "#FF3B30", orpBold: Bool = false,
-                orpUnderline: Bool = false, trailLength: Int = 4, textColorHex: String = "#FFFFFF", backgroundHex: String = "#000000") {
+    public init(fontSize: CGFloat = 40, fontName: String = "SF Pro", orpColorHex: String = "#FF6B60", orpBold: Bool = false,
+                orpUnderline: Bool = false, trailLength: Int = 4, textColorHex: String = "#E8E8E8", backgroundHex: String = "#000000") {
         self.fontSize = fontSize; self.fontName = fontName; self.orpColorHex = orpColorHex
         self.orpBold = orpBold; self.orpUnderline = orpUnderline
         self.trailLength = trailLength; self.textColorHex = textColorHex
@@ -261,9 +261,17 @@ final class RsvpStripUIView: UIView {
     var currentORPIndex: Int = -1 // -1 = derive from text; chunk mode passes middle-word anchor
     var previousTexts: [String] = []
     var nextTexts: [String] = []
+    /// Parallel to `nextTexts`: that trail word begins a new
+    /// sentence/paragraph → wider gap before it in the trail.
+    var nextSentenceGaps: [Bool] = []
     var chapterTitle: String?
     var isPlaying: Bool = false
     var frameDurationSeconds: Double = 60.0 / 450
+    /// Blank (word-hidden) tail of the current frame (§4.3 2026-12
+    /// revision): sentence/paragraph-end frames hide the word for this
+    /// long before the advance, so the punctuation pause reads as a beat
+    /// instead of a frozen word. 0 = no blank tail.
+    var blankTailSeconds: Double = 0
     var titleCardDurationSeconds: Double = 1.2
     var showsTitleCard: Bool = false
     // [a11y #36] Reduce Motion (SPEC §12): static trail, shortened title
@@ -310,6 +318,10 @@ final class RsvpStripUIView: UIView {
     private var playbackStartedAt: CFTimeInterval = 0
     private var ticksFaded = false
     private var lastFrameID = ""
+    /// True while the current frame is in its blank tail (word hidden for
+    /// the punctuation beat). Reset on advance and on pause.
+    private var blankActive = false
+
 
     // === BEGIN table-card (#20 remainder) — delimited hunk ===
     private let tableCardBackground = CAShapeLayer()
@@ -453,7 +465,19 @@ final class RsvpStripUIView: UIView {
             return
         }
         // === END table-card (#20 remainder) ===
+        // Blank tail (§4.3 2026-12 revision): in the last `blankTailSeconds`
+        // of a sentence-/paragraph-end frame the word (and upcoming trail)
+        // hides, so the punctuation pause reads as a beat. Skipped under
+        // Reduce Motion (§12: no flashing — the extra time stays as dwell)
+        // and never allowed to swallow the whole frame.
+        if blankTailSeconds > 0, !blankActive, !reduceMotionEnabled,
+           blankTailSeconds < frameDurationSeconds,
+           now >= deadline - blankTailSeconds {
+            blankActive = true
+            hideForBlankTail()
+        }
         if now >= deadline {
+            blankActive = false
             #if DEBUG
             let signpostID = rsvpSignposter.makeSignpostID()
             let state = rsvpSignposter.beginInterval("RsvpFrame", id: signpostID)
@@ -469,6 +493,17 @@ final class RsvpStripUIView: UIView {
             deadline += frameDurationSeconds
             if deadline <= now { deadline = now + frameDurationSeconds }
         }
+    }
+
+    /// Hides the current word and the upcoming trail for a blank tail.
+    /// The previous-words trail stays (faint, fading) so the eye keeps a
+    /// sliver of just-read context through the beat.
+    private func hideForBlankTail() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        currentWordLayer?.isHidden = true
+        nextTrailLayers.forEach { $0.isHidden = true }
+        CATransaction.commit()
     }
 
     /// Called from SwiftUI whenever the frame/config changes.
@@ -514,6 +549,8 @@ final class RsvpStripUIView: UIView {
         if !isPlaying {
             playbackStartedAt = 0; ticksFaded = false; tickTop.opacity = 0.7; tickBottom.opacity = 0.7
             driverDeadlineValid = false
+            // A pause during a blank tail must not leave the word hidden.
+            blankActive = false
         }
         // tick() advances the deadline (+= duration); resetting it here
         // on every word change made cadence depend on render timing.
@@ -657,9 +694,14 @@ final class RsvpStripUIView: UIView {
         current.position = CGPoint(x: originX, y: centerY)
         current.isHidden = false
 
-        // Next-word trail to the right (§4.1)
+        // Next-word trail to the right (§4.1). A trail word that begins a
+        // new sentence/paragraph gets a wider gap before it — a quiet parse
+        // cue that the flash pace would otherwise erase.
         let trailCount = min(ORPGeometry.effectiveTrailCount(setting: style.trailLength, width: width), nextTexts.count)
-        var x = originX + word.totalWidth + 18
+        func trailGap(before index: Int) -> CGFloat {
+            nextSentenceGaps.indices.contains(index) && nextSentenceGaps[index] ? 32 : 14
+        }
+        var x = originX + word.totalWidth + max(18, trailGap(before: 0))
         var nextVisibleCount = 0
         for index in 0..<trailCount {
             // [a11y #36] §12: static trail (no fading/shrink) under Reduce Motion.
@@ -673,9 +715,16 @@ final class RsvpStripUIView: UIView {
             layer.position = CGPoint(x: ORPGeometry.pixelSnapped(x, scale: screenScale), y: centerY)
             layer.isHidden = false
             nextVisibleCount = index + 1
-            x += tw.totalWidth + 14
+            x += tw.totalWidth + trailGap(before: index + 1)
         }
         for layer in nextTrailLayers.dropFirst(nextVisibleCount) { layer.isHidden = true }
+
+        // A mid-blank relayout (settings change, chrome toggle) must not
+        // resurrect the word early: the beat owns the rest of the frame.
+        if blankActive, isPlaying {
+            current.isHidden = true
+            nextTrailLayers.forEach { $0.isHidden = true }
+        }
 
         // Previous words fading left (§4.1: prev 2)
         var px = originX - 18
@@ -801,9 +850,16 @@ struct RsvpStripView: UIViewRepresentable {
     var currentORPIndex: Int = -1
     var previousTexts: [String]
     var nextTexts: [String]
+    /// Parallel to `nextTexts`: true when that trail word begins a new
+    /// sentence/paragraph. The trail renders a wider gap before it — a
+    /// quiet parse cue that survives the flash pace (§4.1).
+    var nextSentenceGaps: [Bool] = []
     var chapterTitle: String?
     var isPlaying: Bool
     var frameDurationSeconds: Double
+    /// §4.3 2026-12 revision: word-hidden tail of the current frame
+    /// (sentence/paragraph beats). 0 = none.
+    var blankTailSeconds: Double = 0
     /// §11 title-card duration; was hardcoded to 1.2 s in `apply` (audit #35).
     var titleCardDurationSeconds: Double = 1.2
     // [a11y #36] Reduce Motion (§12), from accessibilityReduceMotion env.
@@ -868,6 +924,7 @@ struct RsvpStripView: UIViewRepresentable {
         let changed = view.currentText != currentText || view.currentORPIndex != currentORPIndex || view.style != style || view.isPlaying != isPlaying
             || view.showsTitleCard != showsTitleCard
             || view.frameDurationSeconds != frameDurationSeconds
+            || view.blankTailSeconds != blankTailSeconds
             || view.titleCardDurationSeconds != titleCardDurationSeconds
             // === BEGIN table-card (#20 remainder) — delimited hunk ===
             || view.tableCardCaption != tableCardCaption || view.tableCardID != tableCardID
@@ -878,9 +935,11 @@ struct RsvpStripView: UIViewRepresentable {
         view.currentORPIndex = currentORPIndex
         view.previousTexts = previousTexts
         view.nextTexts = nextTexts
+        view.nextSentenceGaps = nextSentenceGaps
         view.chapterTitle = chapterTitle
         view.isPlaying = isPlaying
         view.frameDurationSeconds = frameDurationSeconds
+        view.blankTailSeconds = blankTailSeconds
         view.titleCardDurationSeconds = titleCardDurationSeconds
         view.reduceMotionEnabled = reduceMotionEnabled // [a11y #36]
         view.showsTitleCard = showsTitleCard

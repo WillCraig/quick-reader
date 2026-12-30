@@ -136,8 +136,9 @@ local PDF) and is therefore not produced automatically at test time.
    `ORP.orpIndex`; word leading edges vary across 10 distinct pre-ORP widths
    while the modelled anchor x stays constant) and
    `testSessionPacerMatchesSpec43RecordedLogTable` (15-row log at 300 wpm:
-   every §4.3 multiplier incl. paragraph-end 2.5× + 250 ms blank beat and the
-   documented stacking decision; separate ramp-in/resume-ramp and
+   every §4.3 multiplier incl. paragraph-end 2.5× + 250 ms blank beat and,
+   since the 2026-12 revision, the non-stacking max(display, punctuation)
+   decision plus the dwell/blank-tail split; separate ramp-in/resume-ramp and
    metronome-off rows). Manual: on device, play 10,000 words in the strip,
    screen-record, and confirm the red ORP letter never leaves the focal
    ticks — the pixel claim cannot be made from a width model.

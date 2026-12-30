@@ -145,6 +145,11 @@ pill labels. No structural change (SPEC §4.4 map is untouched).
 
 ## Not adopted (documented for later)
 
+- **Pause graduation by word length** (rsvp-timing attenuates a punctuation
+  pause on short words — "a 2-letter word taking a full-length pause reads as
+  a hitch"): plausible next refinement, but it changes every short punctuated
+  word's timing and couldn't be A/B-tested here. The non-stacking max model
+  plus the blank-tail beat already remove the worst hitches.
 - **Fixed-ms punctuation pauses** (ScrollWizard's 100/300/500): cleaner
   speed-independence than multipliers, but §4.3's multiplier model is
   persisted, synced, and per-book overridable; the multiplier model stays
